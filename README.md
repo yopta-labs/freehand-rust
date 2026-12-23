@@ -1,3 +1,58 @@
+# Freehand Rust
+
+[Скачать для Mac с Apple Silicon][dmg]
+ · [Все файлы и SHA-256](https://github.com/yopta-labs/freehand-rust/releases/latest)
+ · [Сборка из исходников](rust/README.md)
+ · [Сообщить об ошибке](https://github.com/yopta-labs/freehand-rust/issues)
+
+Freehand Rust - независимая версия [Microsoft FreeHand](https://github.com/microsoft/FreeHand) от Yopta Labs.
+Работайте с кодом в приложении на Tauri, в терминале или через локальный веб-интерфейс.
+В одном диалоге можно изучить проект, попросить агента внести правки и запустить тесты.
+
+[dmg]: https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.4/Freehand-0.0.4-arm64.dmg
+
+## Установка на macOS
+
+1. Закройте запущенную копию Freehand через ⌘Q.
+2. Откройте DMG и перетащите Freehand в «Программы». Для обновления подтвердите замену.
+3. Откройте приложение, выберите папку проекта и настройте подключение к модели.
+
+У приложения локальная подпись ad-hoc. Версия 0.0.4 не проходила нотаризацию Apple.
+Если вы уже установили [v0.0.4 из прежнего репозитория](https://github.com/Sinka-ai/FreeHand/releases/tag/v0.0.4),
+переустанавливать её не нужно. Файлы совпадают побайтно.
+
+> Агент выполняет команды с правами вашего пользователя. Открывайте только доверенные проекты.
+> По умолчанию Freehand использует общий профиль и историю в `~/.freehand`.
+> Для отдельного профиля задайте переменную `FREEHAND_HOME`.
+
+## Что попробовать
+
+- **Диктовка.** Нажмите ⌘⇧D и подтвердите загрузку модели GigaAM v4 (251 МБ).
+  Снова нажмите ⌘⇧D, дождитесь начала записи и продиктуйте задачу.
+  Завершите запись тем же сочетанием и проверьте текст перед отправкой.
+- **История.** Прокрутите длинный диалог вверх. Старые сообщения подгружаются с сохранением позиции чтения.
+- **Расход токенов.** Счётчик показывает входные и выходные токены за сессию. Токены из кеша входят в число входных.
+- **Терминал.** Скачайте архив CLI из релиза, распакуйте и запустите `./freehand --help` из папки с бинарным файлом.
+
+## Для разработчиков
+
+Код на Rust находится в [rust/](rust/), общие ресурсы интерфейса - в [src/freehand/web/](src/freehand/web/).
+Собирайте из полной копии репозитория. На Mac с Apple Silicon понадобятся Rust и инструменты Xcode Command Line Tools.
+
+```sh
+git clone https://github.com/yopta-labs/freehand-rust.git
+cd freehand-rust/rust
+./scripts/bundle_macos_app.sh
+open ./target/release/bundle/macos/Freehand.app
+```
+
+[Лицензия MIT](LICENSE) и история коммитов исходного проекта сохранены.
+Ниже приведена документация оригинальной версии на Python. Её инструкции по установке и результаты
+измерений относятся к оригиналу.
+
+<details>
+<summary>Microsoft FreeHand · исходный README</summary>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-header-dark.svg?v=bold-2">
@@ -318,3 +373,5 @@ Gemini and Gemini CLI are trademarks of their owners and are named here only to 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+</details>

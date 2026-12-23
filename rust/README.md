@@ -1,8 +1,8 @@
 # Freehand Rust Edition
 
 Версия Freehand на Rust включает CLI, терминальный интерфейс Ratatui, веб-сервер Axum и приложение Tauri для macOS.
-[Релизы для Apple Silicon](https://github.com/Sinka-ai/FreeHand/releases/latest) содержат DMG, PKG, ZIP, архив CLI
-и контрольные суммы SHA-256. Собирать из корня каталога `rust/`, сохраняя исходные каталоги репозитория.
+[Релизы для Apple Silicon](https://github.com/yopta-labs/freehand-rust/releases/latest) содержат DMG, PKG, ZIP,
+архив CLI и контрольные суммы SHA-256. Собирать из корня каталога `rust/`, сохраняя исходные каталоги репозитория.
 Интерфейс и ресурсы входят в бинарные файлы во время сборки.
 
 Профиль и сеансы по умолчанию общие с [исходным Freehand](https://github.com/microsoft/FreeHand).
