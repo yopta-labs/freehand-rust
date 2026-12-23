@@ -1643,7 +1643,7 @@ for raw in sys.stdin:
     fn images_follow_session_workdir_and_survive_source_deletion_without_touching_other_fields() {
         let tmp = tempfile::tempdir().unwrap();
         let image = tmp.path().join("photo 1.png");
-        let png = include_bytes!("../../../../desktop/build/icon.png");
+        let png = include_bytes!("../../freehand-desktop/icons/icon.png");
         fs::write(&image, png).unwrap();
         let mut tm = TranscriptManager::load_or_init(tmp.path()).unwrap();
         let original = json!({"role":"assistant", "content":[{"type":"input_image", "image_url":"photo 1.png"}]});

@@ -1,32 +1,22 @@
-name: Feature request
-description: Propose a change or an addition
+name: Предложить улучшение
+description: Расскажите, что упростило бы вашу работу с Freehand Rust.
 labels: [enhancement]
 body:
-  - type: markdown
-    attributes:
-      value: |
-        Freehand keeps the model-facing side minimal. Features that decide something for the model (plan mode, todo
-        tools, sub-agents, automatic compaction, approval prompts) are out of scope. See CONTRIBUTING.md.
   - type: textarea
     id: problem
     attributes:
-      label: The problem
-      description: What are you trying to do, and what gets in the way today?
+      label: Какую задачу вы решаете?
+      description: Что сейчас мешает или занимает лишнее время? Приведите пример без личных данных.
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: What you propose
+      label: Как должно работать улучшение?
+      description: Опишите свои действия и результат, который хотите получить.
     validations:
       required: true
-  - type: dropdown
-    id: side
+  - type: textarea
+    id: alternatives
     attributes:
-      label: Who does it change things for?
-      options:
-        - The person using Freehand (interface, sessions, providers, installation)
-        - The model (prompt, tools, status line, notes)
-        - Both
-    validations:
-      required: true
+      label: Как вы обходите проблему сейчас?

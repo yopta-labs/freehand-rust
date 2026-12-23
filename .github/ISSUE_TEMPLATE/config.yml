@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Security vulnerability
-    url: https://aka.ms/SECURITY.md
-    about: Do not report security problems in public issues.
+  - name: Сообщить об уязвимости
+    url: https://github.com/yopta-labs/freehand-rust/security/advisories/new
+    about: Отправьте закрытый отчёт команде Yopta Labs.

@@ -1,49 +1,59 @@
-name: Bug report
-description: Something in Freehand does not work as documented
+name: Сообщить об ошибке
+description: Freehand Rust работает не так, как ожидалось.
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Security problems are not reported here. See SECURITY.md.
-        Remove API keys, tokens and private file contents from anything you paste.
-  - type: textarea
-    id: what
+        Этот отчёт виден всем. Удалите из текста и снимков экрана ключи, личные данные и частный код.
+        Об уязвимости [сообщите приватно](https://github.com/yopta-labs/freehand-rust/security/advisories/new).
+  - type: dropdown
+    id: interface
     attributes:
-      label: What happened
-      description: What you did, what you expected, and what happened instead.
-    validations:
-      required: true
-  - type: textarea
-    id: repro
-    attributes:
-      label: Steps to reproduce
-      placeholder: |
-        1. freehand --provider anthropic
-        2. ...
+      label: Где возникла ошибка?
+      options:
+        - Приложение для рабочего стола
+        - Веб-интерфейс
+        - Терминальный интерфейс (TUI)
+        - Командная строка (CLI)
+        - Установка или сборка
+        - Другое
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: Freehand version
-      description: Output of `freehand --version`
+      label: Версия Freehand Rust
+      description: На Mac выделите Freehand в Finder и нажмите ⌘I. В терминале выполните `freehand --version`.
+      placeholder: Номер версии или хеш коммита
     validations:
       required: true
   - type: input
     id: os
     attributes:
-      label: Operating system and terminal
-      placeholder: macOS 15.6, iTerm2 3.5
+      label: Система и архитектура
+      placeholder: macOS 15.6, Apple M2
     validations:
       required: true
-  - type: input
-    id: model
-    attributes:
-      label: Provider and model
-      placeholder: openai-responses (ChatGPT sign-in), gpt-6-astra
   - type: textarea
-    id: logs
+    id: repro
     attributes:
-      label: Output or logs
-      render: text
+      label: Как повторить ошибку?
+      description: Опишите действия по порядку. Если ошибка возникает не всегда, укажите, как часто.
+      placeholder: |
+        1. Открываю длинный диалог.
+        2. Прокручиваю вверх до загрузки старых сообщений.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Что произошло и чего вы ожидали?
+      placeholder: Чат на секунду пустеет. Ожидал, что текущее сообщение останется на экране.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Дополнительные сведения
+      description: При необходимости добавьте текст ошибки, снимок экрана, название модели или версию браузера.

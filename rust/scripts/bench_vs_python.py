@@ -23,7 +23,8 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PY_BIN = REPO_ROOT / ".venv" / "bin" / "freehand"
+PY_ENV = Path(os.environ.get("FREEHAND_PYTHON_VENV", REPO_ROOT / ".venv"))
+PY_BIN = PY_ENV / "bin" / "freehand"
 RS_CLI = REPO_ROOT / "rust" / "target" / "release" / "freehand"
 RS_DESKTOP = REPO_ROOT / "rust" / "target" / "release" / "freehand-desktop"
 RS_APP = REPO_ROOT / "rust" / "target" / "release" / "bundle" / "macos" / "Freehand.app"
@@ -198,7 +199,7 @@ def main() -> None:
     finally:
         mock.close()
 
-    venv_mb = dir_size_mb(REPO_ROOT / ".venv")
+    venv_mb = dir_size_mb(PY_ENV)
     rs_cli_mb = RS_CLI.stat().st_size / (1024.0 * 1024.0)
     rs_desk_mb = RS_DESKTOP.stat().st_size / (1024.0 * 1024.0) if RS_DESKTOP.exists() else 0.0
     rs_app_mb = dir_size_mb(RS_APP) if RS_APP.exists() else 0.0

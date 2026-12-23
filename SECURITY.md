@@ -1,33 +1,23 @@
-<!-- BEGIN MICROSOFT SECURITY.MD V1.0.0 BLOCK -->
+# Как сообщить об уязвимости
 
-## Security
+Отправьте [закрытый отчёт](https://github.com/yopta-labs/freehand-rust/security/advisories/new)
+команде Yopta Labs. Не публикуйте подробности в Issues или в открытом pull request.
 
-Microsoft takes the security of our software products and services seriously, which
-includes all source code repositories in our GitHub organizations.
+Укажите версию Freehand Rust, операционную систему и шаги воспроизведения на тестовых данных.
+Опишите, к чему удалось получить доступ и какого поведения вы ожидали.
+Замените настоящие ключи и токены вымышленными. Не прикладывайте личный профиль или историю чата.
 
-**Please do not report security vulnerabilities through public GitHub issues.**
+## Когда нужен закрытый отчёт
 
-For security reporting information, locations, contact information, and policies,
-please review the latest guidance for Microsoft repositories at
-[https://aka.ms/SECURITY.md](https://aka.ms/SECURITY.md).
+- Приложение использовало инструкции из папки, которой вы не доверяли.
+- Посторонний получил доступ к локальной сессии без авторизации.
+- Приложение записало секрет в журнал или включило его в экспорт диалога.
+- Вы обнаружили ошибку, которая позволяет войти в чужой аккаунт.
 
-<!-- END MICROSOFT SECURITY.MD BLOCK -->
+Если сомневаетесь, начните с закрытого отчёта.
 
-## What counts as a vulnerability in Freehand
+## Права агента
 
-Freehand has no sandbox: the model's commands run with the permissions of the person who started it, and nothing
-asks before one runs (see the [security model](docs/security.md)). The following are by design and out of
-scope:
-
-- anything a command the model runs does, including reading, changing or sending any file the account can reach;
-- the model being steered by hostile content (prompt injection) into running such a command;
-- what an MCP server or hook the person configured does.
-
-In scope, for example:
-
-- Freehand itself running code from a folder before the model runs a command there, such as a command named in a
-  repository's `.git/config`, or a hook, setting or MCP server taken from a repository;
-- `AGENTS.md`, `CLAUDE.md` or project skills from a folder the person has not trusted reaching the model;
-- a request to `freehand web` answered without the token, or from another origin or host;
-- credentials or tokens written to a log, transcript, trace or export by Freehand itself;
-- a flaw in the sign-in flow.
+Команды агента выполняются с правами пользователя, запустившего Freehand Rust.
+Они могут читать и изменять доступные ему файлы и обращаться к сети.
+Открывайте только доверенные проекты. Отдельный профиль `FREEHAND_HOME` не ограничивает доступ к системе.

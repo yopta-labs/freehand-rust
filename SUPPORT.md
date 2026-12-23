@@ -1,15 +1,15 @@
-# Support
+# Помощь с Freehand Rust
 
-## How to file issues and get help
+Здесь можно писать по-русски. Начните с [инструкции по установке](README.md)
+и [поиска по задачам](https://github.com/yopta-labs/freehand-rust/issues?q=is%3Aissue).
+Если подходящего ответа нет, выберите форму.
 
-This project uses GitHub Issues to track bugs and feature requests. Please search the existing issues before filing a
-new one to avoid duplicates. For a new issue, file your bug or feature request as a new Issue using one of the
-templates.
+- [Задать вопрос](https://github.com/yopta-labs/freehand-rust/issues/new?template=question.yml)
+- [Сообщить об ошибке](https://github.com/yopta-labs/freehand-rust/issues/new?template=bug.yml)
+- [Предложить улучшение](https://github.com/yopta-labs/freehand-rust/issues/new?template=feature.yml)
 
-For help and questions about using this project, open an issue with the question template.
+Укажите версию приложения, систему и шаг, на котором возникла проблема.
+На macOS выделите Freehand в Finder и нажмите ⌘I, чтобы увидеть версию. В терминале выполните `freehand --version`.
 
-Security problems are not reported in issues: see [SECURITY.md](SECURITY.md).
-
-## Microsoft Support Policy
-
-Support for this project is limited to the resources listed above.
+Все сообщения в Issues общедоступны. Удалите из примеров ключи, личные данные и содержимое частных проектов.
+Об уязвимостях [сообщайте приватно](SECURITY.md).

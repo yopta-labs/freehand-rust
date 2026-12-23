@@ -12,8 +12,14 @@ CLI_BIN="$RUST_ROOT/target/release/freehand"
 ICNS="$RUST_ROOT/crates/freehand-desktop/icons/icon.icns"
 APP_DIR="$RUST_ROOT/target/release/bundle/macos/Freehand.app"
 
+TAURI_VERSION="$(plutil -extract version raw "$RUST_ROOT/crates/freehand-desktop/tauri.conf.json")"
+if [[ -z "$VERSION" || "$VERSION" != "$TAURI_VERSION" ]]; then
+  echo "Cargo and Tauri versions differ: $VERSION / $TAURI_VERSION" >&2
+  exit 1
+fi
+
 echo "Building release binaries (v$VERSION)..."
-(cd "$RUST_ROOT" && cargo build --release --locked --workspace)
+(cd "$RUST_ROOT" && cargo build --release --locked --workspace --target-dir "$RUST_ROOT/target")
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"

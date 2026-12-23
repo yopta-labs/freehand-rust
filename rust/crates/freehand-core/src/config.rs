@@ -7,9 +7,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const EMBEDDED_MODEL_METADATA: &str =
-    include_str!("../../../../src/freehand/model-metadata.json");
-pub const EMBEDDED_MODEL_ICONS: &str = include_str!("../../../../src/freehand/model-icons.json");
+pub const EMBEDDED_MODEL_METADATA: &str = include_str!("../../../../assets/model-metadata.json");
+pub const EMBEDDED_MODEL_ICONS: &str = include_str!("../../../../assets/model-icons.json");
 pub const DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const CONNECTION_CONFIG_KEYS: &[&str] = &[
     "provider",

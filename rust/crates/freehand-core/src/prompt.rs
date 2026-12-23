@@ -2,7 +2,7 @@ use crate::config::{find_git_root, freehand_home, UserConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const BASE_PROMPT_TEMPLATE: &str = include_str!("../../../../src/freehand/prompt.md");
+pub const BASE_PROMPT_TEMPLATE: &str = include_str!("../../../../assets/prompt.md");
 
 pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n";
 

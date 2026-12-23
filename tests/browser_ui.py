@@ -4,7 +4,74 @@ from __future__ import annotations
 import base64
 import json
 import os
+import time
+import uuid
 from pathlib import Path
+
+
+class BrowserPage:
+    """Каждая страница работает со своим профилем и сервером Rust."""
+
+    def __init__(self, tab, home, project):
+        self.home = home
+        self.project = str(project)
+        self.tab = tab
+        self.actions = []
+        self.exceptions = []
+        tab.on("pageerror", lambda error: self.exceptions.append(error.message))
+        self.call = tab.context.new_cdp_session(tab).send
+
+    def navigate(self, url):
+        self.call("Page.navigate", {"url": url})
+        self.tab.wait_for_selector("#log .welcome", state="attached")
+        self.wait_for("Boolean(view.overview && window.freehandWorkbench)")
+
+    def eval(self, expression):
+        response = self.call("Runtime.evaluate", {
+            "expression": expression, "awaitPromise": True, "returnByValue": True, "timeout": 15000,
+        })
+        if "exceptionDetails" in response:
+            error = response["exceptionDetails"]
+            raise AssertionError(error.get("exception", {}).get("description", error["text"]))
+        return response["result"].get("value")
+
+    def wait_for(self, expression, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.eval(expression):
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"Не выполнено условие {expression}. Ошибки JS {self.exceptions}")
+
+    def set_viewport(self, width, height):
+        self.call("Emulation.setDeviceMetricsOverride", {
+            "width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 600,
+        })
+        self.eval("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))")
+
+    def create_session(self, events=(), **usage):
+        sid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        folder = self.home / "sessions" / sid
+        (folder / "log").mkdir(parents=True)
+        (folder / ".state").mkdir()
+        config = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        files = {
+            "session.json": dict(id=sid, project=self.project, cwd=self.project, interactive=True, created=time.time()),
+            "config.json": dict(config, workdir=self.project, interactive=True, web=True),
+            ".state/meta.json": dict(session_id=sid, **usage),
+            "transcript.json": [],
+        }
+        for name, value in files.items():
+            (folder / name).write_text(json.dumps(value), encoding="utf-8")
+        with (folder / "log/journal.jsonl").open("w", encoding="utf-8") as journal:
+            for event in events:
+                print(json.dumps(event), file=journal)
+        return sid
+
+    def open_session(self, **usage):
+        sid = self.create_session(**usage)
+        self.eval(f'openSession("{sid}")')
+        self.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
 
 
 def click(page, selector):

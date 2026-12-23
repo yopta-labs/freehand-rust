@@ -26,10 +26,9 @@ use tauri::{
 };
 use tokio::sync::broadcast;
 
-const NOTICE_HTML_RAW: &str = include_str!("../../../../desktop/notice.html");
-const _: &str = include_str!("../../../../desktop/notice.js");
-const NOTICE_SOUND_JS: &str = include_str!("../../../../desktop/notice-sound.js");
-const NOTICE_ICON_PNG: &[u8] = include_bytes!("../../../../desktop/build/icon.png");
+const NOTICE_HTML_RAW: &str = include_str!("../../../../assets/notice/notice.html");
+const NOTICE_SOUND_JS: &str = include_str!("../../../../assets/notice/notice-sound.js");
+const NOTICE_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 const NOTICE_WIDTH: f64 = 384.0;
 const NOTICE_HEIGHT: f64 = 320.0;

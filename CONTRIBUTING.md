@@ -1,82 +1,71 @@
-# Contributing
+# Как помочь Freehand Rust
 
-This project welcomes contributions and suggestions. Most contributions require you to agree to a Contributor License
-Agreement (CLA) declaring that you have the right to, and actually do, grant us the rights to use your contribution.
-For details, visit https://cla.opensource.microsoft.com.
+Начните с [открытых задач](https://github.com/yopta-labs/freehand-rust/issues).
+Для небольшой правки можно сразу открыть pull request. Если предлагаете крупное изменение,
+опишите в [новой задаче](https://github.com/yopta-labs/freehand-rust/issues/new/choose),
+что хотите сделать и кому это поможет.
 
-When you submit a pull request, a CLA bot will automatically determine whether you need to provide a CLA and decorate
-the PR appropriately (e.g., status check, comment). Simply follow the instructions provided by the bot. You will only
-need to do this once across all repos using our CLA.
+## Локальная сборка
 
-This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
-For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or contact
-[opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
+На Mac с Apple Silicon понадобятся стабильный Rust, rustfmt, Clippy и Xcode Command Line Tools.
+Выполните команды из корня своей копии репозитория. При первой сборке Cargo скачает зависимости.
 
-## Before you write code
-
-Open an issue first for anything larger than a small fix, and say what you intend to change. It saves you from
-writing something that will not be merged.
-
-Freehand has one design rule: **minimal for the model, complete for the human.**
-
-- Changes that serve the person at the keyboard (display, sessions, undo, export, providers, installation) are
-  welcome.
-- Changes that decide something for the model are out of scope: plan mode, todo tools, built-in sub-agents, automatic
-  compaction, per-command approval prompts, fixed poll intervals.
-- Changes to what the model sees (the system prompt in `src/freehand/prompt.md`, the tool descriptions, the status
-  line, harness notes) change benchmark behaviour. Such a pull request needs benchmark evidence that it helps.
-
-## Pull requests
-
-```bash
-uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+```sh
+cd rust
+cargo build --locked --workspace
+./target/debug/freehand --version
 ```
 
-Both checks must pass. For faster local feedback, run `uv run pytest -q --suite=core`; real-browser tests run with
-`uv run pytest -q --suite=browser --require-browser`. The default command still runs everything. See
-[CI checks and troubleshooting](docs/ci.md) for partitions, failure artifacts and the required PR check.
+Чтобы тестовая сессия не меняла личную историю, запустите терминальный интерфейс с отдельным профилем.
 
-Both suites must pass before merging code changes. In addition:
-
-- Add or update a test for any change in behaviour. Tests run offline against the scripted fake model APIs in
-  `tests/`.
-- `src/freehand/runtime/` uses only the standard library and must import on Python 3.9.
-- Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
-- Keep a pull request to one change, and keep open pull requests to 2-3 at a time so reviews stay thorough.
-- For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
-  terminal snippet, or short recording in the pull request description.
-
-AI-assisted pull requests are welcome. Please test the change yourself, describe in plain language what changed and
-how you verified it, and be ready to follow up on review questions. Run your agent from the repository root so it
-loads [AGENTS.md](AGENTS.md), and disclose AI assistance in the pull request template.
-
-## Layout
-
-```
-src/freehand/runtime/    stdlib-only agent loop (agent.py, providers.py, auth.py, run.sh); also runs in task containers
-src/freehand/cli.py      command line; ui.py the interactive session; tui.py the input area and pickers;
-                         session.py sessions and first-message context; export.py the HTML export
-src/freehand/control.py  a session driven by a program; server.py and web/ the browser interface on top of it
-src/freehand/mcp.py      MCP client behind `freehand mcp`
-desktop/                 Electron shell around `freehand web`
-src/freehand/prompt.md   system prompt ({transcript_path} and {image_part} are filled in at startup)
-src/freehand/integrations/harbor.py   Harbor adapter for benchmark runs
-tests/                   offline tests against scripted fake model APIs
+```sh
+FREEHAND_HOME="$(mktemp -d)" ./target/debug/freehand
 ```
 
-The runtime needs only Python 3.9+ and no packages, so the code that ships is the code that runs in benchmark
-containers.
+Профиль отделяет настройки и историю. Команды агента по-прежнему выполняются с правами вашего пользователя.
 
-## Reporting bugs
+## Где искать код
 
-Use the bug template. Include the Freehand version (`freehand --version`), the operating system, the provider and
-model, and the steps to reproduce. `freehand sessions export <id>` produces a web page of a session; check it for
-secrets before you attach it.
+В [rust/crates](rust/crates) находятся четыре части проекта.
 
-Security problems are not reported in issues: see [SECURITY.md](SECURITY.md).
+| Каталог | Задача |
+| --- | --- |
+| `freehand-core` | Диалог с моделью, инструменты и история сессий |
+| `freehand-cli` | Команды и терминальный интерфейс |
+| `freehand-web` | Локальный веб-сервер и обработка запросов интерфейса |
+| `freehand-desktop` | Приложение Tauri, системные диалоги и диктовка |
 
-## Releases
+## Перед отправкой
 
-See [the release checklist](docs/releasing.md) for mandatory checks, desktop dependency overrides and platform targets.
+Один pull request проще проверить, если он решает одну задачу.
+При изменении поведения добавьте тест. В тестах подменяйте ответы модели локальными примерами.
+Запустите проверки из каталога `rust/`.
+
+```sh
+cargo fmt --all --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+Для проверок в Chrome нужны Python 3.11 или новее, uv и Google Chrome или Chromium.
+Если браузер установлен в нестандартном месте, укажите путь к нему в `FREEHAND_CHROME`.
+Вернитесь в корень репозитория и пересоберите CLI, чтобы обновить встроенные ресурсы.
+
+```sh
+cd ..
+cargo build --locked --manifest-path rust/Cargo.toml --bin freehand
+uv run --no-project --with-requirements tests/requirements.txt python -m pytest -q tests
+```
+
+Тесты открывают интерфейс с временным профилем и запускают локальный сервер Rust.
+Для проверки другой сборки укажите абсолютный путь к CLI в `FREEHAND_BIN`.
+Тест диктовки `russian_example` требует локальных весов GigaAM и контрольной аудиозаписи.
+Без этих файлов он пропускается.
+
+В описании укажите шаги проверки и результат. Если часть проверок пропустили, напишите, какие и почему.
+Для визуальных изменений приложите снимок экрана или фрагмент вывода терминала.
+Удалите из примеров ключи, личные данные и содержимое частных проектов.
+
+Пожалуйста, соблюдайте [правила общения](CODE_OF_CONDUCT.md).
+Проект распространяется по [лицензии MIT](LICENSE). Сохраняйте сведения об авторах заимствованного кода.
+Об уязвимостях [сообщайте приватно](SECURITY.md).

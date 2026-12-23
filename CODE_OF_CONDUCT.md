@@ -1,10 +1,12 @@
-# Microsoft Open Source Code of Conduct
+# Правила общения
 
-This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
+В Freehand Rust можно задать первый вопрос, предложить идею или поспорить о решении.
+Помогите собеседнику разобраться в проблеме, даже если у вас она не воспроизводится.
 
-Resources:
+- Обсуждайте код и поведение приложения. Покажите конкретный пример и объясните, что можно улучшить.
+- Воздерживайтесь от оскорблений, травли, угроз и дискриминации.
+- Спрашивайте разрешение перед публикацией чужой переписки, личных данных или снимков экрана.
+- Если нашли в сообщении секрет или личные данные, не цитируйте их в ответе.
 
-- [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/)
-- [Microsoft Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/)
-- Contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with questions or concerns
-- Employees can reach out at [aka.ms/opensource/moderation-support](https://aka.ms/opensource/moderation-support)
+Если участник нарушает эти правила, пожалуйтесь на сообщение через GitHub.
+Модераторы Yopta Labs могут скрыть сообщение или ограничить участие в обсуждении.

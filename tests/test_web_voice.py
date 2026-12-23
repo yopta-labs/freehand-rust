@@ -4,9 +4,6 @@ from __future__ import annotations
 import pytest
 
 import browser_ui as ui
-import test_web_timeline as timeline
-
-page = timeline.page
 
 
 def fake_voice(page):

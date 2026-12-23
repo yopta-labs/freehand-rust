@@ -2,30 +2,10 @@
 from __future__ import annotations
 
 import json
-import threading
 
 import pytest
 
-import test_web_e2e as e2e
-from browser_ui import click
-from freehand import server, session
-
-
-@pytest.fixture()
-def page(tmp_path, isolated_home, chrome_binary):
-    page = e2e.CDPPage(chrome_binary)
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        page.navigate(server.address(httpd, hub))
-        page.wait_for("Boolean(view.overview) && document.querySelector('#log .welcome') !== null")
-        page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
-        yield page
-        assert not page.exceptions
-    finally:
-        page.close()
-        httpd.shutdown()
-        httpd.server_close()
+from browser_ui import click, key
 
 
 def history(count):
@@ -157,15 +137,15 @@ def test_long_chat_groups_preview_list_keyboard_and_mobile(page):
     assert page.eval("document.querySelector('.timeline-mark[aria-current]').classList.contains('group')")
     assert page.eval("document.querySelectorAll('.timeline-mark').length") == len(marks)
     page.eval("document.querySelector('.timeline-mark[aria-current]').focus()")
-    e2e._press(page, "End", 35)
+    key(page, "End")
     assert page.eval("document.activeElement.dataset.start") == "142"
-    e2e._press(page, "Home", 36)
+    key(page, "Home")
     assert page.eval("document.activeElement.classList.contains('group')")
-    e2e._press(page, "ArrowRight", 39)
+    key(page, "ArrowRight")
     assert page.eval("document.activeElement.classList.contains('timeline-row')")
     page.eval("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', isComposing:true}))")
     assert page.eval("!document.querySelector('.timeline-preview').hidden")
-    e2e._press(page, "Escape", 27)
+    key(page, "Escape")
     assert page.eval("document.querySelector('.timeline-preview').hidden && "
                      "document.activeElement.classList.contains('timeline-mark')")
     for width, height in [(390, 600), (740, 460)]:
@@ -335,21 +315,20 @@ def test_history_replay_scrolls_only_once(page):
     assert page.eval('fromBottom() < 2')
 
 
-def long_session(count=75):
-    d = session.create(None, interactive=True)
-    (d / 'log').mkdir(exist_ok=True)
-    with (d / 'log' / 'journal.jsonl').open('w', encoding='utf-8') as journal:
-        for i in range(count):
-            for event in [dict(kind='user', text=f'Question {i}', ts=1700000000 + i * 10),
-                          dict(kind='tool_call', tool='bash', args=json.dumps({'command': f'echo example-{i}'})),
-                          dict(kind='tool_result', tool='bash', exit_code=0),
-                          dict(kind='assistant', text=f'Answer {i}', ts=1700000005 + i * 10)]:
-                journal.write(json.dumps(event) + '\n')
-    return d.name
+def long_session(page, count=75):
+    events = []
+    for i in range(count):
+        events.extend([
+            dict(kind='user', text=f'Question {i}', ts=1700000000 + i * 10),
+            dict(kind='tool', name='bash', args={'command': f'echo example-{i}'}, ok=True, output='ok'),
+            dict(kind='assistant', text=f'Answer {i}', ts=1700000005 + i * 10),
+            dict(kind='turn_end', status='replied', ts=1700000006 + i * 10),
+        ])
+    return page.create_session(events)
 
 
 def test_scroll_requests_history_before_the_top_and_keeps_the_reader_visible(page):
-    sid = long_session()
+    sid = long_session(page)
     page.eval(f'openSession("{sid}")')
     page.eval("""
         window.first = log.querySelector('.you');
@@ -373,7 +352,7 @@ def test_scroll_requests_history_before_the_top_and_keeps_the_reader_visible(pag
 
 
 def test_large_history_page_is_reused_without_skipping_or_splitting_turns(page):
-    sid = long_session()
+    sid = long_session(page)
     page.eval(f'openSession("{sid}")')
     page.eval("""
         window.requests = 0;
@@ -410,7 +389,7 @@ def test_large_history_page_is_reused_without_skipping_or_splitting_turns(page):
 
 
 def test_older_turns_prepend_without_moving_the_reader_or_disturbing_a_live_reply(page):
-    sid = long_session()
+    sid = long_session(page)
     page.eval(f'openSession("{sid}")')
     page.wait_for("document.querySelector('.timeline-mark[aria-current]')?.dataset.start === '74'")
     assert page.eval("log.querySelectorAll('.you').length") == 32
@@ -431,7 +410,7 @@ def test_older_turns_prepend_without_moving_the_reader_or_disturbing_a_live_repl
 
 
 def test_find_fetches_old_work_and_stale_pages_cannot_overwrite_a_session(page):
-    sid = long_session()
+    sid = long_session(page)
     page.eval(f'openSession("{sid}")')
     page.eval("openFind(); $('findtext').value = 'example-0'; findMatches()")
     assert page.eval("finder.ranges.length === 1 && log.querySelector('.step').open")
@@ -442,34 +421,31 @@ def test_find_fetches_old_work_and_stale_pages_cannot_overwrite_a_session(page):
               "fetch = async (...args) => {if (String(args[0]).includes('&before=')) {requestCount++; await gate;} "
               "return originalFetch(...args)}; window.more = loadThrough(0); log.querySelector('.earlier').click()")
     assert page.eval('requestCount') == 1
-    page.eval(f'openSession("{long_session(1)}")')
+    page.eval(f'openSession("{long_session(page, 1)}")')
     assert not page.eval('release(); more')
     assert page.eval("log.querySelectorAll('.you').length === 1 && !log.querySelector('.earlier')")
 
 
 def test_up_recalls_unloaded_session_inputs_before_other_sessions_without_rendering_work(page):
-    d = session.create(None, interactive=True)
-    (d / 'log').mkdir(exist_ok=True)
     first = 'First request ' + 'x' * 300  # the timeline preview alone cannot restore this
     events = [dict(kind='user', text=first), dict(kind='user', text='Follow-up', queued=True),
               dict(kind='user', text='Latest request')]
     for i in range(210):
         events.extend([dict(kind='tool_call', tool='bash', args='{}'), dict(kind='tool_result', tool='bash')])
-    (d / 'log' / 'journal.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
-    page.eval(f'openSession("{d.name}")')
+    page.eval(f'openSession("{page.create_session(events)}")')
     page.eval("rememberSent('Another conversation'); setInput('Draft', 0)")
     assert page.eval("log.querySelectorAll('.you').length") == 1
     for expected in ['Latest request', 'Follow-up', first, 'Another conversation']:
-        e2e._press(page, 'ArrowUp', 38)
+        key(page, 'ArrowUp')
         page.wait_for(f'input.value === {json.dumps(expected)}', timeout=2)
     for expected in [first, 'Follow-up', 'Latest request', 'Draft']:
-        e2e._press(page, 'ArrowDown', 40)
+        key(page, 'ArrowDown')
         assert page.eval('input.value') == expected
     assert page.eval("log.querySelectorAll('.you').length === 1 && !!log.querySelector('.earlier')")
 
 
 def test_rapid_recall_shares_a_page_request_and_never_replaces_new_typing(page):
-    sid = long_session(35)
+    sid = long_session(page, 35)
     page.eval(f'openSession("{sid}")')
     page.eval("window.originalFetch = fetch; window.requestCount = 0; "
               "fetch = async (...args) => {if (String(args[0]).includes('history=sent')) {requestCount++; await gate;} "
@@ -479,7 +455,7 @@ def test_rapid_recall_shares_a_page_request_and_never_replaces_new_typing(page):
                   "input.focus(); for(let i=0; i<34; i++) backlogStep(true)")
         assert page.eval('input.value') == 'Question 3'
         if edit:
-            e2e._type(page, ' edited')
+            page.call("Input.insertText", {"text": " edited"})
         page.eval('release()')
         page.wait_for('!backlog.loading')
         assert page.eval('input.value') == ('Question 3 edited' if edit else 'Question 1')
@@ -490,14 +466,14 @@ def test_rapid_recall_shares_a_page_request_and_never_replaces_new_typing(page):
 
 
 def test_old_search_finishing_after_navigation_keeps_the_new_match_count(page):
-    page.eval(f'openSession("{long_session()}")')
+    page.eval(f'openSession("{long_session(page)}")')
     page.eval("window.originalFetch = fetch; window.gate = new Promise(resolve => window.release = resolve); "
               "fetch = async (...args) => { if (String(args[0]).includes('&before=')) { "
               "window.blocked = true; await gate; } return originalFetch(...args); }; "
               "openFind(); $('findtext').value = 'Question 0'; window.pending = findMatches(); void 0")
     try:
         page.wait_for("window.blocked === true")
-        page.eval(f'openSession("{long_session(1)}")')
+        page.eval(f'openSession("{long_session(page, 1)}")')
         assert page.eval("$('findcount').textContent") == "1 of 1"
     finally:
         page.eval("fetch = originalFetch; release(); pending")

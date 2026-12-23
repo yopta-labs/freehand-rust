@@ -1,13 +1,7 @@
 """The Usage page in Settings: the total first, the days as a chart, each model's share; no model APIs."""
 from __future__ import annotations
 
-import test_web_e2e as e2e
-import test_workbench as wb
 from browser_ui import click, review_screenshots
-from test_web_workbench import start
-
-chrome_page = e2e.chrome_page
-client = wb.client
 
 # sessions over the last weeks and two on the first of last month, three models, one with no known price
 FAKE_USAGE = """(() => {
@@ -28,94 +22,88 @@ FAKE_USAGE = """(() => {
 })()"""
 
 
-def test_session_tokens_follow_calls_and_reset_without_counting_cached_input_twice(client, chrome_page):
-    sid = wb.create(client)
-    client.hub.controller(sid).agent.meta.update(input_tokens=12345, cached_tokens=8192, output_tokens=155)
-    start(chrome_page, client, sid)
+def test_session_tokens_follow_calls_and_reset_without_counting_cached_input_twice(page):
+    page.open_session(input_tokens=12345, cached_tokens=8192, output_tokens=155)
     meter = "document.querySelector('#hint .token-usage')"
-    assert chrome_page.eval(f"{meter}.textContent") == "12.3K in (8.2K cached) · 155 out · 12.5K tokens"
-    assert chrome_page.eval(f"{meter}.title") == "12,345 in (8,192 cached) · 155 out · 12,500 tokens"
-    chrome_page.set_viewport(390, 760)
-    assert chrome_page.eval(f"{meter}.offsetWidth > 0 && $('hint').scrollWidth <= $('hint').clientWidth")
-    chrome_page.eval("show({type:'usage', usage:{input_tokens:20000,cached_tokens:15000,output_tokens:500}})")
-    assert chrome_page.eval(f"{meter}.title") == "20,000 in (15,000 cached) · 500 out · 20,500 tokens"
-    chrome_page.eval("clearSession()")
-    assert not chrome_page.eval(f"Boolean({meter})")
-    assert not chrome_page.exceptions
+    assert page.eval(f"{meter}.textContent") == "12.3K in (8.2K cached) · 155 out · 12.5K tokens"
+    assert page.eval(f"{meter}.title") == "12,345 in (8,192 cached) · 155 out · 12,500 tokens"
+    page.set_viewport(390, 760)
+    assert page.eval(f"{meter}.offsetWidth > 0 && $('hint').scrollWidth <= $('hint').clientWidth")
+    page.eval("show({type:'usage', usage:{input_tokens:20000,cached_tokens:15000,output_tokens:500}})")
+    assert page.eval(f"{meter}.title") == "20,000 in (15,000 cached) · 500 out · 20,500 tokens"
+    page.eval("clearSession()")
+    assert not page.eval(f"Boolean({meter})")
+    assert not page.exceptions
 
 
-def test_usage_page_shows_tokens_on_a_plan_with_no_dollar_amount(client, chrome_page):
-    sid = wb.create(client)
-    start(chrome_page, client, sid)
-    chrome_page.eval("""(() => {
+def test_usage_page_shows_tokens_on_a_plan_with_no_dollar_amount(page):
+    page.open_session()
+    page.eval("""(() => {
       const items = [{ service: view.state.service, plan: true, model: 'test', updated: Date.now() / 1000,
         cost: 0, input: 350, output: 20 }];
       const real = window.fetch;
       window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage')
         ? Promise.resolve(new Response(JSON.stringify({items}))) : real(path, options);
     })()""")
-    chrome_page.eval("void openSettings('usage')")
-    chrome_page.wait_for("Boolean(document.querySelector('.usage-empty'))")
-    assert chrome_page.eval("document.querySelector('.usage-empty').textContent") == "370 tokens used in this period."
-    assert not chrome_page.exceptions
+    page.eval("void openSettings('usage')")
+    page.wait_for("Boolean(document.querySelector('.usage-empty'))")
+    assert page.eval("document.querySelector('.usage-empty').textContent") == "370 tokens used in this period."
+    assert not page.exceptions
 
 
-def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chrome_page):
-    chrome_page.call("Emulation.setLocaleOverride", {"locale": "en_US"})
-    sid = wb.create(client)
-    start(chrome_page, client, sid)
-    chrome_page.set_viewport(1280, 1150)
-    chrome_page.eval(FAKE_USAGE)
-    chrome_page.eval("void openSettings('usage')")
-    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-model'))")
+def test_usage_page_leads_with_the_total_and_shows_each_models_share(page):
+    page.open_session()
+    page.set_viewport(1280, 1150)
+    page.eval(FAKE_USAGE)
+    page.eval("void openSettings('usage')")
+    page.wait_for("Boolean(document.querySelector('dialog.settings .usage-model'))")
     # the last 7 days first, then this month and this year
-    assert chrome_page.eval("[...document.querySelectorAll('.usage-head .seg button')].map(b => b.textContent)") \
+    assert page.eval("[...document.querySelectorAll('.usage-head .seg button')].map(b => b.textContent)") \
         == ["7 days", "This month", "This year"]
-    assert chrome_page.eval("document.querySelector('.usage-head .seg button.on').textContent") == "7 days"
-    assert chrome_page.eval("document.querySelector('.usage-total .change').textContent").endswith("the 7 days before")
+    assert page.eval("document.querySelector('.usage-head .seg button.on').textContent") == "7 days"
+    assert page.eval("document.querySelector('.usage-total .change').textContent").endswith("the 7 days before")
     # each model's share is an arc of one ring, and its row in the legend says the same
-    rows = chrome_page.eval("[...document.querySelectorAll('.usage-model')].map(r => "
+    rows = page.eval("[...document.querySelectorAll('.usage-model')].map(r => "
                             "[r.querySelector('.share').textContent, r.querySelector('.amount').textContent])")
     assert rows == [["87%", "$140.00"], ["7%", "$12.00"], ["6%", "$9.00"]]
     ring = "getComputedStyle(document.querySelector('.usage-ring .paint')).backgroundImage"
-    assert chrome_page.eval(ring).startswith("conic-gradient(") and "color-mix" not in chrome_page.eval(ring)
-    assert chrome_page.eval("document.querySelector('.usage-ring .middle b').textContent") == "$161.00"
-    chrome_page.eval("document.querySelectorAll('.usage-model')[1].dispatchEvent(new MouseEvent('mouseenter'))")
-    assert chrome_page.eval("document.querySelector('.usage-ring .middle').textContent").startswith("7%")
-    assert chrome_page.eval("document.querySelectorAll('.usage-model')[1].classList.contains('on')")
+    assert page.eval(ring).startswith("conic-gradient(") and "color-mix" not in page.eval(ring)
+    assert page.eval("document.querySelector('.usage-ring .middle b').textContent") == "$161.00"
+    page.eval("document.querySelectorAll('.usage-model')[1].dispatchEvent(new MouseEvent('mouseenter'))")
+    assert page.eval("document.querySelector('.usage-ring .middle').textContent").startswith("7%")
+    assert page.eval("document.querySelectorAll('.usage-model')[1].classList.contains('on')")
     # this month against the same days of the last one
-    click(chrome_page, "dialog.settings .usage-head .seg button:nth-child(2)")
-    chrome_page.wait_for("document.querySelector('.usage-total .label').textContent === 'Spent this month'")
-    assert chrome_page.eval("document.querySelector('.usage-total .change').textContent").endswith("last month")
-    review_screenshots(chrome_page, "usage-month")
-    click(chrome_page, "dialog.settings .usage-head .seg button:nth-child(3)")
-    chrome_page.wait_for("document.querySelectorAll('.usage-chart .hits > div').length === 12")
+    click(page, "dialog.settings .usage-head .seg button:nth-child(2)")
+    page.wait_for("document.querySelector('.usage-total .label').textContent === 'Spent this month'")
+    assert page.eval("document.querySelector('.usage-total .change').textContent").endswith("last month")
+    review_screenshots(page, "usage-month")
+    click(page, "dialog.settings .usage-head .seg button:nth-child(3)")
+    page.wait_for("document.querySelectorAll('.usage-chart .hits > div').length === 12")
     # a bar a month, January to December, as tall as what was spent then, each painted as the README's benchmark
     # bars are; no amount is shown until the pointer asks
-    paints = chrome_page.eval("[...document.querySelectorAll('.usage-chart .bar')]"
+    paints = page.eval("[...document.querySelectorAll('.usage-chart .bar')]"
                               ".map(b => getComputedStyle(b).backgroundImage)")
     assert len(set(paints)) == 1 and paints[0].count("radial-gradient(") == 2
-    assert chrome_page.eval("getComputedStyle(document.querySelector('.usage-tip')).opacity") == "0"
+    assert page.eval("getComputedStyle(document.querySelector('.usage-tip')).opacity") == "0"
     # the pointer on this month reads it: what was spent then, and by then all the year's spending
-    x, y = chrome_page.eval("(() => {const r = document.querySelectorAll('.usage-chart .hits > div')"
+    x, y = page.eval("(() => {const r = document.querySelectorAll('.usage-chart .hits > div')"
                             "[new Date().getMonth()].getBoundingClientRect();"
                             " return [r.x + r.width / 2, r.bottom - 4]})()")
-    chrome_page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-    chrome_page.wait_for("document.querySelector('.usage-chart').classList.contains('reading')")
-    year = chrome_page.eval("document.querySelector('.usage-total b').textContent")
-    assert chrome_page.eval("document.querySelector('.usage-tip').textContent").endswith(f"{year} to date")
-    review_screenshots(chrome_page, "usage-year")
-    chrome_page.set_viewport(390, 760)
-    assert chrome_page.eval("$('dialog').scrollWidth <= $('dialog').clientWidth")
-    review_screenshots(chrome_page, "usage-narrow")
-    assert not chrome_page.exceptions
+    page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+    page.wait_for("document.querySelector('.usage-chart').classList.contains('reading')")
+    year = page.eval("document.querySelector('.usage-total b').textContent")
+    assert page.eval("document.querySelector('.usage-tip').textContent").endswith(f"{year} to date")
+    review_screenshots(page, "usage-year")
+    page.set_viewport(390, 760)
+    assert page.eval("$('dialog').scrollWidth <= $('dialog').clientWidth")
+    review_screenshots(page, "usage-narrow")
+    assert not page.exceptions
 
 
-def test_sidebar_plan_ring_tracks_active_service_and_shortest_window(client, chrome_page):
-    sid = wb.create(client)
-    start(chrome_page, client, sid)
-    chrome_page.wait_for("!serviceLimits.asking")
-    chrome_page.eval("""(async () => {
+def test_sidebar_plan_ring_tracks_active_service_and_shortest_window(page):
+    page.open_session()
+    page.wait_for("!serviceLimits.asking")
+    page.eval("""(async () => {
       const real = window.fetch;
       const items = [{ service: 'ChatGPT plan', plan: 'plus', state: 'ok', windows: [
         { minutes: 10080, used_percent: 41 }, { minutes: 300, used_percent: 4 }] }];
@@ -124,22 +112,20 @@ def test_sidebar_plan_ring_tracks_active_service_and_shortest_window(client, chr
       await Promise.all([drawService('Other API'), drawService('ChatGPT plan')]);
     })()""")
     ring = "$('service').querySelector('.quota-ring')"
-    assert chrome_page.eval(f"{ring}.style.getPropertyValue('--left')") == "96"
-    assert chrome_page.eval(f"{ring}.offsetWidth > 0 && !{ring}.classList.contains('low')")
-    assert chrome_page.eval("[...$('service-card').querySelectorAll('.left')].map(e => e.textContent)") == [
+    assert page.eval(f"{ring}.style.getPropertyValue('--left')") == "96"
+    assert page.eval(f"{ring}.offsetWidth > 0 && !{ring}.classList.contains('low')")
+    assert page.eval("[...$('service-card').querySelectorAll('.left')].map(e => e.textContent)") == [
         '59% left', '96% left']
-    chrome_page.eval("drawService('Other API')")
-    assert not chrome_page.eval(f"Boolean({ring})")
-    assert not chrome_page.exceptions
+    page.eval("drawService('Other API')")
+    assert not page.eval(f"Boolean({ring})")
+    assert not page.exceptions
 
 
-def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_money_spent(client, chrome_page):
-    chrome_page.call("Emulation.setLocaleOverride", {"locale": "en_US"})
-    sid = wb.create(client)
-    start(chrome_page, client, sid)
-    mine = chrome_page.eval("view.state.service")
+def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_money_spent(page):
+    page.open_session()
+    mine = page.eval("view.state.service")
     assert mine
-    chrome_page.eval("""(() => {
+    page.eval("""(() => {
       const now = Date.now() / 1000, row = (id, service, plan, cost) => ({ id, updated: now - 60, cost, plan, service,
         cost_known: true, model: 'gpt-6.1-sol', input: 1000, output: 10 });
       const items = [row('a', %r, false, 5), row('b', 'ChatGPT plan', true, 2),
@@ -152,23 +138,23 @@ def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_mone
       window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage') ? answer({ items, note: '' })
         : String(path).startsWith('/api/workbench/limits') ? answer({ items: limits }) : real(path, options);
     })()""" % mine)
-    chrome_page.eval("void openSettings('usage')")
-    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-filter select'))")
+    page.eval("void openSettings('usage')")
+    page.wait_for("Boolean(document.querySelector('dialog.settings .usage-filter select'))")
     picked = "document.querySelector('dialog.settings .usage-filter select')"
-    assert chrome_page.eval(f"[{picked}.value, [...{picked}.options].map(o => o.textContent)]") \
+    assert page.eval(f"[{picked}.value, [...{picked}.options].map(o => o.textContent)]") \
         == [mine, ["All services", mine, "ChatGPT plan", "gateway.example"]]
     total = "document.querySelector('.usage-total b').textContent"
-    assert chrome_page.eval(total) == "$5.00"
-    assert not chrome_page.eval("Boolean(document.querySelector('.usage-limits'))")     # not this service's limits
+    assert page.eval(total) == "$5.00"
+    assert not page.eval("Boolean(document.querySelector('.usage-limits'))")     # not this service's limits
     choose = picked + ".value = %r; " + picked + ".dispatchEvent(new Event('change'))"
-    chrome_page.eval(choose % "ChatGPT plan")
-    chrome_page.wait_for(f"{total} === '$2.00'")
-    assert chrome_page.eval("document.querySelector('.usage-total .label').textContent") \
+    page.eval(choose % "ChatGPT plan")
+    page.wait_for(f"{total} === '$2.00'")
+    assert page.eval("document.querySelector('.usage-total .label').textContent") \
         == "Covered by your plan in the last 7 days, at API prices"
-    assert chrome_page.eval("[...document.querySelectorAll('.usage-limit')].map(r => "
+    assert page.eval("[...document.querySelectorAll('.usage-limit')].map(r => "
                             "[r.querySelector('.what b').textContent, r.querySelector('.left').textContent, "
                             "r.querySelector('.ring').style.getPropertyValue('--left')])") \
         == [["5h limit", "96% left", "96"], ["Weekly limit", "59% left", "59"]]
-    chrome_page.eval(choose % "")
-    chrome_page.wait_for(f"{total} === '$47.00'")
-    assert chrome_page.eval("document.querySelector('.usage-total .label').textContent") == "Spent in the last 7 days"
+    page.eval(choose % "")
+    page.wait_for(f"{total} === '$47.00'")
+    assert page.eval("document.querySelector('.usage-total .label').textContent") == "Spent in the last 7 days"

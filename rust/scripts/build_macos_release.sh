@@ -33,7 +33,10 @@ echo "1/4 Creating macOS ZIP ($ZIP_NAME)..."
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$DIST_DIR/$ZIP_NAME"
 
 echo "2/4 Creating macOS DMG ($DMG_NAME) with /Applications drag target..."
-DMG_STAGE="$(mktemp -d)"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+DMG_STAGE="$STAGE/dmg"
+mkdir "$DMG_STAGE"
 cp -R "$APP_DIR" "$DMG_STAGE/Freehand.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 hdiutil create \
@@ -42,10 +45,9 @@ hdiutil create \
   -ov \
   -format UDZO \
   "$DIST_DIR/$DMG_NAME" >/dev/null
-rm -rf "$DMG_STAGE"
 
 echo "3/4 Creating native macOS PKG installer ($PKG_NAME)..."
-PKG_STAGE="$(mktemp -d)"
+PKG_STAGE="$STAGE/pkg"
 PKG_ROOT="$PKG_STAGE/root"
 PKG_SCRIPTS="$PKG_STAGE/scripts"
 mkdir -p "$PKG_ROOT/Applications" "$PKG_SCRIPTS"
@@ -54,7 +56,6 @@ cp -R "$APP_DIR" "$PKG_ROOT/Applications/Freehand.app"
 cat > "$PKG_SCRIPTS/postinstall" <<'POSTINSTALL'
 #!/bin/sh
 if [ -d "/Applications/Freehand.app" ]; then
-  /usr/bin/xattr -cr "/Applications/Freehand.app" 2>/dev/null || true
   if [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ] && [ ! -e "/usr/local/bin/freehand-rs" ]; then
     ln -s "/Applications/Freehand.app/Contents/MacOS/freehand" "/usr/local/bin/freehand-rs" 2>/dev/null || true
   fi
@@ -74,14 +75,13 @@ pkgbuild \
 productbuild \
   --package "$PKG_STAGE/component.pkg" \
   "$DIST_DIR/$PKG_NAME" >/dev/null
-rm -rf "$PKG_STAGE"
 
 echo "4/4 Creating standalone CLI archive ($CLI_TAR_NAME)..."
-CLI_STAGE="$(mktemp -d)"
+CLI_STAGE="$STAGE/cli"
+mkdir "$CLI_STAGE"
 cp "$CLI_BIN" "$CLI_STAGE/freehand"
 codesign --force --sign - "$CLI_STAGE/freehand"
 tar -C "$CLI_STAGE" -czf "$DIST_DIR/$CLI_TAR_NAME" freehand
-rm -rf "$CLI_STAGE"
 
 (
   cd "$DIST_DIR"

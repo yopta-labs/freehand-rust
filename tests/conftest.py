@@ -1,129 +1,86 @@
-import argparse
-import hashlib
+"""Изолированные браузерные тесты на настоящем сервере freehand web."""
+import json
 import os
-import warnings
+import select
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
+from playwright.sync_api import sync_playwright
+
+from browser_ui import BrowserPage
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def shard(value):
-    try:
-        index, count = (int(part) for part in value.split("/"))
-        if 1 <= index <= count:
-            return index, count
-    except ValueError:
-        pass
-    raise argparse.ArgumentTypeError("shard must be INDEX/COUNT with 1 <= INDEX <= COUNT")
-
-
-def pytest_addoption(parser):
-    parser.addoption("--suite", choices=("all", "core", "browser"), default="all",
-                     help="Run all tests, non-browser tests, or real-browser tests")
-    parser.addoption("--shard", type=shard, help="Run one deterministic shard, e.g. 1/3")
-    parser.addoption("--require-browser", action="store_true", help="Fail instead of skipping missing browser tests")
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_collection_modifyitems(config, items):
-    suite, partition = config.getoption("--suite"), config.getoption("--shard")
-    selected, deselected = [], []
-    for item in items:
-        if "chrome_binary" in item.fixturenames:
-            item.add_marker(pytest.mark.browser)
-        browser = item.get_closest_marker("browser") is not None
-        keep = suite == "all" or browser == (suite == "browser")
-        if keep and partition:
-            index, count = partition
-            bucket = int.from_bytes(hashlib.sha256(item.nodeid.encode()).digest()[:8], "big") % count
-            keep = bucket == index - 1
-        (selected if keep else deselected).append(item)
-    if deselected:
-        config.hook.pytest_deselected(items=deselected)
-        items[:] = selected
+@pytest.fixture(scope="session")
+def browser():
+    chrome = os.environ.get("FREEHAND_CHROME") or next(
+        (path for path in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            shutil.which("google-chrome"),
+            shutil.which("google-chrome-stable"),
+            shutil.which("chromium"),
+            shutil.which("chromium-browser"),
+        ) if path and os.access(path, os.X_OK)), None)
+    with sync_playwright() as playwright:
+        chrome = chrome or playwright.chromium.executable_path
+        if not os.access(chrome, os.X_OK):
+            pytest.fail("Установите Chrome или укажите путь к Chromium в FREEHAND_CHROME")
+        instance = playwright.chromium.launch(
+            executable_path=chrome,
+            args=["--blink-settings=primaryHoverType=2,availableHoverTypes=2,"
+                  "primaryPointerType=4,availablePointerTypes=4"],
+        )
+        yield instance
+        instance.close()
 
 
 @pytest.fixture
-def chrome_binary():
-    # The dependency follows a page fixture when another module imports or renames it.
-    from test_web_e2e import _find_chrome
-    chrome = _find_chrome()
-    if not chrome:
-        pytest.skip("Chrome/Chromium not installed")
-    return chrome
+def open_page(tmp_path, browser):
+    binary = Path(os.environ.get("FREEHAND_BIN", ROOT / "rust/target/debug/freehand")).resolve()
+    if not binary.is_file():
+        pytest.fail(f"Соберите CLI или укажите FREEHAND_BIN. Нет файла {binary}")
+    home, project = tmp_path / "profile", tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    config = {
+        "provider": "openai-responses", "api_base": "http://127.0.0.1:1/v1", "model": "gpt-4.1",
+        "auth": "none", "next_question": False, "projects": {str(project): "trusted"},
+    }
+    (home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(tmp_path), "FREEHAND_HOME": str(home),
+        "LANG": "en_US.UTF-8", "TMPDIR": str(tmp_path),
+    }
+    with subprocess.Popen([binary, "web", "--no-open", "--json"], cwd=project, env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as server:
+        try:
+            if not select.select([server.stdout], [], [], 15)[0]:
+                pytest.fail("Сервер freehand web не запустился за 15 секунд")
+            url = json.loads(server.stdout.readline())["url"]
+            with browser.new_context(locale="en-US", reduced_motion="reduce",
+                                     viewport={"width": 1280, "height": 860}) as context:
+                ui = BrowserPage(context.new_page(), home, project)
 
+                def launch(init_script=None):
+                    if init_script is not None:
+                        ui.tab.add_init_script(init_script)
+                    ui.navigate(url)
+                    return ui
 
-def pytest_sessionstart(session):
-    # A shell without job control starts a background job (`pytest &`) with SIGINT ignored, and every process the
-    # tests start would inherit that: the tests that interrupt one would then wait for an exit that never comes.
-    import signal
-    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-    if session.config.getoption("--require-browser"):
-        from test_web_e2e import _find_chrome
-        if not _find_chrome():
-            raise pytest.UsageError("UI tests require Chrome/Chromium. Install it or set FREEHAND_CHROME.")
-
-
-def pytest_sessionfinish(session, exitstatus):
-    session.config._freehand_exit_status = int(exitstatus)
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_unconfigure(config):
-    """A test that fails with the interface still running leaves prompt_toolkit waiting for a key on a thread of
-    asyncio's pool. On Windows that wait is not interruptible and Python joins the pool before it exits, so the run
-    would report its results and then never end. The reports are written by now; leave at once."""
-    import sys
-    import threading
-    waiting = [t for t in threading.enumerate() if t.name.startswith("asyncio_")]
-    if os.name == "nt" and waiting and hasattr(config, "_freehand_exit_status"):
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(config._freehand_exit_status)
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item, call):
-    outcome = yield
-    report = outcome.get_result()
-    directory = os.environ.get("FREEHAND_UI_ARTIFACTS")
-    if report.failed and directory:
-        from test_web_e2e import CDPPage
-        for index, page in enumerate(CDPPage.live):
+                yield launch
+                assert not ui.exceptions
+        finally:
+            server.terminate()
             try:
-                page.capture_failure(directory, f"{item.nodeid}-{index}")
-            except Exception as error:
-                warnings.warn(f"Could not capture UI failure artifacts: {type(error).__name__}")
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
 
 
-@pytest.fixture(autouse=True)
-def windows_test_runner(monkeypatch):
-    """What a test runner on Windows lacks: a console (prompt_toolkit asks for the real one whenever an output is
-    not handed to it, as patch_stdout does), and a $SHELL, without which a terminal opens PowerShell where the tests
-    type sh."""
-    if os.name != "nt":
-        return
-    from prompt_toolkit.output import DummyOutput
-
-    from freehand.runtime import osutil
-    monkeypatch.setattr("prompt_toolkit.output.defaults.create_output", lambda *args, **kwargs: DummyOutput())
-    bash = osutil.find_bash()
-    if bash:
-        monkeypatch.setenv("SHELL", bash)
-
-
-@pytest.fixture(autouse=True)
-def isolated_home(tmp_path, monkeypatch):
-    """Never read or write the real ~/.freehand (a real sign-in must not reach the fake servers)."""
-    home = tmp_path / "freehand-home"
-    monkeypatch.setenv("FREEHAND_HOME", str(home))
-    monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
-    for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_PYTHON"):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)      # tests talk to fake servers only
-    # naming a session takes a model call of its own, which scripted fake servers do not expect; tests of it turn it on
-    monkeypatch.setattr("freehand.session.auto_titles", lambda: False)
-    # nor a model list fetched ahead of a picker (the tests of it turn it on); each test starts with none kept
-    monkeypatch.setattr("freehand.ui.WARM", False)
-    monkeypatch.setattr("freehand.ui._models_seen", {})
-    return home
+@pytest.fixture
+def page(open_page):
+    return open_page()
