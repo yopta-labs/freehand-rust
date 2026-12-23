@@ -1,3 +1,10 @@
 # One set of line endings on every system: the system prompt and the pages of the web interface are sent as they are
 # on disk, and a shell script with Windows line endings does not run.
 * text=auto eol=lf
+
+# Тесты Microsoft FreeHand храним для сверки. В статистику включаем те, которые адаптировали для Freehand Rust.
+tests/*.py linguist-vendored
+tests/*.js linguist-vendored
+tests/test_web_timeline.py -linguist-vendored
+tests/test_web_usage.py -linguist-vendored
+tests/test_web_voice.py -linguist-vendored
