@@ -29,7 +29,7 @@ hmac = "0.12"
 libc = "0.2"
 open = "5.3"
 rand = "0.8"
-ratatui = "0.29"
+ratatui = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }
 rfd = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
