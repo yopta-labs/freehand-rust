@@ -6,6 +6,7 @@ pub mod pty_terminal;
 pub mod routes;
 pub mod security;
 pub mod sqlite_state;
+mod updates;
 pub mod workbench;
 
 use crate::controller::ControllerHub;

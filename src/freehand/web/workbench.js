@@ -2661,8 +2661,6 @@
           keepDraft(); saveDrafts(); await window.freehandStorage.flush(); await desktop.restartService();
         }
       })));
-      if (desktop?.checkUpdates) help.push(card(tr("Updates", "更新"), "", button(tr("Check for updates", "检查更新"),
-        async () => { const result = await desktop.checkUpdates(); toast(result.message); })));
       const config = card(tr("Configuration", "配置"), data.config_ok ? "" : data.config_error,
         value(data.config_ok ? tr("Valid", "有效") : tr("Invalid", "无效")));
       if (!data.config_ok) config.append(button(tr("Back up and reset…", "备份并重置…"), async () => {

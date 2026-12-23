@@ -5970,6 +5970,43 @@ function card(title, detail, ...controls) {
   return row;
 }
 
+function updateCard() {
+  const zh = document.documentElement.lang === "zh-CN";
+  const check = el("button", "btn", "Check for updates");
+  check.type = "button";
+  const row = card(zh ? "更新" : "Updates", "Yopta Labs · GitHub", check);
+  const status = row.querySelector(".what span");
+  status.setAttribute("role", "status");
+  const link = el("a", "", zh ? "查看发布页面" : "Open releases");
+  link.href = desktop.releasesUrl;
+  link.rel = "noreferrer";
+  check.addEventListener("click", async () => {
+    check.disabled = true;
+    status.textContent = zh ? "正在检查更新…" : "Checking for updates…";
+    try {
+      const result = await desktop.checkUpdates();
+      if (result?.status === "current") {
+        status.textContent = zh ? "已是最新版本。" : "Freehand is up to date.";
+      } else if (result?.status === "ahead") {
+        status.textContent = zh ? "已安装的版本比最新发布版更新。" : "This build is newer than the latest release.";
+      } else if (result?.status === "available") {
+        status.textContent = zh ? "新版本可用。" : "An update is available. ";
+        link.textContent = (zh ? "查看版本 " : "View release ") + "v" + result.latest;
+        status.append(link);
+      } else {
+        throw new Error("Update check failed");
+      }
+    } catch {
+      status.textContent = zh ? "无法检查更新。" : "Could not check for updates. ";
+      link.textContent = zh ? "查看发布页面" : "Open releases";
+      status.append(link);
+    } finally {
+      check.disabled = false;
+    }
+  });
+  return row;
+}
+
 // an on/off choice, drawn as the system draws one
 function toggle(on, change, label) {
   const button = el("button", "switch");
@@ -6292,7 +6329,9 @@ async function openSettings(tab = null, adding = null) {
         words.append(el("b", "", `Freehand ${data.version}`),
                      el("span", "", "One loop, one bash tool, and a transcript the model edits itself."));
         hero.append(mark, words);
-        pane.append(hero, el("h3", "", "Where things are"));
+        pane.append(hero);
+        if (desktop?.checkUpdates) pane.append(updateCard());
+        pane.append(el("h3", "", "Where things are"));
         for (const [label, path] of [["Settings", data.paths.config], ["Conversations", data.paths.sessions]]) {
           const button = el("button", "btn", "Copy path");
           button.type = "button";

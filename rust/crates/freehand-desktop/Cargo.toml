@@ -3,6 +3,7 @@ name = "freehand-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Tauri v2 native desktop shell for Freehand (replacing Electron 45 + bundled Python)."
 
 [[bin]]

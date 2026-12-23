@@ -3830,12 +3830,7 @@ async fn handle_desktop_post(
                 json_ok(json!({ "ok": false }))
             }
         }
-        "check-updates" => json_ok(json!({
-            "message": format!(
-                "Freehand Rust + Tauri v{}. Check for updates at https://github.com/Sinka-ai/FreeHand/releases/latest",
-                VERSION
-            )
-        })),
+        "check-updates" => json_ok(json!(crate::updates::check().await)),
         _ => json_ok(json!({ "ok": true })),
     }
 }

@@ -3,6 +3,7 @@ name = "freehand-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core ReAct agent loop, single bash tool, self-managed transcript.json, providers, and shadow-git snapshots for Freehand."
 
 [dependencies]

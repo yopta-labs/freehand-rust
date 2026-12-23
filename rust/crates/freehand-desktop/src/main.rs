@@ -1148,6 +1148,7 @@ fn create_notice_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 
 fn build_preload_init_script(auth_token: &str) -> String {
     let has_voice = cfg!(voice_input);
+    let repository = env!("CARGO_PKG_REPOSITORY");
     let platform = if cfg!(target_os = "macos") {
         "darwin"
     } else if cfg!(target_os = "windows") {
@@ -1428,9 +1429,8 @@ fn build_preload_init_script(auth_token: &str) -> String {
         try {{ document.body.inert = false; }} catch (_) {{}}
       }}
     }},
-    checkUpdates: async () => ({{
-      message: (await postDesktop("check-updates")).message || "Could not check for updates. Visit https://github.com/Sinka-ai/FreeHand/releases/latest"
-    }}),
+    releasesUrl: "{repository}/releases/latest",
+    checkUpdates: () => postDesktop("check-updates"),
     saveUIState: async (changes) => {{ await postDesktop("save-ui-state", {{ changes }}); }},
     ackUIState: async (changes) => {{ await postDesktop("ack-ui-state", {{ changes }}); }},
     attention: () => {{
@@ -2201,6 +2201,15 @@ global.window.__TAURI__ = {{
     assert(listening);
     assert.strictEqual(result.text, "Привет");
   }}
+  assert.strictEqual(window.freehandDesktop.releasesUrl, "https://github.com/yopta-labs/freehand-rust/releases/latest");
+  global.fetch = async (url, options) => {{
+    assert.strictEqual(url, "/api/desktop/check-updates");
+    assert.strictEqual(options.method, "POST");
+    return {{ ok: true, json: async () => ({{ status: "available", latest: "0.0.10" }}) }};
+  }};
+  assert.deepStrictEqual(await window.freehandDesktop.checkUpdates(), {{ status: "available", latest: "0.0.10" }});
+  global.fetch = async () => {{ throw new Error("offline"); }};
+  assert.deepStrictEqual(await window.freehandDesktop.checkUpdates(), {{}});
   assert.strictEqual(typeof window.freehandDesktop.pathFor, "function");
   assert.strictEqual(typeof window.freehandNotice.onNotice, "function");
 

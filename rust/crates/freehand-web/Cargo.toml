@@ -3,6 +3,7 @@ name = "freehand-web"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Axum loopback HTTP + SSE server compatible with Freehand's vanilla-JS Web UI and Workbench."
 
 [dependencies]
@@ -19,6 +20,7 @@ open.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
