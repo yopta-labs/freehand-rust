@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 use tauri::{ipc::Channel, State, WebviewWindow};
 use tokio_util::sync::CancellationToken;
 
@@ -29,18 +30,35 @@ struct Job {
     cancel: CancellationToken,
 }
 
+const MODEL_IDLE: Duration = Duration::from_secs(5 * 60);
+
+type Idle<T> = Arc<Mutex<Option<(Instant, T)>>>;
+
+fn evict_idle<T>(cache: &Idle<T>, now: Instant) {
+    // An earlier timer must not release a more recent recording's model.
+    let retired = cache
+        .lock()
+        .unwrap()
+        .take_if(|(since, _)| now.duration_since(*since) >= MODEL_IDLE);
+    drop(retired);
+}
+
 #[derive(Default)]
-pub struct Voice(Mutex<Option<Arc<Job>>>);
+pub struct Voice {
+    current: Mutex<Option<Arc<Job>>>,
+    cached: Idle<gigaam::Model>,
+}
 
 impl Voice {
     pub fn close(&self) {
-        if let Some(job) = self.0.lock().unwrap().as_ref() {
+        if let Some(job) = self.current.lock().unwrap().as_ref() {
             job.cancel.cancel();
         }
+        self.cached.lock().unwrap().take();
     }
 
     fn begin(&self, id: u32) -> Result<Arc<Job>> {
-        let mut current = self.0.lock().unwrap();
+        let mut current = self.current.lock().unwrap();
         ensure!(current.is_none(), "Voice input is still busy");
         let job = Arc::new(Job {
             id,
@@ -51,7 +69,7 @@ impl Voice {
     }
 
     fn stop(&self, id: u32, cancel: bool) {
-        let current = self.0.lock().unwrap();
+        let current = self.current.lock().unwrap();
         if let Some(job) = current.as_ref().filter(|j| j.id == id) {
             if cancel {
                 job.cancel.cancel();
@@ -67,15 +85,21 @@ impl Voice {
             return Ok(Value::Null);
         }
         let job = self.begin(id)?;
-        let result = execute(action, job, updates).await;
-        self.0.lock().unwrap().take();
+        let result = execute(action, job, updates, self.cached.clone()).await;
+        self.current.lock().unwrap().take();
         result
     }
 }
 
-async fn execute(action: Action, job: Arc<Job>, updates: Channel<Value>) -> Result<Value> {
+async fn execute(
+    action: Action,
+    job: Arc<Job>,
+    updates: Channel<Value>,
+    cached: Idle<gigaam::Model>,
+) -> Result<Value> {
     let dir = freehand_home().join("models/gigaam-v4-rnnt-stream-int8");
     if matches!(action, Action::Install) {
+        cached.lock().unwrap().take();
         tokio::select! {
             _ = job.cancel.cancelled() => return Ok(Value::Null),
             result = weights::install(&dir, |percent| Ok(updates.send(json!({"percent": percent}))?)) => {
@@ -85,18 +109,39 @@ async fn execute(action: Action, job: Arc<Job>, updates: Channel<Value>) -> Resu
         }
     }
     tokio::task::spawn_blocking(move || {
-        if !weights::installed(&dir) {
-            return Ok(json!({"missing": true}));
-        }
         if job.cancel.is_cancelled() {
             return Ok(Value::Null);
         }
-        let model = gigaam::Recognizer::load(&dir)
-            .map_err(|err| anyhow::anyhow!("Could not load GigaAM: {err:#}"))?;
+        let warm = cached.lock().unwrap().take();
+        let mut model = match warm {
+            Some((_, model)) => model,
+            None => {
+                if !weights::installed(&dir) {
+                    return Ok(json!({"missing": true}));
+                }
+                gigaam::Model::load(&dir)
+                    .map_err(|err| anyhow::anyhow!("Could not load GigaAM: {err:#}"))?
+            }
+        };
         if job.cancel.is_cancelled() {
             return Ok(Value::Null);
         }
-        audio::listen(model, &job, updates)
+        let result = audio::listen(model.start()?, &job, updates)?;
+        {
+            let mut slot = cached.lock().unwrap();
+            if job.cancel.is_cancelled() {
+                return Ok(Value::Null);
+            }
+            *slot = Some((Instant::now(), model));
+        }
+        let weak = Arc::downgrade(&cached);
+        tokio::spawn(async move {
+            tokio::time::sleep(MODEL_IDLE).await;
+            if let Some(cache) = weak.upgrade() {
+                tokio::task::spawn_blocking(move || evict_idle(&cache, Instant::now()));
+            }
+        });
+        Ok(result)
     })
     .await?
 }
@@ -126,6 +171,19 @@ pub async fn desktop_voice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_eviction_never_drops_an_active_or_refreshed_model() {
+        let now = Instant::now();
+        let cache = Arc::new(Mutex::new(Some((now, 7))));
+        let (_, active) = cache.lock().unwrap().take().unwrap();
+        evict_idle(&cache, now + MODEL_IDLE);
+        *cache.lock().unwrap() = Some((now + MODEL_IDLE, active));
+        evict_idle(&cache, now + MODEL_IDLE + Duration::from_secs(1));
+        assert_eq!(cache.lock().unwrap().unwrap().1, 7);
+        evict_idle(&cache, now + MODEL_IDLE * 2);
+        assert!(cache.lock().unwrap().is_none());
+    }
 
     #[test]
     fn only_the_current_recording_can_be_stopped() {

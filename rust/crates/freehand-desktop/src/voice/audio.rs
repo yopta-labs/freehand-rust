@@ -86,7 +86,7 @@ impl Resample {
     }
 }
 
-pub fn listen(mut model: Recognizer, job: &Job, updates: Channel<Value>) -> Result<Value> {
+pub fn listen(mut model: Recognizer<'_>, job: &Job, updates: Channel<Value>) -> Result<Value> {
     let device = cpal::default_host()
         .default_input_device()
         .context("No default microphone found")?;

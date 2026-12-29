@@ -185,6 +185,17 @@ impl Agent {
         // 1. Check for external/user edits to transcript.json between turns
         self.process_transcript_edit(true, trace.as_mut(), &emit);
 
+        let repaired = self
+            .transcript
+            .repair_tool_pairs(&self.session.config.provider, self.session.meta.turn)?;
+        if repaired > 0 {
+            self.session.append_journal(
+                "tool_result_repair",
+                self.session.meta.turn,
+                json!({"added":repaired}),
+            );
+        }
+
         // 2. Take shadow-git pre-turn snapshot and push user message
         let mut checkpoint_commit = None;
         if let Some(input) = user_input {
@@ -225,7 +236,7 @@ impl Agent {
                 &wire_user_text,
                 &input.image_data_urls,
             );
-            self.transcript.save(true)?;
+            self.transcript.save_user_turn()?;
 
             self.session.append_journal(
                 "user",
@@ -253,6 +264,7 @@ impl Agent {
         let mut step_turns = 0u64;
         let mut final_reply = String::new();
         let mut overflow_compacted_this_step = false;
+        let mut restored_this_step = false;
         let end_status: String;
 
         loop {
@@ -268,8 +280,8 @@ impl Agent {
             // Detect any transcript.json edit right before model call
             self.process_transcript_edit(false, trace.as_mut(), &emit);
 
-            // Automatic threshold compaction check before calling the model
-            {
+            // Re-compacting the same rejected snapshot would loop without consuming a turn.
+            if !restored_this_step {
                 let comp_settings = resolve_compaction_settings(&self.session.config);
                 let allow_edge = self.session.config.compaction.is_some();
                 if let Some(limit) =
@@ -370,7 +382,8 @@ impl Agent {
             let turn_out = match provider_res {
                 Ok(out) => {
                     overflow_compacted_this_step = false;
-                    let _ = self.transcript.mark_call_accepted();
+                    restored_this_step = false;
+                    self.transcript.mark_call_accepted()?;
                     out
                 }
                 Err(ProviderError::Cancelled) => {
@@ -390,7 +403,7 @@ impl Agent {
                     break;
                 }
                 Err(ProviderError::TranscriptRejected { status, body })
-                    if self.transcript.edited_pending =>
+                    if self.transcript.edited_pending && !restored_this_step =>
                 {
                     if let Err(error) = self.transcript.revert_to_last_good() {
                         end_status = "error".into();
@@ -398,6 +411,8 @@ impl Agent {
                             format!("Could not restore the last accepted transcript: {error}");
                         break;
                     }
+                    restored_this_step = true;
+                    self.session.meta.last_context_tokens = self.transcript.estimated_tokens();
                     let short_err: String = body.chars().take(1500).collect();
                     let note = format!(
                         "[harness] the API rejected your edited transcript (HTTP {status}); \
@@ -405,7 +420,7 @@ impl Agent {
                     );
                     self.transcript
                         .push_harness_note(&self.session.config.provider, &note);
-                    let _ = self.transcript.save(true);
+                    self.transcript.save(true)?;
                     self.session.append_journal(
                         "context_edit",
                         self.session.meta.turn,
@@ -452,7 +467,7 @@ impl Agent {
 
             // Append model output items to transcript
             self.transcript.items.extend(turn_out.new_transcript_items);
-            self.transcript.save(true)?;
+            self.transcript.save(turn_out.tool_calls.is_empty())?;
 
             // If model made no tool calls, the turn is complete!
             if turn_out.tool_calls.is_empty() {
@@ -569,6 +584,7 @@ impl Agent {
                     "tool",
                     self.session.meta.turn,
                     json!({
+                        "call_id": tc.call_id,
                         "name": tc.name,
                         "args": args_val,
                         "ok": ok,

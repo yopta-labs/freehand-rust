@@ -188,7 +188,8 @@ mod tests {
         }
 
         mgr.revert_to_last_good().unwrap();
-        assert_eq!(mgr.items.len(), 2);
+        assert_eq!(mgr.items.len(), 4);
+        assert_eq!(mgr.items[3]["output"], "edited transcript");
         assert!(!mgr.edited_pending);
     }
 
@@ -537,6 +538,90 @@ mod tests {
             format_vertex_claude_url(&vx_claude),
             "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-east5/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
         );
+    }
+
+    #[tokio::test]
+    async fn ws_rejection_after_live_self_edit_retries_only_the_repaired_history() {
+        let _guard = env_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", dir.path().join("profile"));
+        let work = dir.path().join("project");
+        fs::create_dir(&work).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut session = SessionHandle::create(CreateSessionOpts {
+            cwd: Some(work.clone()),
+            provider: Some("openai-responses".into()),
+            api_base: Some(format!("ws://{}/v1", listener.local_addr().unwrap())),
+            ..Default::default()
+        })
+        .unwrap();
+        session.config.auth = "none".into();
+        let path = TranscriptManager::transcript_path(&session.dir);
+        let command = format!(
+            "printf x >> ran; printf '[]' > '{}'; printf actual-result",
+            path.to_string_lossy().replace('\'', "'\\''")
+        );
+        let server = tokio::spawn(async move {
+            let events = [
+                json!({"type":"response.completed", "response":{"output":[{
+                    "type":"function_call", "name":"bash", "call_id":"edit",
+                    "arguments":json!({"command":command}).to_string()
+                }]}}),
+                json!({"type":"error", "status":400,"error":{"code":"validation_error", "param":"input",
+                    "message":"No tool output found for function call edit."}}),
+                json!({"type":"response.completed", "response":{"output":[{
+                    "type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"done"}]
+                }]}}),
+            ];
+            let mut requests = Vec::new();
+            for event in events {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let mut payload: Value = serde_json::from_str(&raw).unwrap();
+                requests.push(payload["input"].take());
+                ws.send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        let mut agent = Agent::new(session).unwrap();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let result = agent
+            .run_turn(
+                Some(UserTurnInput {
+                    text: "original request".into(),
+                    image_data_urls: vec![],
+                }),
+                Some(events),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.final_reply, "done");
+        let requests = server.await.unwrap();
+        assert!(!requests[1].to_string().contains("original request"));
+        assert!(requests[2].to_string().contains("original request"));
+        for input in &requests[1..] {
+            let pair: Vec<_> = input
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["call_id"] == "edit")
+                .collect();
+            assert_eq!(pair.len(), 2);
+            assert_eq!(pair[0]["type"], "function_call");
+            assert_eq!(pair[1]["type"], "function_call_output");
+            assert!(pair[1]["output"]
+                .as_str()
+                .unwrap()
+                .contains("actual-result"));
+        }
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, AgentEvent::Retry { .. }));
+        }
+        assert_eq!(fs::read(work.join("ran")).unwrap(), b"x");
     }
 
     #[tokio::test]

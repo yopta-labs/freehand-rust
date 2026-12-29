@@ -1,9 +1,11 @@
+use crate::compaction::item_calls_and_results;
 use crate::config::write_atomic_0600;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,7 +40,6 @@ pub struct TranscriptManager {
     pub transcript_sha: String,
     pub saved_len: usize,
     pub edited_pending: bool,
-    last_saved_items: Vec<Value>,
     last_edit_pair: Option<(Vec<Value>, Vec<Value>)>,
 }
 
@@ -78,13 +79,15 @@ impl TranscriptManager {
             }
             Err(err) => return Err(err.into()),
         };
+        // An external edit (or a saved compaction) may outlive the process that made it.
+        let edited_pending =
+            !restore && fs::read(&lg_path).is_ok_and(|raw| sha256_hex(&raw) != sha);
         let mut mgr = Self {
             session_dir: session_dir.to_path_buf(),
             saved_len: items.len(),
-            last_saved_items: items.clone(),
             items,
             transcript_sha: sha,
-            edited_pending: false,
+            edited_pending,
             last_edit_pair: None,
         };
         if restore {
@@ -95,17 +98,21 @@ impl TranscriptManager {
 
     pub fn save(&mut self, good: bool) -> Result<()> {
         self.capture_local_images();
-        let envelope = json!({ "items": self.items });
-        let bytes = serde_json::to_vec_pretty(&envelope)?;
-        let t_path = Self::transcript_path(&self.session_dir);
-        write_atomic_0600(&t_path, &bytes)?;
-        self.transcript_sha = sha256_hex(&bytes);
+        let bytes = transcript_bytes(&self.items)?;
+        let sha = sha256_hex(&bytes);
+        let unchanged = self.transcript_sha == sha;
+        let path = Self::transcript_path(&self.session_dir);
+        if !unchanged || !matches_snapshot(&path, &bytes) {
+            write_atomic_0600(&path, &bytes)?;
+        }
+        self.transcript_sha = sha;
         self.saved_len = self.items.len();
-        self.last_saved_items = self.items.clone();
 
         if good && !self.edited_pending {
-            let lg_path = Self::last_good_path(&self.session_dir);
-            write_atomic_0600(&lg_path, &bytes)?;
+            let backup = Self::last_good_path(&self.session_dir);
+            if !unchanged || !matches_snapshot(&backup, &bytes) {
+                write_atomic_0600(&backup, &bytes)?;
+            }
         }
         Ok(())
     }
@@ -122,47 +129,190 @@ impl TranscriptManager {
             return TranscriptEditOutcome::Unchanged;
         }
 
-        match parse_transcript_bytes(&raw) {
-            Err(e) => {
-                // Suppress repeated error notifications for the exact same broken bytes
-                self.transcript_sha = disk_sha;
-                TranscriptEditOutcome::Invalid {
-                    error: e.to_string(),
+        self.adopt_edit(&raw).unwrap_or_else(|error| {
+            self.transcript_sha = disk_sha;
+            TranscriptEditOutcome::Invalid {
+                error: error.to_string(),
+            }
+        })
+    }
+
+    fn adopt_edit(&mut self, raw: &[u8]) -> Result<TranscriptEditOutcome> {
+        let mut edited = parse_transcript_bytes(raw)?;
+        let before_items = self.saved_len.min(self.items.len());
+        let (before, tail) = self.items.split_at(before_items);
+        let after_items = edited.len();
+        let tokens_before = estimate_items_tokens(before);
+        let tokens_after = estimate_items_tokens(&edited);
+        let after = edited.clone();
+
+        // The editing command can remove its own call. Keep the actual invocation with its
+        // live result; never restore arbitrary older calls deliberately removed by an edit.
+        if !tail.is_empty() {
+            let live: HashSet<_> = tail
+                .iter()
+                .flat_map(|i| item_calls_and_results(i).1)
+                .collect();
+            let kept: HashSet<_> = edited
+                .iter()
+                .flat_map(|i| item_calls_and_results(i).0)
+                .collect();
+            for item in before {
+                let (calls, _) = item_calls_and_results(item);
+                if calls
+                    .iter()
+                    .any(|id| live.contains(id) && !kept.contains(id))
+                {
+                    edited.push(item.clone());
                 }
             }
-            Ok(disk_items) => {
-                let before_items = self.saved_len.min(self.items.len());
-                let before_slice = if !self.last_saved_items.is_empty() {
-                    self.last_saved_items.clone()
-                } else {
-                    self.items[..before_items].to_vec()
-                };
-                let tokens_before = estimate_items_tokens(&self.items[..before_items]);
-                let tokens_after = estimate_items_tokens(&disk_items);
-                let tail: Vec<Value> = if self.saved_len < self.items.len() {
-                    self.items[self.saved_len..].to_vec()
-                } else {
-                    Vec::new()
-                };
-                let after_items = disk_items.len();
-                let tail_items = tail.len();
-                self.last_edit_pair = Some((before_slice, disk_items.clone()));
-                let mut merged = disk_items;
-                merged.extend(tail);
-                self.items = merged;
-                self.edited_pending = true;
-                self.capture_local_images();
-                let _ = self.save(false);
+            edited.extend_from_slice(tail);
+        }
+        validate_tool_pairs(&edited)?;
+        let tail_items = edited.len() - after_items;
+        if !self.edited_pending
+            && (!tail.is_empty() || !Self::last_good_path(&self.session_dir).exists())
+        {
+            // Rollback must include commands already executed, not just the pre-execution snapshot.
+            self.write_rollback(&self.items)?;
+        }
+        let previous = std::mem::replace(&mut self.items, edited);
+        let pending = self.edited_pending;
+        self.edited_pending = true;
+        if let Err(error) = self.save(false) {
+            self.items = previous;
+            self.edited_pending = pending;
+            return Err(error);
+        }
+        let mut previous = previous;
+        previous.truncate(before_items);
+        self.last_edit_pair = Some((previous, after));
+        Ok(TranscriptEditOutcome::Adopted {
+            before_items,
+            after_items,
+            tail_items,
+            tokens_before,
+            tokens_after,
+        })
+    }
 
-                TranscriptEditOutcome::Adopted {
-                    before_items,
-                    after_items,
-                    tail_items,
-                    tokens_before,
-                    tokens_after,
+    fn write_rollback(&self, items: &[Value]) -> Result<()> {
+        validate_tool_pairs(items)?;
+        write_atomic_0600(
+            &Self::last_good_path(&self.session_dir),
+            &transcript_bytes(items)?,
+        )
+    }
+
+    /// A user message sent after an edit belongs to both histories until the API accepts one.
+    pub(crate) fn save_user_turn(&mut self) -> Result<()> {
+        if self.edited_pending {
+            self.capture_local_images();
+            let mut rollback =
+                parse_transcript_bytes(&fs::read(Self::last_good_path(&self.session_dir))?)?;
+            rollback.extend_from_slice(&self.items[self.saved_len..]);
+            self.write_rollback(&rollback)?;
+        }
+        self.save(true)
+    }
+
+    // 0.0.5 could save the invocation only in last_good and the result only in
+    // transcript.json. Reunite an unambiguous pair without discarding either history.
+    fn recover_split_responses(
+        &mut self,
+        mut backup: Vec<Value>,
+        pending: &[(usize, String)],
+    ) -> Result<usize> {
+        let mut insertions = Vec::new();
+        for (index, id) in pending {
+            let call = &backup[*index];
+            anyhow::ensure!(
+                call["type"] == "function_call",
+                "incomplete tool batch in backup"
+            );
+            let mut matching = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item["call_id"] == *id);
+            let Some((mut position, mut output)) = matching.next() else {
+                anyhow::bail!("missing tool result in both transcripts");
+            };
+            if output == call {
+                (position, output) = matching
+                    .next()
+                    .context("missing tool result in both transcripts")?;
+            } else {
+                insertions.push((position, call.clone()));
+            }
+            anyhow::ensure!(
+                output["type"] == "function_call_output" && matching.next().is_none(),
+                "ambiguous tool result in edited transcript at item #{position}"
+            );
+            backup.push(output.clone());
+        }
+        let mut repaired = self.items.clone();
+        insertions.sort_by_key(|(index, _)| *index);
+        for (position, call) in insertions.into_iter().rev() {
+            repaired.insert(position, call);
+        }
+        validate_tool_pairs(&repaired)?;
+        self.write_rollback(&backup)?;
+        self.items = repaired;
+        self.save(false)?;
+        Ok(pending.len())
+    }
+
+    /// Recover a tool batch interrupted before its outputs reached transcript.json. Only use
+    /// journal entries from this exact turn; unknown execution state must never trigger replay.
+    pub(crate) fn repair_tool_pairs(&mut self, provider: &str, turn: u64) -> Result<usize> {
+        let mut interrupted = !self.edited_pending;
+        if self.edited_pending {
+            let backup =
+                parse_transcript_bytes(&fs::read(Self::last_good_path(&self.session_dir))?)?;
+            interrupted = self.items.starts_with(&backup);
+            if !interrupted && matches!(provider, "openai-responses" | "azure") {
+                let pending = missing_outputs(&backup)?;
+                if !pending.is_empty() {
+                    return self.recover_split_responses(backup, &pending);
                 }
             }
         }
+        let missing = missing_outputs(&self.items)?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let mut outputs = HashMap::new();
+        let journal = self.session_dir.join("log/journal.jsonl");
+        if let Ok(file) = fs::File::open(journal) {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if entry["kind"] == "tool" && entry["turn"] == turn {
+                    if let (Some(id), Some(text)) =
+                        (entry["call_id"].as_str(), entry["output"].as_str())
+                    {
+                        outputs.insert(id.to_owned(), text.to_owned());
+                    }
+                }
+            }
+        }
+        for (index, id) in missing.iter().rev() {
+            let text = outputs
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or("[interrupted before a result was saved; execution status unknown]");
+            self.items
+                .insert(index + 1, tool_result(provider, id, text));
+        }
+        validate_tool_pairs(&self.items)?;
+        if interrupted {
+            self.edited_pending = false;
+        }
+        self.save(true)?;
+        Ok(missing.len())
     }
 
     /// Takes the `(before_items, after_items)` pair captured by the most recent `load_if_edited()`, if any.
@@ -175,6 +325,7 @@ impl TranscriptManager {
         let lg_path = Self::last_good_path(&self.session_dir);
         let raw = fs::read(&lg_path)?;
         let items = parse_transcript_bytes(&raw)?;
+        validate_tool_pairs(&items)?;
         self.items = items;
         self.edited_pending = false;
         self.save(true)?;
@@ -323,32 +474,7 @@ impl TranscriptManager {
     }
 
     pub fn push_tool_result(&mut self, provider: &str, call_id: &str, output: &str) {
-        match provider {
-            "openai-responses" | "azure" => {
-                self.items.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": output
-                }));
-            }
-            "anthropic" | "bedrock" | "azure-claude" | "vertex-claude" => {
-                self.items.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "content": output
-                    }]
-                }));
-            }
-            _ => {
-                self.items.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": output
-                }));
-            }
-        }
+        self.items.push(tool_result(provider, call_id, output));
     }
 
     pub fn summarize_context(&self) -> Vec<ContextItemInfo> {
@@ -360,13 +486,99 @@ impl TranscriptManager {
     }
 }
 
+fn tool_result(provider: &str, call_id: &str, output: &str) -> Value {
+    match provider {
+        "openai-responses" | "azure" => {
+            json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output
+            })
+        }
+        "anthropic" | "bedrock" | "azure-claude" | "vertex-claude" => {
+            json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": output
+                }]
+            })
+        }
+        _ => {
+            json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": output
+            })
+        }
+    }
+}
+
+fn missing_outputs(items: &[Value]) -> Result<Vec<(usize, String)>> {
+    let mut pending = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let (calls, results) = item_calls_and_results(item);
+        for id in calls {
+            anyhow::ensure!(
+                pending.insert(id, index).is_none(),
+                "duplicate tool call at item #{index}"
+            );
+        }
+        for id in results {
+            anyhow::ensure!(
+                pending.remove(&id).is_some(),
+                "unmatched tool result at item #{index}"
+            );
+        }
+    }
+    let mut missing: Vec<_> = pending.into_iter().map(|(id, index)| (index, id)).collect();
+    missing.sort_unstable();
+    Ok(missing)
+}
+
+fn validate_tool_pairs(items: &[Value]) -> Result<()> {
+    anyhow::ensure!(
+        missing_outputs(items)?.is_empty(),
+        "tool call without a result"
+    );
+    Ok(())
+}
+
+fn transcript_bytes(items: &[Value]) -> Result<Vec<u8>> {
+    // Serialize the borrowed slice: json! would first copy the entire history into a new DOM.
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        items: &'a [Value],
+    }
+    Ok(serde_json::to_vec_pretty(&Envelope { items })?)
+}
+
+fn matches_snapshot(path: &Path, bytes: &[u8]) -> bool {
+    // An editor can replace either file between saves, including with a symlink or a public file.
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != bytes.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
+            return false;
+        }
+    }
+    fs::read(path).is_ok_and(|raw| raw == bytes)
+}
+
 pub fn parse_transcript_bytes(raw: &[u8]) -> Result<Vec<Value>> {
-    let v: Value = serde_json::from_slice(raw)?;
-    let arr = if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
-        items.clone()
-    } else if let Some(items) = v.as_array() {
-        items.clone()
-    } else {
+    let value: Value = serde_json::from_slice(raw)?;
+    let array = match value {
+        Value::Object(mut obj) => obj.remove("items").unwrap_or_default(),
+        other => other,
+    };
+    let Value::Array(arr) = array else {
         return Err(anyhow!(
             "transcript.json must be an object {{\"items\": [...]}} or a JSON array"
         ));
@@ -603,5 +815,225 @@ fn first_line_preview(s: &str) -> String {
         format!("{head}…")
     } else {
         line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    const RESPONSES: &str = "openai-responses";
+
+    fn call(id: &str) -> Value {
+        json!({"type":"function_call", "name":"bash", "call_id":id, "arguments":"{}"})
+    }
+
+    #[test]
+    fn live_results_survive_compaction_restart_and_rejection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        tm.push_user_message(RESPONSES, "original", &[]);
+        tm.save(true)?;
+        tm.items.extend([call("one"), call("two")]);
+        tm.save(false)?;
+        let path = TranscriptManager::transcript_path(dir.path());
+        fs::write(&path, serde_json::to_vec(&json!([call("one")]))?)?;
+        tm.push_tool_result(RESPONSES, "one", "first");
+        tm.push_tool_result(RESPONSES, "two", "second");
+        let original = tm.items.clone();
+        assert!(matches!(
+            tm.load_if_edited(),
+            TranscriptEditOutcome::Adopted { .. }
+        ));
+        assert_eq!(tm.items, original[1..]);
+        let mut resumed = TranscriptManager::load_or_init(dir.path())?;
+        assert!(resumed.edited_pending);
+        resumed.push_user_message(RESPONSES, "next", &[]);
+        resumed.save_user_turn()?;
+        resumed.revert_to_last_good()?;
+        assert_eq!(&resumed.items[..5], original);
+        assert_eq!(extract_item_text(&resumed.items[5]), "next");
+        assert!(!TranscriptManager::load_or_init(dir.path())?.edited_pending);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_split_pair_keeps_both_histories_and_the_real_result() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        tm.push_user_message(RESPONSES, "original", &[]);
+        tm.items.push(call("edit"));
+        tm.save(true)?;
+        tm.items.clear();
+        tm.push_user_message(RESPONSES, "summary", &[]);
+        tm.push_tool_result(RESPONSES, "edit", "completed");
+        tm.save(false)?;
+        let mut resumed = TranscriptManager::load_or_init(dir.path())?;
+        assert_eq!(resumed.repair_tool_pairs(RESPONSES, 1)?, 1);
+        assert_eq!(extract_item_text(&resumed.items[0]), "summary");
+        assert_eq!(resumed.items[1], call("edit"));
+        assert_eq!(resumed.items[2]["output"], "completed");
+        resumed.revert_to_last_good()?;
+        assert_eq!(extract_item_text(&resumed.items[0]), "original");
+        assert_eq!(resumed.items[1], call("edit"));
+        assert_eq!(resumed.items[2]["output"], "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_legacy_result_preserves_both_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        tm.items.push(call("edit"));
+        tm.save(true)?;
+        tm.items.clear();
+        tm.push_tool_result(RESPONSES, "edit", "first");
+        tm.push_tool_result(RESPONSES, "edit", "second");
+        tm.save(false)?;
+        let files = || -> Result<_> {
+            Ok((
+                fs::read(TranscriptManager::transcript_path(dir.path()))?,
+                fs::read(TranscriptManager::last_good_path(dir.path()))?,
+            ))
+        };
+        let before = files()?;
+        let mut resumed = TranscriptManager::load_or_init(dir.path())?;
+        assert!(resumed.repair_tool_pairs(RESPONSES, 1).is_err());
+        assert_eq!(files()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_edits_do_not_replace_valid_pairs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        tm.items.push(call("a"));
+        tm.push_tool_result(RESPONSES, "a", "ok");
+        tm.save(true)?;
+        let original = tm.items.clone();
+        for invalid in [
+            json!([original[0]]),
+            json!([original[1]]),
+            json!([original[1], original[0]]),
+            json!([original[0], original[1], original[1]]),
+        ] {
+            fs::write(
+                TranscriptManager::transcript_path(dir.path()),
+                serde_json::to_vec(&invalid)?,
+            )?;
+            assert!(matches!(
+                tm.load_if_edited(),
+                TranscriptEditOutcome::Invalid { .. }
+            ));
+            assert_eq!(tm.items, original);
+            assert!(!tm.edited_pending);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_batch_recovers_only_matching_journal_results_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        tm.items.extend([call("a"), call("b")]);
+        tm.save(false)?;
+        fs::create_dir(dir.path().join("log"))?;
+        fs::write(
+            dir.path().join("log/journal.jsonl"),
+            concat!(
+                "{\"kind\":\"tool\",\"turn\":3,\"call_id\":\"a\",\"output\":\"committed\"}\n",
+                "{\"kind\":\"tool\",\"turn\":2,\"call_id\":\"b\",\"output\":\"wrong\"}\n",
+                "{\"kind\":\"to"
+            ),
+        )?;
+        let mut resumed = TranscriptManager::load_or_init(dir.path())?;
+        assert_eq!(resumed.repair_tool_pairs(RESPONSES, 3)?, 2);
+        assert_eq!(resumed.items[1], tool_result(RESPONSES, "a", "committed"));
+        assert!(resumed.items[3]["output"]
+            .as_str()
+            .unwrap()
+            .contains("unknown"));
+        assert!(!resumed.edited_pending);
+        let mut again = TranscriptManager::load_or_init(dir.path())?;
+        assert_eq!(again.repair_tool_pairs(RESPONSES, 3)?, 0);
+        assert_eq!(again.items, resumed.items);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_native_messages_keep_existing_outputs_and_following_user_text() -> Result<()> {
+        for (provider, message) in [
+            (
+                "openai-chat",
+                json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}),
+            ),
+            (
+                "anthropic",
+                json!({"role":"assistant","content":[{"type":"tool_use","id":"a"},
+                {"type":"tool_use","id":"b"}]}),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let mut tm = TranscriptManager::load_or_init(dir.path())?;
+            tm.items.push(message);
+            tm.push_tool_result(provider, "a", "kept");
+            tm.push_user_message(provider, "continue", &[]);
+            assert_eq!(tm.repair_tool_pairs(provider, 5)?, 1);
+            assert_eq!(item_calls_and_results(&tm.items[1]).1, ["b"]);
+            assert_eq!(tm.items[2], tool_result(provider, "a", "kept"));
+            assert_eq!(extract_item_text(&tm.items[3]), "continue");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_bytes_keep_legacy_format_and_accept_both_envelopes() -> Result<()> {
+        let items = vec![
+            json!({"role":"user","content":"проверка"}),
+            json!({"vendor":[1,null]}),
+        ];
+        let bytes = transcript_bytes(&items)?;
+        assert_eq!(bytes, serde_json::to_vec_pretty(&json!({"items":items}))?);
+        assert_eq!(parse_transcript_bytes(&bytes)?, items);
+        assert_eq!(parse_transcript_bytes(&serde_json::to_vec(&items)?)?, items);
+        assert!(parse_transcript_bytes(br#"{"items":{}}"#).is_err());
+        assert!(parse_transcript_bytes(b"[1]").is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_saves_reuse_private_files_but_restore_changed_or_missing_snapshots() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        let path = TranscriptManager::transcript_path(dir.path());
+        let backup = TranscriptManager::last_good_path(dir.path());
+        tm.push_user_message("openai-responses", "one", &[]);
+        tm.save(false)?;
+        assert_ne!(fs::read(&path)?, fs::read(&backup)?);
+        tm.save(true)?;
+        let primary = fs::File::open(&path)?;
+        let copy = fs::File::open(&backup)?;
+        assert_ne!(primary.metadata()?.ino(), copy.metadata()?.ino());
+        tm.save(true)?;
+        assert_eq!(primary.metadata()?.ino(), fs::metadata(&path)?.ino());
+        assert_eq!(copy.metadata()?.ino(), fs::metadata(&backup)?.ino());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        fs::remove_file(&backup)?;
+        tm.save(true)?;
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+        let expected = fs::read(&path)?;
+        assert_eq!(fs::read(&backup)?, expected);
+        fs::write(&path, vec![b' '; expected.len()])?;
+        assert_eq!(fs::read(&backup)?, expected);
+        tm.save(true)?;
+        assert_eq!(fs::read(&path)?, expected);
+        Ok(())
     }
 }

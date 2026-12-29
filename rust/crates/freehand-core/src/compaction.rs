@@ -233,7 +233,7 @@ fn content_plain_text(content: Option<&Value>) -> String {
     String::new()
 }
 
-fn item_calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {
+pub(crate) fn item_calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {
     let mut calls = Vec::new();
     let mut results = Vec::new();
 

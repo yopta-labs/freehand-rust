@@ -90,14 +90,13 @@ fn number(x: i64) -> ort::Result<DynValue> {
 
 // Each graph returns the state for the next chunk after its ordinary outputs. Keep the
 // ONNX allocations themselves: copying the 54 encoder tensors on every step is costly.
-struct Recurrent {
-    graph: Session,
+struct Recurrent<'a> {
+    graph: &'a mut Session,
     state: Vec<DynValue>,
 }
 
-impl Recurrent {
-    fn load(env: &Environment, file: &Path, threads: usize, first_cache: usize) -> Result<Self> {
-        let graph = session(env, file, threads)?;
+impl<'a> Recurrent<'a> {
+    fn new(graph: &'a mut Session, first_cache: usize) -> Result<Self> {
         let mut state = Vec::new();
         for input in &graph.inputs()[first_cache..] {
             let shape = input
@@ -124,15 +123,25 @@ impl Recurrent {
     }
 }
 
-pub struct Recognizer {
+// Only the graphs, vocabulary and immutable feature extractor outlive a recording.
+pub struct Model {
     mel: Mel,
-    pcm: Vec<f32>,
-    frontend: Recurrent,
-    encoder: Recurrent,
-    decoder: Recurrent,
+    frontend: Session,
+    encoder: Session,
+    decoder: Session,
     joint: Session,
-    prediction: Tensor<f32>,
     pieces: Vec<String>,
+}
+
+pub struct Recognizer<'a> {
+    mel: &'a Mel,
+    pcm: Vec<f32>,
+    frontend: Recurrent<'a>,
+    encoder: Recurrent<'a>,
+    decoder: Recurrent<'a>,
+    joint: &'a mut Session,
+    prediction: Tensor<f32>,
+    pieces: &'a [String],
     text: String,
 }
 
@@ -143,7 +152,7 @@ fn predict(decoder: &mut Recurrent, token: usize) -> Result<Tensor<f32>> {
     Ok(Tensor::from_array(([1, 320, 1], values.to_vec()))?)
 }
 
-impl Recognizer {
+impl Model {
     pub fn load(dir: &Path) -> Result<Self> {
         // ort permits only one environment per process, even after the last session is dropped.
         static ENV: LazyLock<ort::Result<Environment>> =
@@ -154,24 +163,37 @@ impl Recognizer {
             .map(|s| s.replace('▁', " "))
             .collect();
         ensure!(pieces.len() == BLANK, "invalid GigaAM vocabulary");
-        let mut encoder = Recurrent::load(env, &dir.join("step.onnx"), 4, 5)?;
-        // Position and visible left context precede the floating-point layer caches.
-        encoder.state.splice(..0, [number(0)?, number(0)?]);
-        let mut decoder = Recurrent::load(env, &dir.join("decoder.onnx"), 1, 1)?;
-        let prediction = predict(&mut decoder, BLANK)?;
         Ok(Self {
             mel: Mel::new(),
-            pcm: Vec::new(),
-            frontend: Recurrent::load(env, &dir.join("frontend.onnx"), 1, 2)?,
-            encoder,
-            decoder,
-            prediction,
+            frontend: session(env, &dir.join("frontend.onnx"), 1)?,
+            encoder: session(env, &dir.join("step.onnx"), 4)?,
+            decoder: session(env, &dir.join("decoder.onnx"), 1)?,
             joint: session(env, &dir.join("joint.onnx"), 1)?,
             pieces,
-            text: String::new(),
         })
     }
 
+    pub fn start(&mut self) -> Result<Recognizer<'_>> {
+        let mut encoder = Recurrent::new(&mut self.encoder, 5)?;
+        // Position and visible left context precede the floating-point layer caches.
+        encoder.state.splice(..0, [number(0)?, number(0)?]);
+        let mut decoder = Recurrent::new(&mut self.decoder, 1)?;
+        let prediction = predict(&mut decoder, BLANK)?;
+        Ok(Recognizer {
+            mel: &self.mel,
+            pcm: Vec::new(),
+            frontend: Recurrent::new(&mut self.frontend, 2)?,
+            encoder,
+            decoder,
+            prediction,
+            joint: &mut self.joint,
+            pieces: &self.pieces,
+            text: String::new(),
+        })
+    }
+}
+
+impl Recognizer<'_> {
     pub fn push(&mut self, samples: &[f32]) -> Result<&str> {
         self.pcm.extend_from_slice(samples);
         while self.pcm.len() >= CHUNK + HOP {
@@ -242,11 +264,44 @@ mod tests {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("pieces.txt"), "incomplete")?;
         for _ in 0..2 {
-            let error = Recognizer::load(dir.path())
-                .err()
-                .expect("invalid vocabulary");
+            let error = Model::load(dir.path()).err().expect("invalid vocabulary");
             assert_eq!(error.to_string(), "invalid GigaAM vocabulary");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local GigaAM weights and a 16 kHz mono f32le speech sample"]
+    fn reused_graphs_match_cold_start_after_finish_and_cancel() -> Result<()> {
+        let dir = std::env::var("GIGAAM_DIR")?;
+        let pcm = fs::read(std::env::var("GIGAAM_PCM")?)?;
+        let samples: Vec<_> = pcm
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let now = std::time::Instant::now();
+        assert!(super::super::weights::installed(Path::new(&dir)));
+        let mut model = Model::load(Path::new(&dir))?;
+        let mut first = model.start()?;
+        eprintln!("verified cold start: {:?}", now.elapsed());
+        first.push(&samples)?;
+        let expected = first.finish()?.to_owned();
+        assert!(!expected.is_empty());
+        drop(first);
+        let now = std::time::Instant::now();
+        let mut cancelled = model.start()?;
+        eprintln!("warm start: {:?}", now.elapsed());
+        assert!(cancelled.push(&[])?.is_empty());
+        cancelled.push(&samples[..samples.len() / 2])?;
+        drop(cancelled);
+        let mut next = model.start()?;
+        assert!(next.push(&[])?.is_empty());
+        for chunk in samples.chunks(750) {
+            next.push(chunk)?;
+        }
+        assert_eq!(next.finish()?, expected);
         Ok(())
     }
 
@@ -256,7 +311,8 @@ mod tests {
         let dir = std::env::var("GIGAAM_DIR")?;
         let pcm = fs::read(std::env::var("GIGAAM_PCM")?)?;
         assert!(super::super::weights::installed(Path::new(&dir)));
-        let mut stream = Recognizer::load(Path::new(&dir))?;
+        let mut model = Model::load(Path::new(&dir))?;
+        let mut stream = model.start()?;
         let packets = pcm.chunks(4 * 750);
         let midpoint = packets.len() / 2;
         for (index, packet) in packets.enumerate() {
@@ -277,7 +333,9 @@ mod tests {
         let text = stream.finish()?;
         assert!(text.to_lowercase().contains("лукоморья дуб зел"));
         drop(stream);
-        let mut next = Recognizer::load(Path::new(&dir))?;
+        drop(model);
+        let mut reloaded = Model::load(Path::new(&dir))?;
+        let mut next = reloaded.start()?;
         assert!(next.push(&[])?.is_empty());
         Ok(())
     }

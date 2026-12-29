@@ -570,7 +570,7 @@ impl HttpTransport {
 }
 
 enum McpTransport {
-    Stdio(StdioTransport),
+    Stdio(Box<StdioTransport>),
     Http(HttpTransport),
 }
 
@@ -597,7 +597,7 @@ impl McpClient {
         {
             McpTransport::Http(HttpTransport::new(spec, eff_timeout)?)
         } else {
-            McpTransport::Stdio(StdioTransport::spawn(spec)?)
+            McpTransport::Stdio(Box::new(StdioTransport::spawn(spec)?))
         };
 
         let mut client = Self {

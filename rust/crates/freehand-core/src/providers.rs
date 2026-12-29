@@ -458,29 +458,88 @@ pub async fn call_provider_with_options(
     }
 }
 
+fn tool_pair_error(lower: &str) -> bool {
+    lower.contains("no tool call found") || lower.contains("no tool output found")
+}
+
+/// HTTP 200 can still carry an error in the stream. Responses uses both top-level
+/// `error` frames and `response.failed` envelopes; status may also be a string.
+pub(crate) fn classify_stream_error(event: &Value) -> ProviderError {
+    let error = event
+        .pointer("/response/error")
+        .filter(|v| !v.is_null())
+        .or_else(|| event.get("error"))
+        .unwrap_or(event);
+    let status = [
+        &event["status"],
+        &event["status_code"],
+        &error["status"],
+        &error["status_code"],
+        &error["code"],
+    ]
+    .into_iter()
+    .find_map(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|n| (400..=599).contains(n))
+            .map(|n| n as u16)
+    });
+    let body = event.to_string();
+    let status = status.unwrap_or_else(|| {
+        for kind in [&error["code"], &error["type"]] {
+            match kind.as_str().unwrap_or("") {
+                "rate_limit_error" | "rate_limit_exceeded" | "insufficient_quota" => return 429,
+                "overloaded_error" => return 529,
+                "authentication_error" | "invalid_api_key" => return 401,
+                "permission_error" => return 403,
+                "not_found_error" => return 404,
+                "invalid_request_error" | "validation_error" | "context_length_exceeded" => {
+                    return 400
+                }
+                _ => {}
+            }
+        }
+        if tool_pair_error(&body.to_lowercase()) {
+            400
+        } else {
+            500
+        }
+    });
+    classify_http_error(status, body)
+}
+
 pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
     let lower = body.to_lowercase();
-    // Do not misclassify context-length-exceeded HTTP 400 as a broken transcript syntax edit
-    let is_context_overflow = status == 413
-        || lower.contains("context_length_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("prompt is too long")
-        || lower.contains("context window exceed");
-
-    if !is_context_overflow
-        && (status == 400
-            || (status == 422
-                && (lower.contains("messages[")
-                    || lower.contains("input[")
-                    || lower.contains("tool_call")
-                    || lower.contains("tool_use")
-                    || lower.contains("missing field")
-                    || lower.contains("invalid type")))
-            || lower.contains("no tool call found for function call output"))
+    // An unsupported model/parameter is not a reason to discard an edited history.
+    let input_error = matches!(status, 400 | 422)
+        && ([
+            "messages[",
+            "input[",
+            "messages.",
+            "tool_call_id",
+            "tool_calls",
+            "tool_use",
+            "tool_result",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+            || serde_json::from_str::<Value>(&lower).is_ok_and(|event| {
+                [&event, &event["error"], &event["response"]["error"]]
+                    .iter()
+                    .any(|e| matches!(e["param"].as_str(), Some("input" | "messages")))
+            }));
+    if tool_pair_error(&lower)
+        || (input_error
+            && !lower.contains("context_length_exceeded")
+            && !lower.contains("maximum context length")
+            && !lower.contains("prompt is too long")
+            && !lower.contains("context window exceed"))
     {
         return ProviderError::TranscriptRejected { status, body };
     }
-    let retryable = matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529);
+    let retryable = matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+        && !lower.contains("insufficient_quota");
     ProviderError::Http {
         status,
         body,
@@ -635,6 +694,9 @@ pub(crate) async fn parse_openai_responses_sse_response(
             let Ok(mut ev) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
+            if !ev["error"].is_null() {
+                return Err(classify_stream_error(&ev));
+            }
             if matches!(ev["status"].as_str(), Some("completed" | "incomplete"))
                 && ev["output"].is_array()
             {
@@ -691,20 +753,7 @@ pub(crate) async fn parse_openai_responses_sse_response(
                     }
                     break 'stream;
                 }
-                "response.failed" | "error" => {
-                    let msg = ev.to_string();
-                    if msg.to_lowercase().contains("no tool call found") {
-                        return Err(ProviderError::TranscriptRejected {
-                            status: 400,
-                            body: msg,
-                        });
-                    }
-                    return Err(ProviderError::Http {
-                        status: 500,
-                        body: msg,
-                        retryable: true,
-                    });
-                }
+                "response.failed" | "error" => return Err(classify_stream_error(&ev)),
                 _ => {}
             }
         }
@@ -833,11 +882,7 @@ pub(crate) async fn parse_openai_chat_sse_response(
                 continue;
             };
             if !ev["error"].is_null() {
-                let status = ev["error"]["code"]
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .unwrap_or(500);
-                return Err(classify_http_error(status, ev.to_string()));
+                return Err(classify_stream_error(&ev));
             }
             if let Some(u) = ev.get("usage") {
                 usage.input_tokens = u
@@ -1221,7 +1266,7 @@ impl AnthStreamAccumulator {
                 }
             }
             "error" => {
-                return Err(classify_http_error(400, ev.to_string()));
+                return Err(classify_stream_error(ev));
             }
             _ => {}
         }
@@ -1556,6 +1601,140 @@ mod tests {
         assert!(parse_anthropic_sse_response(sse(body), &tx, &cancel)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ws_missing_output_is_terminal_without_retry() {
+        use futures_util::{SinkExt, StreamExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = SessionConfig {
+            api_base: format!("ws://{}/v1", server.local_addr().unwrap()),
+            auth: "none".into(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(async move {
+            let (socket, _) = server.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let _create = socket.next().await.unwrap().unwrap();
+            let frame = json!({"type":"error", "status":400, "error":{
+                "code":"validation_error", "param":"input", "type":"invalid_request_error",
+                "message":"No tool output found for function call call_test."}});
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    frame.to_string(),
+                ))
+                .await
+                .unwrap();
+        });
+        let cred = crate::auth::resolve_credential(&cfg).await.unwrap();
+        let (tx, _) = mpsc::unbounded_channel();
+        let error = call_provider_with_retries(
+            &cfg,
+            &cred,
+            "",
+            &[],
+            &Value::Null,
+            "session",
+            tx,
+            |_, _, _, _| panic!("a malformed request must not be retried"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        task.await.unwrap();
+        assert!(matches!(
+            error,
+            ProviderError::TranscriptRejected { status: 400, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn responses_stream_errors_use_status_then_provider_code() {
+        let (tx, _) = mpsc::unbounded_channel();
+        for (frame, expected, retry) in [
+            (
+                json!({"type":"error","status":"429", "error":{"type":"invalid_request_error"}}),
+                429,
+                true,
+            ),
+            (
+                json!({"type":"response.failed","response":{"error":{"status_code":503}}}),
+                503,
+                true,
+            ),
+            (
+                json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}}),
+                429,
+                true,
+            ),
+            (
+                json!({"type":"error","error":{"code":"insufficient_quota"}}),
+                429,
+                false,
+            ),
+            (
+                json!({"type":"error","error":{"code":"validation_error","param":"model"}}),
+                400,
+                false,
+            ),
+            (
+                json!({"type":"error","error":{"type":"authentication_error"}}),
+                401,
+                false,
+            ),
+            (json!({"type":"error","status":500}), 500, true),
+        ] {
+            let response = sse(&format!("data: {frame}\n\n"));
+            let error =
+                parse_openai_responses_sse_response(response, &tx, &CancellationToken::new())
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(error,ProviderError::Http{status,retryable,..} if status==expected && retryable==retry),
+                "{error}"
+            );
+        }
+        for message in [
+            "No tool output found for function call",
+            "No tool call found for function call output",
+        ] {
+            let frame = json!({"type":"response.failed","response":{"error":{"message":message}}});
+            assert!(matches!(
+                classify_stream_error(&frame),
+                ProviderError::TranscriptRejected { status: 400, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn http_rejection_is_specific_to_history_not_other_bad_requests() {
+        for status in [400, 422] {
+            assert!(matches!(
+                classify_http_error(status, "invalid input[3]".into()),
+                ProviderError::TranscriptRejected { .. }
+            ));
+            assert!(matches!(
+                classify_http_error(status, "invalid temperature".into()),
+                ProviderError::Http {
+                    retryable: false,
+                    ..
+                }
+            ));
+        }
+        let overflow = classify_http_error(
+            400,
+            json!({"error":{"code":"context_length_exceeded",
+            "param":"input"}})
+            .to_string(),
+        );
+        assert!(matches!(
+            overflow,
+            ProviderError::Http {
+                retryable: false,
+                ..
+            }
+        ));
+        assert!(crate::compaction::is_context_overflow_error(&overflow));
     }
 
     #[tokio::test]

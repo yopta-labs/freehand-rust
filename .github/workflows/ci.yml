@@ -20,8 +20,12 @@ concurrency:
 
 jobs:
   verify:
-    name: Rust, Tauri и Chrome
-    runs-on: macos-15
+    name: Rust, Tauri и Chrome (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
@@ -35,13 +39,22 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Установить зависимости Tauri и ALSA
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libasound2-dev libwayland-dev libxdo-dev libssl-dev
       - name: Проверить инструменты сборки
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
           rustc --version
           node --version
-          test "$(uname -m)" = arm64
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+          fi
           echo "FREEHAND_HOME=$RUNNER_TEMP/freehand-profile" >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -59,12 +72,14 @@ jobs:
       - name: Интерфейс в Chrome с локальным сервером
         run: |
           python -m pip install -r tests/requirements.txt
-          if [[ ! -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            command -v google-chrome || python -m playwright install --with-deps chromium
+          elif [[ ! -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
             python -m playwright install chromium
           fi
           python -m pytest -q tests
       - name: Подготовить дистрибутивы для Apple Silicon
-        if: inputs.package
+        if: inputs.package && runner.os == 'macOS'
         working-directory: rust
         run: |
           ./scripts/build_macos_release.sh
@@ -72,7 +87,7 @@ jobs:
           shasum -a 256 -c SHA256SUMS.txt
           hdiutil verify Freehand-*.dmg
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.package
+        if: inputs.package && runner.os == 'macOS'
         with:
           name: freehand-macos-arm64
           path: rust/target/release/macos-dist/

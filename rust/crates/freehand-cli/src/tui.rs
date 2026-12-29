@@ -948,7 +948,6 @@ fn open_transcript_in_editor(
             tokens_after,
             ..
         } => {
-            let _ = tm.mark_call_accepted();
             app.session.meta.last_context_tokens = tokens_after;
             app.session.meta.transcript_edits += 1;
             let _ = app.session.save_meta();

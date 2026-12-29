@@ -7,7 +7,15 @@
 
 ## Локальная сборка
 
-На Mac с Apple Silicon понадобятся стабильный Rust, rustfmt, Clippy и Xcode Command Line Tools.
+Установите стабильный Rust, rustfmt, Clippy и Git. На Mac с Apple Silicon нужны Xcode Command Line Tools.
+На Ubuntu 24.04 установите зависимости Tauri, WebKitGTK и ALSA как в [CI](.github/workflows/ci.yml):
+
+```sh
+sudo apt-get update
+sudo apt-get install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+  librsvg2-dev patchelf libasound2-dev libwayland-dev libxdo-dev libssl-dev
+```
+
 Выполните команды из корня своей копии репозитория. При первой сборке Cargo скачает зависимости.
 
 ```sh

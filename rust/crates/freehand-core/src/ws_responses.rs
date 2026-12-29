@@ -1,8 +1,8 @@
 use crate::auth::ResolvedCredential;
 use crate::config::SessionConfig;
 use crate::providers::{
-    build_openai_responses_payload, finalize_openai_responses_items, ProviderError,
-    ProviderTurnOutput, StreamDelta, TokenUsage,
+    build_openai_responses_payload, classify_http_error, classify_stream_error,
+    finalize_openai_responses_items, ProviderError, ProviderTurnOutput, StreamDelta, TokenUsage,
 };
 use crate::VERSION;
 use anyhow::{bail, Result};
@@ -179,11 +179,7 @@ pub async fn try_openai_responses_ws(
                 .map(|b| String::from_utf8_lossy(b).to_string())
                 .unwrap_or_default();
             if code == 401 || code == 429 || code >= 500 {
-                return WsConnectAttempt::Fatal(ProviderError::Http {
-                    status: code,
-                    body: body_str,
-                    retryable: code == 429 || code >= 500,
-                });
+                return WsConnectAttempt::Fatal(classify_http_error(code, body_str));
             }
             return WsConnectAttempt::FallbackToHttp {
                 message: format!(
@@ -386,21 +382,8 @@ pub async fn try_openai_responses_ws(
                                 ended = true;
                             }
                             "response.failed" | "error" => {
-                                let msg_str = ev.to_string();
                                 let _ = ws_stream.close(None).await;
-                                if msg_str.to_lowercase().contains("no tool call found") {
-                                    return WsConnectAttempt::Fatal(
-                                        ProviderError::TranscriptRejected {
-                                            status: 400,
-                                            body: msg_str,
-                                        },
-                                    );
-                                }
-                                return WsConnectAttempt::Fatal(ProviderError::Http {
-                                    status: 500,
-                                    body: msg_str,
-                                    retryable: true,
-                                });
+                                return WsConnectAttempt::Fatal(classify_stream_error(&ev));
                             }
                             _ => {}
                         }
