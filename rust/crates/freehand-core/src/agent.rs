@@ -102,6 +102,13 @@ pub struct TurnResult {
     pub turns_used: u64,
 }
 
+fn is_prompt_refusal(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<ProviderError>(),
+        Some(ProviderError::InvalidPrompt { .. })
+    )
+}
+
 pub struct Agent {
     pub session: SessionHandle,
     pub transcript: TranscriptManager,
@@ -293,7 +300,7 @@ impl Agent {
                         .last_context_tokens
                         .max(self.transcript.estimated_tokens());
                     if cur_tokens > limit {
-                        let _ = self
+                        if let Err(err) = self
                             .compact_internal(
                                 false,
                                 "threshold",
@@ -301,7 +308,15 @@ impl Agent {
                                 &emit,
                                 cancel.clone(),
                             )
-                            .await;
+                            .await
+                        {
+                            // Do not resend the original history after a refusal to summarize it.
+                            if is_prompt_refusal(&err) {
+                                end_status = "stopped_refusal".into();
+                                final_reply = format!("Context compaction: {err}");
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -386,20 +401,31 @@ impl Agent {
                     self.transcript.mark_call_accepted()?;
                     out
                 }
+                Err(err @ ProviderError::InvalidPrompt { .. }) => {
+                    end_status = "stopped_refusal".into();
+                    final_reply = format!("Model request: {err}");
+                    break;
+                }
                 Err(ProviderError::Cancelled) => {
                     end_status = "interrupted".into();
                     break;
                 }
                 Err(ref err) if is_context_overflow_error(err) && !overflow_compacted_this_step => {
                     overflow_compacted_this_step = true;
-                    if let Ok(Some(_)) = self
+                    match self
                         .compact_internal(true, "overflow", trace.as_mut(), &emit, cancel.clone())
                         .await
                     {
-                        continue;
+                        Ok(Some(_)) => continue,
+                        Err(e) if is_prompt_refusal(&e) => {
+                            end_status = "stopped_refusal".into();
+                            final_reply = format!("Context compaction: {e}");
+                        }
+                        _ => {
+                            end_status = "error".into();
+                            final_reply = err.to_string();
+                        }
                     }
-                    end_status = "error".into();
-                    final_reply = err.to_string();
                     break;
                 }
                 Err(ProviderError::TranscriptRejected { status, body })

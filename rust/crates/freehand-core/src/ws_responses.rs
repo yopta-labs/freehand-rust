@@ -201,7 +201,11 @@ pub(crate) async fn send_openai_responses_ws(
                 .as_ref()
                 .map(|b| String::from_utf8_lossy(b).to_string())
                 .unwrap_or_default();
-            if code == 401 || code == 429 || code >= 500 {
+            if code == 401
+                || code == 429
+                || code >= 500
+                || crate::providers::invalid_prompt(&body_str)
+            {
                 return WsConnectAttempt::Fatal(classify_http_error(code, body_str));
             }
             return WsConnectAttempt::FallbackToHttp {
@@ -242,6 +246,7 @@ pub(crate) async fn send_openai_responses_ws(
     let mut reasoning_text = String::new();
     let mut total_usage = TokenUsage::default();
     let mut streaming = true;
+    let mut completed = false;
 
     loop {
         tokio::select! {
@@ -365,6 +370,7 @@ pub(crate) async fn send_openai_responses_ws(
                                 let _ = delta_tx.send(StreamDelta::BlockEnd);
                             }
                             "response.completed" | "response.incomplete" => {
+                                completed = ev_type == "response.completed" && ev["response"]["status"] != "incomplete";
                                 if let Some(resp_obj) = ev.get("response") {
                                     if current_items_by_idx.is_empty() {
                                         if let Some(arr) = resp_obj.get("output").and_then(|o| o.as_array()) {
@@ -425,6 +431,7 @@ pub(crate) async fn send_openai_responses_ws(
         assistant_text,
         reasoning_text,
         total_usage,
+        completed.then_some(delta_tx),
     );
     WsConnectAttempt::Success(out)
 }

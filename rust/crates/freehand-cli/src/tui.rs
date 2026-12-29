@@ -692,7 +692,7 @@ impl TuiApp {
             AgentEvent::TurnEnd {
                 status, summary, ..
             } => {
-                if status == "error" {
+                if matches!(status.as_str(), "error" | "stopped_refusal") {
                     self.entries.push(ChatEntry::Error(summary));
                 } else if status == "interrupted" {
                     self.entries

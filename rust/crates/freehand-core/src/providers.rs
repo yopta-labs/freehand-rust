@@ -53,6 +53,8 @@ pub struct ProviderTurnOutput {
 pub enum ProviderError {
     #[error("interrupted")]
     Cancelled,
+    #[error("The provider rejected the prompt (invalid_prompt). Review your request and context before resubmitting.")]
+    InvalidPrompt { status: u16, body: String },
     #[error("API rejected transcript (HTTP {status}): {body}")]
     TranscriptRejected { status: u16, body: String },
     #[error("HTTP {status}: {body}")]
@@ -333,6 +335,7 @@ pub async fn call_provider_with_options(
                         if status == 400
                             && body.frame.get("stream_options").is_some()
                             && detail.contains("stream_options")
+                            && !invalid_prompt(&detail)
                         {
                             if let (Some(tr), Some(n)) = (&mut trace, req_trace_n) {
                                 let _ = tr.record_response_err(
@@ -381,6 +384,9 @@ pub async fn call_provider_with_options(
                         body,
                         retryable,
                     } => (*retryable, Some(*status), body.clone()),
+                    ProviderError::InvalidPrompt { status, body } => {
+                        (false, Some(*status), body.clone())
+                    }
                     ProviderError::Transport(msg) => (true, None, msg.clone()),
                     _ => (false, None, err.to_string()),
                 };
@@ -438,9 +444,10 @@ pub(crate) fn classify_stream_error(event: &Value) -> ProviderError {
                 "authentication_error" | "invalid_api_key" => return 401,
                 "permission_error" => return 403,
                 "not_found_error" => return 404,
-                "invalid_request_error" | "validation_error" | "context_length_exceeded" => {
-                    return 400
-                }
+                "invalid_request_error"
+                | "invalid_prompt"
+                | "validation_error"
+                | "context_length_exceeded" => return 400,
                 _ => {}
             }
         }
@@ -453,7 +460,21 @@ pub(crate) fn classify_stream_error(event: &Value) -> ProviderError {
     classify_http_error(status, body)
 }
 
+// A policy rejection is terminal even when a proxy wraps it in a 5xx or points at `input`.
+// Do not match incidental text in a diagnostic or an echoed prompt.
+pub(crate) fn invalid_prompt(body: &str) -> bool {
+    body.contains("invalid_prompt")
+        && serde_json::from_str::<Value>(body).is_ok_and(|event| {
+            [&event, &event["error"], &event["response"]["error"]]
+                .iter()
+                .any(|e| e["code"] == "invalid_prompt")
+        })
+}
+
 pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
+    if invalid_prompt(&body) {
+        return ProviderError::InvalidPrompt { status, body };
+    }
     let lower = body.to_lowercase();
     // An unsupported model/parameter is not a reason to discard an edited history.
     let input_error = matches!(status, 400 | 422)
@@ -559,6 +580,7 @@ pub(crate) fn finalize_openai_responses_items(
     mut assistant_text: String,
     reasoning_text: String,
     usage: TokenUsage,
+    completed_tx: Option<&mpsc::UnboundedSender<StreamDelta>>,
 ) -> ProviderTurnOutput {
     let mut new_items = Vec::new();
     let mut tool_calls = Vec::new();
@@ -602,6 +624,12 @@ pub(crate) fn finalize_openai_responses_items(
     }
 
     if !message_text.is_empty() {
+        // A Responses gateway may send the entire answer in response.completed, without text deltas.
+        if assistant_text.is_empty() {
+            if let Some(tx) = completed_tx {
+                let _ = tx.send(StreamDelta::Text(message_text.clone()));
+            }
+        }
         assistant_text = message_text;
     } else if !assistant_text.is_empty() {
         new_items.push(json!({
@@ -629,6 +657,7 @@ pub(crate) async fn parse_openai_responses_sse_response(
     let mut assistant_text = String::new();
     let mut reasoning_text = String::new();
     let mut usage = TokenUsage::default();
+    let completed;
 
     let mut sse = SseLineParser::default();
     let mut resp = resp;
@@ -684,6 +713,8 @@ pub(crate) async fn parse_openai_responses_sse_response(
                     let _ = delta_tx.send(StreamDelta::BlockEnd);
                 }
                 "response.completed" | "response.incomplete" => {
+                    completed =
+                        ev_type == "response.completed" && ev["response"]["status"] != "incomplete";
                     if let Some(resp_obj) = ev.get("response") {
                         if items_by_idx.is_empty() {
                             if let Some(arr) = resp_obj.get("output").and_then(|o| o.as_array()) {
@@ -717,6 +748,7 @@ pub(crate) async fn parse_openai_responses_sse_response(
         assistant_text,
         reasoning_text,
         usage,
+        completed.then_some(delta_tx),
     ))
 }
 
@@ -1614,6 +1646,50 @@ mod tests {
                 ProviderError::TranscriptRejected { status: 400, .. }
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn responses_emit_completed_text_exactly_once_with_or_without_deltas() {
+        let message = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]});
+        let done = json!({"type":"response.completed","response":{"output":[message]}});
+        let delta = json!({"type":"response.output_text.delta","delta":"done"});
+        for prefix in [String::new(), format!("data: {delta}\n\n")] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            parse_openai_responses_sse_response(
+                sse(&format!("{prefix}data: {done}\n\n")),
+                &tx,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(rx.try_recv(), Ok(StreamDelta::Text(text)) if text == "done"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_structured_invalid_prompt_code_stops_the_turn() {
+        let error =
+            json!({"code":"invalid_prompt", "type":"invalid_request_error", "param":"input"});
+        let nested = json!({"type":"response.failed", "response":{"error":error}});
+        assert!(matches!(
+            classify_stream_error(&nested),
+            ProviderError::InvalidPrompt { status: 400, .. }
+        ));
+        let wrapped = classify_http_error(500, nested.to_string());
+        assert!(matches!(
+            wrapped,
+            ProviderError::InvalidPrompt { status: 500, .. }
+        ));
+        let unrelated =
+            json!({"error":{"code":"server_error", "message":"unrelated invalid_prompt text"}});
+        assert!(matches!(
+            classify_http_error(503, unrelated.to_string()),
+            ProviderError::Http {
+                retryable: true,
+                ..
+            }
+        ));
     }
 
     #[test]
