@@ -1,14 +1,16 @@
 use crate::config::{ensure_dir_0700, freehand_home};
 use crate::providers::TokenUsage;
-use crate::session::{now_unix, resolve_unique_dir};
+use crate::request::RequestBody;
+use crate::session::{now_unix, read_jsonl, resolve_unique_dir};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use tokio_util::bytes::Bytes;
 
 pub const FRAME_ITEMS_HOLE: &str = "<items>";
 
@@ -50,6 +52,76 @@ fn round_ts() -> f64 {
     (now_unix() * 1000.0).round() / 1000.0
 }
 
+fn append_file(path: &Path) -> Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed opening {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    // A shutdown may have left an unterminated record. Do not join the next
+    // valid record to it, or lose a valid last line from an older writer.
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    Ok(file)
+}
+
+// Bytes slices share the transport allocations. Never retain a second unbounded
+// history in the tracer; a cache miss changes only CPU cost, not the trace format.
+#[derive(Default)]
+struct RequestCache {
+    items: Vec<Bytes>,
+    prefix: Vec<Bytes>,
+    prefix_sha: Sha256,
+}
+
+impl RequestCache {
+    fn digest(&self, body: &RequestBody) -> (String, Self) {
+        let chunks = body.chunks();
+        // Appending can change the last item chunk and the closing envelope.
+        // Resume SHA-256 only after comparing every previous prefix byte, including
+        // the opening envelope (model, instructions, etc.), not just item hashes.
+        let (prefix, tail) = chunks.split_at(chunks.len().saturating_sub(2));
+        let (mut sha, rest) = match prefix.strip_prefix(self.prefix.as_slice()) {
+            Some(rest) => (self.prefix_sha.clone(), rest),
+            None => (Sha256::new(), prefix),
+        };
+        for chunk in rest {
+            sha.update(chunk);
+        }
+        let next = if body.len() <= 8 * 1024 * 1024 && body.items.len() <= 16_384 {
+            Self {
+                items: body.items.clone(),
+                prefix: prefix.to_vec(),
+                prefix_sha: sha.clone(),
+            }
+        } else {
+            Self::default()
+        };
+        for chunk in tail {
+            sha.update(chunk);
+        }
+        (hex::encode(sha.finalize()), next)
+    }
+}
+
 /// Out-of-session lossless content-addressed call tracer (`blobs.jsonl` + `requests.jsonl`).
 pub struct CallTrace {
     pub dir: PathBuf,
@@ -58,6 +130,9 @@ pub struct CallTrace {
     seen: HashSet<String>,
     pub n: usize,
     last_hashes: Vec<String>,
+    cache: RequestCache,
+    blob_file: Option<fs::File>,
+    record_file: Option<fs::File>,
 }
 
 impl CallTrace {
@@ -75,44 +150,32 @@ impl CallTrace {
         let requests_path = dir.join("requests.jsonl");
         let mut seen = HashSet::new();
 
-        if let Ok(raw) = fs::read_to_string(&blobs_path) {
-            for line in raw.lines() {
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    if let Some(h) = v.get("h").and_then(|x| x.as_str()) {
-                        seen.insert(h.to_string());
-                    }
-                }
-            }
+        #[derive(Deserialize)]
+        struct BlobIndex {
+            h: String,
         }
+        read_jsonl(&blobs_path, |row: BlobIndex| {
+            seen.insert(row.h);
+        })?;
 
-        let mut n = 0usize;
-        let mut last_hashes: Vec<String> = Vec::new();
-        if let Ok(raw) = fs::read_to_string(&requests_path) {
-            for line in raw.lines() {
-                let Ok(rec) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                if rec.get("kind").and_then(|k| k.as_str()) == Some("request") {
-                    if let Some(req_n) = rec.get("n").and_then(|v| v.as_u64()) {
-                        n = req_n as usize;
-                    }
-                    let keep = rec.get("keep").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let mut next_list: Vec<String> = last_hashes
-                        .iter()
-                        .take(keep.min(last_hashes.len()))
-                        .cloned()
-                        .collect();
-                    if let Some(add_arr) = rec.get("add").and_then(|v| v.as_array()) {
-                        for item_h in add_arr {
-                            if let Some(hs) = item_h.as_str() {
-                                next_list.push(hs.to_string());
-                            }
-                        }
-                    }
-                    last_hashes = next_list;
-                }
-            }
+        #[derive(Deserialize)]
+        struct RequestIndex {
+            kind: String,
+            n: Option<usize>,
+            #[serde(default)]
+            keep: usize,
+            #[serde(default)]
+            add: Vec<String>,
         }
+        let mut n = 0;
+        let mut last_hashes = Vec::new();
+        read_jsonl(&requests_path, |row: RequestIndex| {
+            if row.kind == "request" {
+                n = row.n.unwrap_or(n);
+                last_hashes.truncate(row.keep);
+                last_hashes.extend(row.add);
+            }
+        })?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -121,102 +184,114 @@ impl CallTrace {
             seen,
             n,
             last_hashes,
+            cache: RequestCache::default(),
+            blob_file: None,
+            record_file: None,
         })
     }
 
     /// Content-addresses any JSON value into `blobs.jsonl` once, returning its SHA-256 hex digest.
     pub fn put_blob(&mut self, value: &Value) -> Result<String> {
-        let canonical = serde_json::to_string(value)?;
-        let hash = sha256_str(canonical.as_bytes());
+        self.put_encoded(&serde_json::to_vec(value)?)
+    }
+
+    fn put_encoded(&mut self, bytes: &[u8]) -> Result<String> {
+        let hash = sha256_str(bytes);
         if !self.seen.contains(&hash) {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.blobs_path)
-                .with_context(|| format!("failed opening {}", self.blobs_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&self.blobs_path, fs::Permissions::from_mode(0o600));
+            if self.blob_file.is_none() {
+                self.blob_file = Some(append_file(&self.blobs_path)?);
             }
-            writeln!(f, "{{\"h\":\"{hash}\",\"v\":{canonical}}}")?;
+            // Keep a large blob borrowed while appending its JSONL envelope.
+            let header = format!("{{\"h\":\"{hash}\",\"v\":");
+            let mut line = [
+                IoSlice::new(header.as_bytes()),
+                IoSlice::new(bytes),
+                IoSlice::new(b"}\n"),
+            ];
+            let mut remaining = &mut line[..];
+            let file = self.blob_file.as_mut().unwrap();
+            while !remaining.is_empty() {
+                match file.write_vectored(remaining) {
+                    Ok(0) => bail!("unable to append trace blob"),
+                    Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             self.seen.insert(hash.clone());
         }
         Ok(hash)
     }
 
-    fn append_record(&self, rec: &Value) -> Result<()> {
-        let line = serde_json::to_string(rec)?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.requests_path)
-            .with_context(|| format!("failed opening {}", self.requests_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.requests_path, fs::Permissions::from_mode(0o600));
+    fn append_record(&mut self, rec: &Value) -> Result<()> {
+        if self.record_file.is_none() {
+            self.record_file = Some(append_file(&self.requests_path)?);
         }
-        writeln!(f, "{line}")?;
+        let mut line = serde_json::to_vec(rec)?;
+        line.push(b'\n');
+        self.record_file.as_mut().unwrap().write_all(&line)?;
         Ok(())
     }
 
     /// Logs an outgoing model request body whose item array lives under `items_key` (`"input"` or `"messages"`).
-    /// Returns the sequential 1-based request number `n`.
     pub fn record_request(&mut self, body: &Value, items_key: &str, turn: u64) -> Result<usize> {
-        let Some(body_obj) = body.as_object() else {
+        let Some(obj) = body.as_object() else {
             bail!("request body must be a JSON object");
         };
-        let items_slice: &[Value] = body_obj
+        let mut frame = serde_json::Map::new();
+        for (k, v) in obj {
+            frame.insert(
+                k.clone(),
+                if k == items_key {
+                    Value::Null
+                } else {
+                    v.clone()
+                },
+            );
+        }
+        let items = obj
             .get(items_key)
-            .and_then(|v| v.as_array())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        let request = RequestBody::new(Value::Object(frame), items_key, items);
+        self.record_encoded(&request, turn)
+    }
 
-        let mut hs = Vec::with_capacity(items_slice.len());
-        for it in items_slice {
-            hs.push(self.put_blob(it)?);
+    pub(crate) fn record_encoded(&mut self, body: &RequestBody, turn: u64) -> Result<usize> {
+        // Compare the actual wire bytes, not object identity or an assumed append-only
+        // transcript. Edits, reordered fields and changing cache markers must be seen.
+        let mut keep = 0;
+        let mut add = Vec::new();
+        for (i, bytes) in body.items.iter().enumerate() {
+            let hash = if self.cache.items.get(i) == Some(bytes) {
+                if i == keep {
+                    keep += 1;
+                    continue;
+                }
+                self.last_hashes[i].clone()
+            } else {
+                self.put_encoded(bytes)?
+            };
+            if i == keep && self.last_hashes.get(i) == Some(&hash) {
+                keep += 1;
+            } else {
+                add.push(hash);
+            }
         }
-
-        let mut keep = 0usize;
-        let common_cap = hs.len().min(self.last_hashes.len());
-        while keep < common_cap && hs[keep] == self.last_hashes[keep] {
-            keep += 1;
-        }
-
-        let mut frame_obj = body_obj.clone();
-        frame_obj.insert(
-            items_key.to_string(),
-            Value::String(FRAME_ITEMS_HOLE.into()),
-        );
-        let frame_val = Value::Object(frame_obj);
-        let frame_hash = self.put_blob(&frame_val)?;
-
-        // Compute SHA-256 over the exact serialized request JSON
-        let mut exact_obj = body_obj.clone();
-        exact_obj.insert(items_key.to_string(), Value::Array(items_slice.to_vec()));
-        let raw_bytes = serde_json::to_vec(&Value::Object(exact_obj))?;
-        let sha = sha256_str(&raw_bytes);
-
-        self.n += 1;
-        let req_n = self.n;
-        let add_slice = &hs[keep..];
-        let rec = json!({
-            "n": req_n,
-            "kind": "request",
-            "ts": round_ts(),
-            "turn": turn,
-            "frame": frame_hash,
-            "key": items_key,
-            "keep": keep,
-            "add": add_slice,
-            "items": hs.len(),
-            "sha": sha,
-            "bytes": raw_bytes.len(),
-        });
-        self.append_record(&rec)?;
-        self.last_hashes = hs;
-        Ok(req_n)
+        let frame_hash = self.put_blob(&body.frame)?;
+        let (sha, cache) = self.cache.digest(body);
+        let n = self.n + 1;
+        self.append_record(&json!({
+            "n": n, "kind": "request", "ts": round_ts(), "turn": turn,
+            "frame": frame_hash, "key": body.key, "keep": keep, "add": add,
+            "items": body.items.len(), "sha": sha, "bytes": body.len(),
+        }))?;
+        self.n = n;
+        self.last_hashes.truncate(keep);
+        self.last_hashes.extend(add);
+        self.cache = cache;
+        Ok(n)
     }
 
     /// Logs a successful model response for request `n`.
@@ -343,16 +418,14 @@ impl TraceReader {
     pub fn open_at(dir: &Path) -> Result<Self> {
         let mut blobs = HashMap::new();
         let blobs_path = dir.join("blobs.jsonl");
-        if let Ok(raw) = fs::read_to_string(&blobs_path) {
-            for line in raw.lines() {
-                let Ok(rec) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                if let (Some(h), Some(v)) = (rec.get("h").and_then(|x| x.as_str()), rec.get("v")) {
-                    blobs.insert(h.to_string(), v.clone());
-                }
-            }
+        #[derive(Deserialize)]
+        struct Blob {
+            h: String,
+            v: Value,
         }
+        read_jsonl(&blobs_path, |row: Blob| {
+            blobs.insert(row.h, row.v);
+        })?;
 
         let mut requests = BTreeMap::new();
         let mut request_item_lists = BTreeMap::new();
@@ -362,41 +435,33 @@ impl TraceReader {
         let mut last: Vec<String> = Vec::new();
 
         let req_path = dir.join("requests.jsonl");
-        if let Ok(raw) = fs::read_to_string(&req_path) {
-            for line in raw.lines() {
-                let Ok(rec) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                match rec.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
-                    "request" => {
-                        let Some(n) = rec.get("n").and_then(|v| v.as_u64()).map(|v| v as usize)
-                        else {
-                            continue;
-                        };
-                        let keep = rec.get("keep").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let mut cur: Vec<String> =
-                            last.iter().take(keep.min(last.len())).cloned().collect();
-                        if let Some(add) = rec.get("add").and_then(|a| a.as_array()) {
-                            for h in add {
-                                if let Some(hs) = h.as_str() {
-                                    cur.push(hs.to_string());
-                                }
+        read_jsonl(&req_path, |rec: Value| {
+            match rec.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
+                "request" => {
+                    let Some(n) = rec.get("n").and_then(|v| v.as_u64()).map(|v| v as usize) else {
+                        return;
+                    };
+                    let keep = rec.get("keep").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    last.truncate(keep);
+                    if let Some(add) = rec.get("add").and_then(|a| a.as_array()) {
+                        for h in add {
+                            if let Some(hs) = h.as_str() {
+                                last.push(hs.to_string());
                             }
                         }
-                        last = cur.clone();
-                        request_item_lists.insert(n, cur);
-                        requests.insert(n, rec);
                     }
-                    "response" => {
-                        if let Some(n) = rec.get("n").and_then(|v| v.as_u64()).map(|v| v as usize) {
-                            responses.entry(n).or_default().push(rec);
-                        }
-                    }
-                    "edit" => edits.push(rec),
-                    _ => notes.push(rec),
+                    request_item_lists.insert(n, last.clone());
+                    requests.insert(n, rec);
                 }
+                "response" => {
+                    if let Some(n) = rec.get("n").and_then(|v| v.as_u64()).map(|v| v as usize) {
+                        responses.entry(n).or_default().push(rec);
+                    }
+                }
+                "edit" => edits.push(rec),
+                _ => notes.push(rec),
             }
-        }
+        })?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -426,8 +491,7 @@ impl TraceReader {
         let frame_val = self
             .blobs
             .get(frame_hash)
-            .ok_or_else(|| anyhow!("missing frame blob {frame_hash}"))?
-            .clone();
+            .ok_or_else(|| anyhow!("missing frame blob {frame_hash}"))?;
         let mut frame_obj = frame_val
             .as_object()
             .cloned()
@@ -478,8 +542,12 @@ impl TraceReader {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("request #{n} missing sha"))?;
         let rebuilt = self.rebuild_request_body(n)?;
-        let raw = serde_json::to_vec(&rebuilt)?;
-        Ok(sha256_str(&raw) == expected_sha)
+        let mut sha = Sha256::new();
+        let mut writer = BufWriter::new(&mut sha);
+        serde_json::to_writer(&mut writer, &rebuilt)?;
+        writer.flush()?;
+        drop(writer);
+        Ok(hex::encode(sha.finalize()) == expected_sha)
     }
 
     /// Reconstructs output items from a successful response to request `n`, if any.
@@ -715,4 +783,121 @@ pub fn verify_trace(session_id: &str) -> Result<TraceVerifyReport> {
         all_valid: invalid.is_empty(),
         invalid_request_numbers: invalid,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_prefix_survives_appends_but_not_edits_or_a_changed_frame() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut trace = CallTrace::open_at(tmp.path())?;
+        let mut expected = Vec::new();
+        let mut body = json!({"a": "<items>", "input": [], "z": {"tag":"<items>"}});
+        for n in 0..5 {
+            body["input"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"i":n, "text":"a".repeat(70000)}));
+        }
+        for (i, keep) in [0, 5, 5, 2, 6, 6, 0, 0].into_iter().enumerate() {
+            match i {
+                1 => (), // identical retry
+                2 => body["input"].as_array_mut().unwrap().push(json!("extra")),
+                3 => body["input"][2]["i"] = json!(8), // same-sized edit in a cached chunk
+                4 => body["a"] = json!("\\\"\\nдругая инструкция"),
+                5 => {
+                    drop(trace);
+                    trace = CallTrace::open_at(tmp.path())?;
+                    assert!(trace.cache.items.is_empty());
+                }
+                6 => body["input"] = json!([]),
+                7 => body["input"] = json!([null, "<items>", {"id":"a"}]),
+                _ => (),
+            }
+            let n = trace.record_request(&body, "input", i as u64)?;
+            assert_eq!(n, i + 1);
+            if i == 0 {
+                assert!(trace.cache.prefix.len() > 2);
+            }
+            let raw = serde_json::to_vec(&body)?;
+            expected.push((raw, keep));
+        }
+        let reader = TraceReader::open_at(tmp.path())?;
+        for (i, (raw, keep)) in expected.iter().enumerate() {
+            let n = i + 1;
+            let rec = &reader.requests[&n];
+            assert_eq!(rec["keep"], *keep);
+            assert_eq!(rec["bytes"], raw.len());
+            assert_eq!(rec["sha"], sha256_str(raw));
+            assert_eq!(&serde_json::to_vec(&reader.rebuild_request_body(n)?)?, raw);
+            assert!(reader.check_request_hash(n)?);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&trace.requests_path, &trace.blobs_path] {
+                assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_miss_above_budget_still_deduplicates_and_replays() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut trace = CallTrace::open_at(tmp.path())?;
+        let large = json!({"messages":["x".repeat(8 * 1024 * 1024)]});
+        trace.record_request(&large, "messages", 1)?;
+        assert!(trace.cache.items.is_empty());
+        let size = fs::metadata(&trace.blobs_path)?.len();
+        trace.record_request(&large, "messages", 2)?;
+        assert_eq!(fs::metadata(&trace.blobs_path)?.len(), size);
+        let reader = TraceReader::open_at(tmp.path())?;
+        assert_eq!(reader.requests[&2]["keep"], 1);
+        assert!(reader.check_request_hash(2)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_record_append_does_not_advance_the_delta_chain() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut trace = CallTrace::open_at(tmp.path())?;
+        let body = json!({"input":["one"]});
+        fs::create_dir(&trace.requests_path)?;
+        assert!(trace.record_request(&body, "input", 1).is_err());
+        assert_eq!(trace.n, 0);
+        fs::remove_dir(&trace.requests_path)?;
+        assert_eq!(trace.record_request(&body, "input", 1)?, 1);
+        let reader = TraceReader::open_at(tmp.path())?;
+        assert_eq!(reader.rebuild_request_body(1)?, body);
+        Ok(())
+    }
+
+    #[test]
+    fn reopens_legacy_trace_and_isolates_incomplete_jsonl_tail() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let frame = json!({"input":"<items>", "stream":true});
+        let item = json!({"role":"user", "content":"first"});
+        let body = json!({"input":[item], "stream":true});
+        let hash = |v: &Value| sha256_str(v.to_string().as_bytes());
+        let blob = |v: &Value| json!({"h":hash(v), "v":v});
+        fs::write(
+            tmp.path().join("blobs.jsonl"),
+            format!("{}\n{}\n{{\"h\":", blob(&frame), blob(&item)),
+        )?;
+        let old = json!({"kind":"request", "n":1,"key":"input", "frame":hash(&frame),
+            "keep":0, "add":[hash(&item)], "items":1, "sha":hash(&body), "bytes":body.to_string().len()});
+        fs::write(tmp.path().join("requests.jsonl"), old.to_string())?;
+        let mut trace = CallTrace::open_at(tmp.path())?;
+        let next = json!({"input":[item, {"role":"user","content":"second"}], "stream":true});
+        assert_eq!(trace.record_request(&next, "input", 2)?, 2);
+        let reader = TraceReader::open_at(tmp.path())?;
+        assert_eq!(reader.requests[&2]["keep"], 1);
+        assert_eq!(reader.rebuild_request_body(1)?, body);
+        assert_eq!(reader.rebuild_request_body(2)?, next);
+        assert!(reader.check_request_hash(1)? && reader.check_request_hash(2)?);
+        Ok(())
+    }
 }

@@ -1,11 +1,12 @@
 use crate::auth::{cloud_endpoint, CloudEndpoint, ResolvedCredential};
 use crate::calltrace::CallTrace;
 use crate::cloud_providers::{
-    call_azure_claude, call_azure_openai, call_bedrock_anthropic, call_bedrock_openai,
-    call_copilot_chat, call_vertex_claude, call_vertex_gemini_chat,
+    send_azure_claude, send_azure_openai, send_bedrock_anthropic, send_bedrock_openai,
+    send_copilot_chat, send_vertex_claude, send_vertex_gemini_chat,
 };
 use crate::config::SessionConfig;
-use crate::ws_responses::{should_use_ws_responses, try_openai_responses_ws, WsConnectAttempt};
+use crate::request::RequestBody;
+use crate::ws_responses::{send_openai_responses_ws, should_use_ws_responses, WsConnectAttempt};
 use crate::VERSION;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -107,7 +108,7 @@ pub async fn call_provider_with_retries(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ResolvedRoute {
+pub(crate) enum ResolvedRoute {
     OpenAiResponses,
     OpenAiChat,
     Anthropic,
@@ -162,39 +163,55 @@ fn resolve_provider_route(cfg: &SessionConfig) -> ResolvedRoute {
     }
 }
 
-fn build_trace_request_body(
+pub(crate) fn build_request(
     route: ResolvedRoute,
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
     system_prompt: &str,
     wire_items: &[Value],
     tool_spec: &Value,
-) -> (Value, &'static str) {
-    match route {
-        ResolvedRoute::OpenAiResponses => (
-            build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec),
-            "input",
-        ),
-        ResolvedRoute::AzureOpenAi if cfg.provider != "openai-chat" => (
-            build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec),
-            "input",
-        ),
+) -> RequestBody {
+    let mut body = match route {
+        ResolvedRoute::OpenAiResponses => {
+            build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec)
+        }
+        ResolvedRoute::AzureOpenAi
+            if cfg.provider != "openai-chat"
+                && cfg.extra.get("azure_mode").and_then(Value::as_str) != Some("chat") =>
+        {
+            build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec)
+        }
         ResolvedRoute::Anthropic
         | ResolvedRoute::BedrockAnthropic
         | ResolvedRoute::AzureClaude
-        | ResolvedRoute::VertexClaude => (
-            build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec),
-            "messages",
-        ),
+        | ResolvedRoute::VertexClaude => {
+            build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec)
+        }
         ResolvedRoute::OpenAiChat
         | ResolvedRoute::Copilot
         | ResolvedRoute::BedrockOpenAi
         | ResolvedRoute::AzureOpenAi
-        | ResolvedRoute::VertexGemini => (
-            build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec),
-            "messages",
-        ),
+        | ResolvedRoute::VertexGemini => {
+            build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec)
+        }
+    };
+    // Trace the final provider-specific envelope, not an approximation built for diagnostics.
+    match route {
+        ResolvedRoute::Copilot if cfg.model == "auto" => body.reframe(|obj| {
+            obj.insert("model".into(), json!("gpt-4.1"));
+        }),
+        ResolvedRoute::BedrockAnthropic if cred.token.is_empty() => body.reframe(|obj| {
+            obj.remove("model");
+            obj.remove("stream");
+            obj.insert("anthropic_version".into(), json!("bedrock-2023-05-31"));
+        }),
+        ResolvedRoute::VertexClaude => body.reframe(|obj| {
+            obj.remove("model");
+            obj.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
+        }),
+        _ => {}
     }
+    body
 }
 
 /// Full-featured provider dispatcher supporting WebSocket Responses + mid-turn steering + HTTPS SSE fallback,
@@ -220,196 +237,123 @@ pub async fn call_provider_with_options(
     let max_retries = 4u32;
     let mut attempt = 0u32;
     let route = resolve_provider_route(cfg);
-
+    if cancel.is_cancelled() {
+        return Err(ProviderError::Cancelled);
+    }
+    let mut body = build_request(route, cfg, cred, system_prompt, wire_items, tool_spec);
+    let mut ws = route == ResolvedRoute::OpenAiResponses
+        && should_use_ws_responses(cfg, steer_rx.is_some(), *ws_disabled);
+    if ws {
+        crate::ws_responses::set_create_frame(&mut body);
+    }
     loop {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-
-        let req_trace_n = if let Some(ref mut tr) = trace {
-            let (trace_body, items_key) =
-                build_trace_request_body(route, cfg, cred, system_prompt, wire_items, tool_spec);
-            tr.record_request(&trace_body, items_key, turn).ok()
-        } else {
-            None
-        };
+        let req_trace_n = trace
+            .as_mut()
+            .and_then(|tr| tr.record_encoded(&body, turn).ok());
         let call_started = Instant::now();
-
         let res = match route {
-            ResolvedRoute::OpenAiResponses => {
-                if should_use_ws_responses(cfg, steer_rx.is_some(), *ws_disabled) {
-                    let srx = steer_rx.as_deref_mut();
-                    match try_openai_responses_ws(
-                        cfg,
-                        cred,
-                        system_prompt,
-                        wire_items,
-                        tool_spec,
-                        session_id,
-                        &delta_tx,
-                        srx,
-                        &cancel,
-                    )
-                    .await
-                    {
-                        WsConnectAttempt::Success(out) => Ok(out),
-                        WsConnectAttempt::Fatal(err) => Err(err),
-                        WsConnectAttempt::FallbackToHttp { message, detail } => {
-                            *ws_disabled = true;
-                            on_transport_fallback(&message, &detail);
-                            call_openai_responses(
-                                &client,
-                                cfg,
-                                cred,
-                                system_prompt,
-                                wire_items,
-                                tool_spec,
-                                session_id,
-                                &delta_tx,
-                                &cancel,
-                            )
-                            .await
-                        }
-                    }
-                } else {
-                    call_openai_responses(
-                        &client,
-                        cfg,
-                        cred,
-                        system_prompt,
-                        wire_items,
-                        tool_spec,
-                        session_id,
-                        &delta_tx,
-                        &cancel,
-                    )
-                    .await
-                }
-            }
-            ResolvedRoute::Anthropic => {
-                call_anthropic_messages(
-                    &client,
+            ResolvedRoute::OpenAiResponses if ws => {
+                match send_openai_responses_ws(
                     cfg,
                     cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
+                    &body,
+                    session_id,
                     &delta_tx,
+                    steer_rx.as_deref_mut(),
                     &cancel,
                 )
                 .await
+                {
+                    WsConnectAttempt::Success(out) => Ok(out),
+                    WsConnectAttempt::Fatal(err) => Err(err),
+                    WsConnectAttempt::FallbackToHttp { message, detail } => {
+                        if let (Some(tr), Some(n)) = (&mut trace, req_trace_n) {
+                            let _ = tr.record_response_err(
+                                n,
+                                call_started.elapsed().as_secs_f64(),
+                                None,
+                                &message,
+                            );
+                        }
+                        ws = false;
+                        *ws_disabled = true;
+                        on_transport_fallback(&message, &detail);
+                        body.reframe(|obj| {
+                            obj.remove("type");
+                            obj.insert("stream".into(), json!(true));
+                        });
+                        continue;
+                    }
+                }
+            }
+            ResolvedRoute::OpenAiResponses => {
+                call_openai_responses(&client, cfg, cred, &body, session_id, &delta_tx, &cancel)
+                    .await
+            }
+            ResolvedRoute::Anthropic => {
+                call_anthropic_messages(&client, cfg, cred, &body, &delta_tx, &cancel).await
             }
             ResolvedRoute::Copilot => {
-                call_copilot_chat(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    session_id,
-                    &delta_tx,
-                    &cancel,
+                send_copilot_chat(
+                    &client, cfg, cred, wire_items, &body, session_id, &delta_tx, &cancel,
                 )
                 .await
             }
             ResolvedRoute::BedrockAnthropic => {
-                call_bedrock_anthropic(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+                send_bedrock_anthropic(&client, cfg, cred, &body, &delta_tx, &cancel).await
             }
             ResolvedRoute::BedrockOpenAi => {
-                call_bedrock_openai(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+                send_bedrock_openai(&client, cfg, cred, &body, &delta_tx, &cancel).await
             }
             ResolvedRoute::AzureOpenAi => {
-                call_azure_openai(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    session_id,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+                send_azure_openai(&client, cfg, cred, &body, session_id, &delta_tx, &cancel).await
             }
             ResolvedRoute::AzureClaude => {
-                call_azure_claude(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+                send_azure_claude(&client, cfg, cred, &body, &delta_tx, &cancel).await
             }
             ResolvedRoute::VertexGemini => {
-                call_vertex_gemini_chat(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+                send_vertex_gemini_chat(&client, cfg, cred, &body, &delta_tx, &cancel).await
             }
             ResolvedRoute::VertexClaude => {
-                call_vertex_claude(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+                send_vertex_claude(&client, cfg, cred, &body, &delta_tx, &cancel).await
             }
             ResolvedRoute::OpenAiChat => {
-                call_openai_chat(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    session_id,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+                let resp = send_openai_chat(&client, cfg, cred, &body, session_id, &cancel).await;
+                match resp {
+                    Ok(resp) if resp.status().is_success() => {
+                        parse_openai_chat_sse_response(resp, &delta_tx, &cancel).await
+                    }
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let detail = resp.text().await.unwrap_or_default();
+                        // Only retry a rejected HTTP envelope, never a partial SSE reply.
+                        if status == 400
+                            && body.frame.get("stream_options").is_some()
+                            && detail.contains("stream_options")
+                        {
+                            if let (Some(tr), Some(n)) = (&mut trace, req_trace_n) {
+                                let _ = tr.record_response_err(
+                                    n,
+                                    call_started.elapsed().as_secs_f64(),
+                                    Some(status),
+                                    &detail,
+                                );
+                            }
+                            body.reframe(|obj| {
+                                obj.remove("stream_options");
+                            });
+                            continue;
+                        }
+                        Err(classify_http_error(status, detail))
+                    }
+                    Err(err) => Err(err),
+                }
             }
         };
-
         let latency_s = call_started.elapsed().as_secs_f64();
-
         match res {
             Ok(out) => {
                 if let (Some(ref mut tr), Some(n)) = (&mut trace, req_trace_n) {
@@ -547,15 +491,33 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
     }
 }
 
+// Server-owned top-level fields cannot be replayed after an edit. Filter while
+// serializing so even a multi-megabyte tool result can stay borrowed.
+struct ResponseInput<'a>(&'a Value);
+
+impl Serialize for ResponseInput<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self.0.as_object() {
+            Some(obj) => serializer.collect_map(
+                obj.iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "id" | "status")),
+            ),
+            None => self.0.serialize(serializer),
+        }
+    }
+}
+
 pub(crate) fn build_openai_responses_payload(
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
     system_prompt: &str,
     wire_items: &[Value],
     tool_spec: &Value,
-) -> Value {
-    // Strip server-assigned `id` from sendable items so edited transcripts never trip ID ownership checks
-    let clean_input: Vec<Value> = wire_items
+) -> RequestBody {
+    let clean_input = wire_items
         .iter()
         .filter(|item| {
             item["type"] != "reasoning"
@@ -563,20 +525,11 @@ pub(crate) fn build_openai_responses_payload(
                     .as_str()
                     .is_some_and(|s| !s.is_empty())
         })
-        .map(|item| {
-            let mut c = item.clone();
-            if let Some(obj) = c.as_object_mut() {
-                obj.remove("id");
-                obj.remove("status");
-            }
-            c
-        })
-        .collect();
-
+        .map(ResponseInput);
     let mut payload = json!({
         "model": cfg.model,
         "instructions": system_prompt,
-        "input": clean_input,
+        "input": null,
         "store": false,
         "include": ["reasoning.encrypted_content"],
         "stream": true,
@@ -598,7 +551,7 @@ pub(crate) fn build_openai_responses_payload(
             payload["max_output_tokens"] = json!(max_out);
         }
     }
-    payload
+    RequestBody::new(payload, "input", clean_input)
 }
 
 pub(crate) fn finalize_openai_responses_items(
@@ -785,15 +738,12 @@ async fn call_openai_responses(
     client: &reqwest::Client,
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
-    system_prompt: &str,
-    wire_items: &[Value],
-    tool_spec: &Value,
+    payload: &RequestBody,
     session_id: &str,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let url = http_responses_url(&cfg.api_base);
-    let payload = build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
 
     let mut req = client
         .post(&url)
@@ -805,7 +755,7 @@ async fn call_openai_responses(
     }
 
     let resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
@@ -823,14 +773,12 @@ pub(crate) fn build_openai_chat_payload(
     system_prompt: &str,
     wire_items: &[Value],
     tool_spec: &Value,
-) -> Value {
-    let mut messages = Vec::with_capacity(wire_items.len() + 1);
-    messages.push(json!({ "role": "system", "content": system_prompt }));
-    messages.extend(wire_items.iter().cloned());
-
+) -> RequestBody {
+    let system = json!({ "role": "system", "content": system_prompt });
+    let messages = std::iter::once(&system).chain(wire_items);
     let mut payload = json!({
         "model": cfg.model,
-        "messages": messages,
+        "messages": null,
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -848,7 +796,7 @@ pub(crate) fn build_openai_chat_payload(
     if let Some(max_out) = cfg.max_output_tokens {
         payload["max_completion_tokens"] = json!(max_out);
     }
-    payload
+    RequestBody::new(payload, "messages", messages)
 }
 
 pub(crate) async fn parse_openai_chat_sse_response(
@@ -1029,62 +977,28 @@ pub(crate) async fn parse_openai_chat_sse_response(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn call_openai_chat(
+async fn send_openai_chat(
     client: &reqwest::Client,
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
-    system_prompt: &str,
-    wire_items: &[Value],
-    tool_spec: &Value,
+    payload: &RequestBody,
     session_id: &str,
-    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
-) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+) -> std::result::Result<reqwest::Response, ProviderError> {
     let url = format!("{}/chat/completions", cfg.api_base.trim_end_matches('/'));
-    let mut payload = build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec);
 
-    let mut req = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("x-session-id", session_id);
+    let mut req = client.post(&url).header("Content-Type", "application/json");
+    if payload.frame.get("stream_options").is_some() {
+        req = req.header("x-session-id", session_id);
+    }
     if !cred.token.is_empty() {
         req = req.bearer_auth(&cred.token);
     }
 
-    let mut resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
-
-    // Fallback if endpoint dislikes `stream_options`
-    if resp.status().as_u16() == 400 {
-        let body = resp.text().await.unwrap_or_default();
-        if body.contains("stream_options") {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.remove("stream_options");
-            }
-            let mut req2 = client.post(&url).header("Content-Type", "application/json");
-            if !cred.token.is_empty() {
-                req2 = req2.bearer_auth(&cred.token);
-            }
-            resp = req2
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| ProviderError::Transport(e.to_string()))?;
-        } else {
-            return Err(classify_http_error(400, body));
-        }
+    tokio::select! {
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string())),
+        _ = cancel.cancelled() => Err(ProviderError::Cancelled),
     }
-
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-
-    parse_openai_chat_sse_response(resp, delta_tx, cancel).await
 }
 
 pub(crate) fn build_anthropic_payload(
@@ -1092,7 +1006,7 @@ pub(crate) fn build_anthropic_payload(
     system_prompt: &str,
     wire_items: &[Value],
     tool_spec: &Value,
-) -> Value {
+) -> RequestBody {
     let messages = merge_anthropic_messages(wire_items);
     let max_tokens = cfg.max_output_tokens.unwrap_or(32_000);
 
@@ -1104,7 +1018,7 @@ pub(crate) fn build_anthropic_payload(
             "text": system_prompt,
             "cache_control": { "type": "ephemeral" }
         }],
-        "messages": messages,
+        "messages": null,
         "stream": true,
     });
 
@@ -1132,7 +1046,7 @@ pub(crate) fn build_anthropic_payload(
             });
         }
     }
-    payload
+    RequestBody::new(payload, "messages", messages)
 }
 
 struct AnthBlock {
@@ -1390,9 +1304,7 @@ async fn call_anthropic_messages(
     client: &reqwest::Client,
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
-    system_prompt: &str,
-    wire_items: &[Value],
-    tool_spec: &Value,
+    payload: &RequestBody,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
@@ -1402,15 +1314,14 @@ async fn call_anthropic_messages(
     } else {
         format!("{base}/v1/messages")
     };
-    let payload = build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec);
 
     let resp = tokio::select! {
-        r = client
+        r = payload.http(client
             .post(&url)
             .header("Content-Type", "application/json")
             .header("x-api-key", &cred.token)
             .header("anthropic-version", "2023-06-01")
-            .json(&payload)
+            )
             .send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
@@ -1424,43 +1335,42 @@ async fn call_anthropic_messages(
     parse_anthropic_sse_response(resp, delta_tx, cancel).await
 }
 
-/// Anthropic requires consecutive `user` messages (such as multiple `tool_result`s + post-turn status line)
-/// to be merged into a single `role: "user"` message on the wire.
-pub(crate) fn merge_anthropic_messages(items: &[Value]) -> Vec<Value> {
-    let mut merged: Vec<Value> = Vec::new();
-    for item in items {
-        let role = item
-            .get("role")
-            .and_then(|r| r.as_str())
-            .map(|r| if r == "system" { "user" } else { r })
-            .unwrap_or("user");
-        let blocks: Vec<Value> = if let Some(arr) = item.get("content").and_then(|c| c.as_array()) {
-            arr.clone()
-        } else if let Some(s) = item.get("content").and_then(|c| c.as_str()) {
-            vec![json!({ "type": "text", "text": s })]
-        } else {
-            continue;
-        };
+#[derive(Serialize)]
+struct AnthropicMessage<'a> {
+    content: Vec<std::borrow::Cow<'a, Value>>,
+    role: &'a str,
+}
 
-        if let Some(last) = merged.last_mut() {
-            if last.get("role").and_then(|r| r.as_str()) == Some(role) {
-                if let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
-                    arr.extend(blocks);
-                    continue;
-                }
-            }
+/// Anthropic requires consecutive messages from the same role to be merged.
+/// Borrow existing blocks; only the last block needs a private cache marker.
+fn merge_anthropic_messages(items: &[Value]) -> Vec<AnthropicMessage<'_>> {
+    use std::borrow::Cow;
+    let mut merged: Vec<AnthropicMessage<'_>> = Vec::new();
+    for item in items {
+        let role = match item.get("role").and_then(Value::as_str) {
+            None | Some("system") => "user",
+            Some(role) => role,
+        };
+        let content = &item["content"];
+        if !content.is_array() && !content.is_string() {
+            continue;
         }
-        merged.push(json!({
-            "role": role,
-            "content": blocks,
-        }));
+        if merged.last().is_none_or(|last| last.role != role) {
+            merged.push(AnthropicMessage {
+                content: Vec::new(),
+                role,
+            });
+        }
+        let blocks = &mut merged.last_mut().unwrap().content;
+        if let Some(array) = content.as_array() {
+            blocks.extend(array.iter().map(Cow::Borrowed));
+        } else {
+            blocks.push(Cow::Owned(json!({"type":"text", "text":content})));
+        }
     }
-    // Add ephemeral cache breakpoint to final block of last message
-    if let Some(last_msg) = merged.last_mut() {
-        if let Some(arr) = last_msg.get_mut("content").and_then(|c| c.as_array_mut()) {
-            if let Some(last_blk) = arr.last_mut().and_then(|b| b.as_object_mut()) {
-                last_blk.insert("cache_control".into(), json!({ "type": "ephemeral" }));
-            }
+    if let Some(block) = merged.last_mut().and_then(|msg| msg.content.last_mut()) {
+        if block.is_object() {
+            block.to_mut()["cache_control"] = json!({"type":"ephemeral"});
         }
     }
     merged
@@ -1793,5 +1703,110 @@ mod tests {
             http_responses_url("ws://localhost:9000"),
             "http://localhost:9000/responses"
         );
+    }
+
+    #[test]
+    fn trace_replays_provider_specific_envelopes_and_does_not_change_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = CallTrace::open_at(dir.path()).unwrap();
+        let mut cfg = SessionConfig {
+            model: "auto".into(),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        };
+        let cred = ResolvedCredential {
+            token: String::new(),
+            source: crate::auth::CredentialSource::LocalUnauthenticated,
+            is_chatgpt_plan: false,
+        };
+        let input = vec![
+            json!({"role":"system", "content":"<items>"}),
+            json!({"role":"user", "status":"ok", "id":"server", "content":[{"id":"nested", "text":"строка\n\""}]}),
+            json!({"type":"reasoning", "summary":[]}),
+            json!({"type":"reasoning", "encrypted_content":"example", "id":"omit"}),
+        ];
+        let original = input.clone();
+        let spec = json!({"name":"bash","description":"local test","parameters":{"type":"object"}});
+        let mut encoded = vec![];
+        for route in [
+            ResolvedRoute::OpenAiResponses,
+            ResolvedRoute::OpenAiChat,
+            ResolvedRoute::Copilot,
+            ResolvedRoute::Anthropic,
+            ResolvedRoute::VertexClaude,
+            ResolvedRoute::BedrockAnthropic,
+            ResolvedRoute::BedrockOpenAi,
+            ResolvedRoute::AzureClaude,
+            ResolvedRoute::VertexGemini,
+            ResolvedRoute::AzureOpenAi,
+            ResolvedRoute::AzureOpenAi,
+        ] {
+            let body = build_request(route, &cfg, &cred, "<items>", &input, &spec);
+            let bytes = body.contiguous();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            match route {
+                ResolvedRoute::Anthropic
+                | ResolvedRoute::VertexClaude
+                | ResolvedRoute::BedrockAnthropic
+                | ResolvedRoute::AzureClaude => {
+                    assert_eq!(
+                        value["messages"],
+                        json!([{"role":"user", "content":[
+                        {"type":"text", "text":"<items>"},
+                        {"id":"nested", "text":"строка\n\"", "cache_control":{"type":"ephemeral"}}]}])
+                    );
+                    assert_eq!(value["tools"][0]["input_schema"], spec["parameters"]);
+                    if route == ResolvedRoute::BedrockAnthropic {
+                        assert!(value.get("model").is_none() && value.get("stream").is_none());
+                        assert_eq!(value["anthropic_version"], "bedrock-2023-05-31");
+                    } else if route == ResolvedRoute::VertexClaude {
+                        assert!(value.get("model").is_none());
+                        assert_eq!(value["anthropic_version"], "vertex-2023-10-16");
+                        assert_eq!(value["stream"], true);
+                    }
+                }
+                _ if route == ResolvedRoute::OpenAiResponses
+                    || (route == ResolvedRoute::AzureOpenAi
+                        && !cfg.extra.contains_key("azure_mode")) =>
+                {
+                    assert_eq!(
+                        value["input"],
+                        json!([input[0], {"role":"user", "content":input[1]["content"]},
+                        {"type":"reasoning", "encrypted_content":"example"}])
+                    );
+                    assert_eq!(value["max_output_tokens"], 4096);
+                    assert_eq!(value["tools"][0], spec);
+                }
+                _ => {
+                    assert_eq!(
+                        value["messages"][0],
+                        json!({"role":"system","content":"<items>"})
+                    );
+                    assert_eq!(&value["messages"].as_array().unwrap()[1..], &input);
+                    assert_eq!(
+                        value["model"],
+                        if route == ResolvedRoute::Copilot {
+                            "gpt-4.1"
+                        } else {
+                            "auto"
+                        }
+                    );
+                }
+            }
+            trace.record_encoded(&body, 1).unwrap();
+            encoded.push(bytes);
+            if route == ResolvedRoute::AzureOpenAi {
+                cfg.extra.insert("azure_mode".into(), json!("chat"));
+            }
+        }
+        assert_eq!(input, original);
+        let reader = crate::calltrace::TraceReader::open_at(dir.path()).unwrap();
+        for (i, bytes) in encoded.iter().enumerate() {
+            assert_eq!(
+                serde_json::to_vec(&reader.rebuild_request_body(i + 1).unwrap()).unwrap(),
+                *bytes
+            );
+            assert!(reader.check_request_hash(i + 1).unwrap());
+        }
     }
 }

@@ -8,7 +8,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +170,28 @@ pub struct SessionHandle {
     pub record: SessionRecord,
     pub config: SessionConfig,
     pub meta: SessionMeta,
+}
+
+// Reuse a single line buffer even for large outputs. Skip broken records without
+// discarding subsequent events or loading an entire session journal at once.
+pub(crate) fn read_jsonl<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    mut visit: impl FnMut(T),
+) -> Result<()> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if let Ok(rec) = serde_json::from_slice(&line) {
+            visit(rec);
+        }
+        line.clear();
+    }
+    Ok(())
 }
 
 pub fn sessions_root() -> PathBuf {
@@ -491,24 +513,19 @@ impl SessionHandle {
         obj.insert("turn".into(), json!(turn));
         obj.insert("kind".into(), json!(kind));
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(j_path) {
-            if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
-                let _ = writeln!(f, "{line}");
+            if let Ok(mut line) = serde_json::to_vec(&Value::Object(obj)) {
+                line.push(b'\n');
+                let _ = f.write_all(&line);
             }
         }
     }
 
     pub fn read_journal_history(&self) -> Vec<Value> {
         let j_path = self.dir.join("log").join("journal.jsonl");
-        let Ok(raw) = fs::read_to_string(j_path) else {
-            return Vec::new();
-        };
         let mut events = Vec::new();
         let mut pending_py_tool: Option<(String, Value, f64)> = None;
 
-        for line in raw.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
+        let _ = read_jsonl(&j_path, |v: Value| {
             let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
             let at = v.get("ts").and_then(|t| t.as_f64()).unwrap_or(0.0);
 
@@ -593,7 +610,7 @@ impl SessionHandle {
                         _ => json!({}),
                     };
                     if tool_name == "finish" {
-                        continue;
+                        return;
                     }
                     pending_py_tool = Some((tool_name, args_val, at));
                 }
@@ -605,7 +622,7 @@ impl SessionHandle {
                         .unwrap_or("bash")
                         .to_string();
                     if tool_name == "finish" {
-                        continue;
+                        return;
                     }
                     let (p_name, p_args, p_at) = pending_py_tool
                         .take()
@@ -691,7 +708,7 @@ impl SessionHandle {
                 }
                 _ => {}
             }
-        }
+        });
         if let Some((t_name, t_args, t_at)) = pending_py_tool.take() {
             events.push(json!({
                 "type": "tool",

@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod oauth;
 pub mod prompt;
 pub mod providers;
+mod request;
 pub mod session;
 pub mod snapshots;
 pub mod stats_gc;
@@ -636,7 +637,7 @@ mod tests {
         let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_port = ws_listener.local_addr().unwrap().port();
 
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let (sock, _) = ws_listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
 
@@ -704,6 +705,7 @@ mod tests {
             ))
             .await
             .unwrap();
+            first
         });
 
         let mut sess = SessionHandle::create(CreateSessionOpts {
@@ -736,6 +738,15 @@ mod tests {
             .unwrap();
         assert_eq!(res.final_reply, "Steered reply!");
         assert_eq!(agent.session.meta.input_tokens, 25);
+        let trace = crate::calltrace::TraceReader::open_at(&crate::calltrace::trace_dir_for_path(
+            &agent.session.dir,
+        ))
+        .unwrap();
+        assert_eq!(
+            trace.rebuild_request_body(1).unwrap().to_string(),
+            server.await.unwrap().as_str()
+        );
+        assert!(trace.check_request_hash(1).unwrap());
 
         // 2. Server that refuses WebSocket upgrade (HTTP 200 SSE directly) -> emits TransportFallback & succeeds via HTTP SSE!
         let http_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -797,6 +808,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.final_reply, "Fallback HTTP worked");
+        let trace = crate::calltrace::TraceReader::open_at(&crate::calltrace::trace_dir_for_path(
+            &agent2.session.dir,
+        ))
+        .unwrap();
+        assert_eq!(trace.requests.len(), 2);
+        assert_eq!(
+            trace.rebuild_request_body(1).unwrap()["type"],
+            "response.create"
+        );
+        let http = trace.rebuild_request_body(2).unwrap();
+        assert!(http.get("type").is_none());
+        assert_eq!(http["stream"], true);
+        assert_eq!(trace.responses[&1][0]["ok"], false);
+        assert_eq!(trace.responses[&2][0]["ok"], true);
+        assert!(trace.check_request_hash(1).unwrap() && trace.check_request_hash(2).unwrap());
 
         let mut saw_fallback = false;
         while let Ok(ev) = ev_rx.try_recv() {
@@ -1790,5 +1816,78 @@ for raw in sys.stdin:
             .contains("Another session"));
         assert_eq!(fs::read_to_string(work.join("manual")).unwrap(), "keep");
         assert_eq!(a.load_entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn streamed_chat_fallback_replays_both_wire_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = SessionConfig {
+            api_base: format!("http://{}/v1", listener.local_addr().unwrap()),
+            provider: "openai-chat".into(),
+            auth: "none".into(),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for (status, reply) in [
+                ("400 Bad Request", "unsupported stream_options"),
+                ("200 OK", "data: [DONE]\n\n"),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_full_http_request(&mut sock).await;
+                let (_, body) = req.split_once("\r\n\r\n").unwrap();
+                bodies.push(body.to_owned());
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\n\
+                    Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = CallTrace::open_at(dir.path()).unwrap();
+        let cred = crate::auth::ResolvedCredential {
+            source: crate::auth::CredentialSource::LocalUnauthenticated,
+            token: String::new(),
+            is_chatgpt_plan: false,
+        };
+        let items = [
+            json!({"role":"user", "content":"🎈\n".repeat(20000)}),
+            json!({"role":"assistant","content":"ok"}),
+        ];
+        let (tx, _) = mpsc::unbounded_channel();
+        crate::providers::call_provider_with_options(
+            &cfg,
+            &cred,
+            "<items>",
+            &items,
+            &Value::Null,
+            "session",
+            1,
+            Some(&mut trace),
+            None,
+            &mut false,
+            tx,
+            |_, _, _, _| panic!("unexpected retry"),
+            |_, _| unreachable!(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let reader = crate::calltrace::TraceReader::open_at(dir.path()).unwrap();
+        let received = server.await.unwrap();
+        assert_eq!(reader.requests.len(), 2);
+        assert_eq!(reader.responses[&1][0]["status"], 400);
+        assert_eq!(reader.requests[&2]["keep"], 3);
+        for (i, wire) in received.iter().enumerate() {
+            let rebuilt = reader.rebuild_request_body(i + 1).unwrap();
+            assert_eq!(rebuilt.get("stream_options").is_some(), i == 0);
+            assert_eq!(rebuilt["messages"][1], items[0]);
+            assert_eq!(&rebuilt.to_string(), wire);
+            assert!(reader.check_request_hash(i + 1).unwrap());
+        }
     }
 }

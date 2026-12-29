@@ -1,18 +1,18 @@
 use crate::auth::{AuthStore, CredentialSource, ResolvedCredential};
 use crate::config::SessionConfig;
 use crate::providers::{
-    build_anthropic_payload, build_openai_chat_payload, build_openai_responses_payload,
-    classify_http_error, merge_anthropic_messages, parse_anthropic_sse_response,
+    build_request, classify_http_error, parse_anthropic_sse_response,
     parse_openai_chat_sse_response, parse_openai_responses_sse_response, ProviderError,
-    ProviderTurnOutput, StreamDelta,
+    ProviderTurnOutput, ResolvedRoute, StreamDelta,
 };
+use crate::request::RequestBody;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -193,6 +193,31 @@ pub async fn call_copilot_chat(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let body = build_request(
+        ResolvedRoute::Copilot,
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+    );
+    send_copilot_chat(
+        client, cfg, cred, wire_items, &body, session_id, delta_tx, cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_copilot_chat(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    wire_items: &[Value],
+    payload: &RequestBody,
+    session_id: &str,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let bearer = exchange_copilot_bearer_token(client, &cred.token).await?;
     let base = if cfg.api_base.trim().is_empty() {
         "https://api.githubcopilot.com"
@@ -200,11 +225,6 @@ pub async fn call_copilot_chat(
         cfg.api_base.trim().trim_end_matches('/')
     };
     let url = format!("{base}/chat/completions");
-
-    let mut payload = build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec);
-    if cfg.model == "auto" {
-        payload["model"] = json!("gpt-4.1");
-    }
 
     let mut req = client
         .post(&url)
@@ -223,7 +243,7 @@ pub async fn call_copilot_chat(
     }
 
     let resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
@@ -495,6 +515,25 @@ pub async fn call_bedrock_openai(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let body = build_request(
+        ResolvedRoute::BedrockOpenAi,
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+    );
+    send_bedrock_openai(client, cfg, cred, &body, delta_tx, cancel).await
+}
+
+pub(crate) async fn send_bedrock_openai(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    payload: &RequestBody,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let region = resolve_bedrock_region(cfg);
     let base = expand_bedrock_api_base(cfg);
     let url = if base.ends_with("/v1") {
@@ -502,10 +541,6 @@ pub async fn call_bedrock_openai(
     } else {
         format!("{base}/openai/v1/chat/completions")
     };
-
-    let payload = build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec);
-    let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| ProviderError::Transport(e.to_string()))?;
 
     let mut req = client
         .post(&url)
@@ -524,7 +559,7 @@ pub async fn call_bedrock_openai(
             "bedrock",
             &aws_creds,
             "application/json",
-            &body_bytes,
+            &payload.contiguous(),
             Utc::now(),
         )
         .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -534,7 +569,7 @@ pub async fn call_bedrock_openai(
     }
 
     let resp = tokio::select! {
-        r = req.body(body_bytes).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
@@ -557,22 +592,37 @@ pub async fn call_bedrock_anthropic(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let body = build_request(
+        ResolvedRoute::BedrockAnthropic,
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+    );
+    send_bedrock_anthropic(client, cfg, cred, &body, delta_tx, cancel).await
+}
+
+pub(crate) async fn send_bedrock_anthropic(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    payload: &RequestBody,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let region = resolve_bedrock_region(cfg);
     let base = expand_bedrock_api_base(cfg);
     let use_bearer = !cred.token.is_empty();
 
-    let (url, body_bytes) = if use_bearer {
-        let target = if base.ends_with("/v1") {
+    let url = if use_bearer {
+        if base.ends_with("/v1") {
             format!("{base}/messages")
         } else if base.ends_with("/anthropic") {
             format!("{base}/v1/messages")
         } else {
             format!("{base}/anthropic/v1/messages")
-        };
-        let payload = build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec);
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|e| ProviderError::Transport(e.to_string()))?;
-        (target, bytes)
+        }
     } else {
         // Native Bedrock Runtime SigV4 `invoke-with-response-stream`
         let runtime_root = base
@@ -580,19 +630,8 @@ pub async fn call_bedrock_anthropic(
             .or_else(|| base.strip_suffix("/anthropic"))
             .unwrap_or(&base);
         let encoded_model = urlencoding::encode(&cfg.model);
-        let target = format!("{runtime_root}/model/{encoded_model}/invoke-with-response-stream");
-
-        let mut payload = build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec);
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove("model");
-            obj.remove("stream");
-            obj.insert("anthropic_version".into(), json!("bedrock-2023-05-31"));
-        }
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|e| ProviderError::Transport(e.to_string()))?;
-        (target, bytes)
+        format!("{runtime_root}/model/{encoded_model}/invoke-with-response-stream")
     };
-
     let mut req = client.post(&url).header("Content-Type", "application/json");
     if use_bearer {
         req = req
@@ -608,7 +647,7 @@ pub async fn call_bedrock_anthropic(
             "bedrock",
             &aws_creds,
             "application/json",
-            &body_bytes,
+            &payload.contiguous(),
             Utc::now(),
         )
         .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -618,7 +657,7 @@ pub async fn call_bedrock_anthropic(
     }
 
     let resp = tokio::select! {
-        r = req.body(body_bytes).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
@@ -803,21 +842,28 @@ pub async fn call_azure_openai(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let use_chat = cfg.provider == "openai-chat"
-        || cfg
-            .extra
-            .get("azure_mode")
-            .and_then(|v| v.as_str())
-            .map(|s| s == "chat")
-            .unwrap_or(false);
+    let body = build_request(
+        ResolvedRoute::AzureOpenAi,
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+    );
+    send_azure_openai(client, cfg, cred, &body, session_id, delta_tx, cancel).await
+}
+
+pub(crate) async fn send_azure_openai(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    payload: &RequestBody,
+    session_id: &str,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let use_chat = payload.key == "messages";
     let url = format_azure_openai_url(cfg, use_chat);
-
-    let payload = if use_chat {
-        build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec)
-    } else {
-        build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec)
-    };
-
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -828,7 +874,7 @@ pub async fn call_azure_openai(
     }
 
     let resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
@@ -856,9 +902,26 @@ pub async fn call_azure_claude(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let url = format_azure_claude_url(cfg);
-    let payload = build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec);
+    let body = build_request(
+        ResolvedRoute::AzureClaude,
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+    );
+    send_azure_claude(client, cfg, cred, &body, delta_tx, cancel).await
+}
 
+pub(crate) async fn send_azure_claude(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    payload: &RequestBody,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let url = format_azure_claude_url(cfg);
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -870,7 +933,7 @@ pub async fn call_azure_claude(
     }
 
     let resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
@@ -1111,6 +1174,25 @@ pub async fn call_vertex_gemini_chat(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let body = build_request(
+        ResolvedRoute::VertexGemini,
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+    );
+    send_vertex_gemini_chat(client, cfg, cred, &body, delta_tx, cancel).await
+}
+
+pub(crate) async fn send_vertex_gemini_chat(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    payload: &RequestBody,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let base = expand_vertex_api_base(cfg);
     let url = if base.ends_with("/chat/completions") {
         base
@@ -1120,7 +1202,6 @@ pub async fn call_vertex_gemini_chat(
         format!("{base}/endpoints/openapi/chat/completions")
     };
 
-    let payload = build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec);
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -1130,7 +1211,7 @@ pub async fn call_vertex_gemini_chat(
     }
 
     let resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
@@ -1154,46 +1235,26 @@ pub async fn call_vertex_claude(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let body = build_request(
+        ResolvedRoute::VertexClaude,
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+    );
+    send_vertex_claude(client, cfg, cred, &body, delta_tx, cancel).await
+}
+
+pub(crate) async fn send_vertex_claude(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    payload: &RequestBody,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let url = format_vertex_claude_url(cfg);
-    let messages = merge_anthropic_messages(wire_items);
-    let max_tokens = cfg.max_output_tokens.unwrap_or(32_000);
-
-    let mut payload = json!({
-        "anthropic_version": "vertex-2023-10-16",
-        "max_tokens": max_tokens,
-        "system": [{
-            "type": "text",
-            "text": system_prompt,
-            "cache_control": { "type": "ephemeral" }
-        }],
-        "messages": messages,
-        "stream": true,
-    });
-
-    if !tool_spec.is_null() {
-        payload["tools"] = json!([{
-            "name": tool_spec["name"],
-            "description": tool_spec["description"],
-            "input_schema": tool_spec["parameters"],
-        }]);
-    }
-
-    if cfg.reasoning_effort != "none"
-        && (cfg.model.contains("3-7") || cfg.model.contains("4") || cfg.model.contains("5"))
-    {
-        let budget = match cfg.reasoning_effort.as_str() {
-            "low" => 2048,
-            "medium" => 8192,
-            _ => 16000,
-        };
-        if max_tokens > budget {
-            payload["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": budget
-            });
-        }
-    }
-
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -1203,7 +1264,7 @@ pub async fn call_vertex_claude(
     }
 
     let resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 

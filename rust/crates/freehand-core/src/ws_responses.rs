@@ -4,6 +4,7 @@ use crate::providers::{
     build_openai_responses_payload, classify_http_error, classify_stream_error,
     finalize_openai_responses_items, ProviderError, ProviderTurnOutput, StreamDelta, TokenUsage,
 };
+use crate::request::RequestBody;
 use crate::VERSION;
 use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -120,6 +121,28 @@ pub async fn try_openai_responses_ws(
     tool_spec: &Value,
     session_id: &str,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
+    cancel: &CancellationToken,
+) -> WsConnectAttempt {
+    let mut body = build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
+    set_create_frame(&mut body);
+    send_openai_responses_ws(cfg, cred, &body, session_id, delta_tx, steer_rx, cancel).await
+}
+
+pub(crate) fn set_create_frame(body: &mut RequestBody) {
+    body.reframe(|obj| {
+        obj.remove("stream");
+        obj.remove("background");
+        obj.insert("type".into(), json!("response.create"));
+    });
+}
+
+pub(crate) async fn send_openai_responses_ws(
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    payload: &RequestBody,
+    session_id: &str,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     mut steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
     cancel: &CancellationToken,
 ) -> WsConnectAttempt {
@@ -197,19 +220,10 @@ pub async fn try_openai_responses_ws(
         Ok(Ok(pair)) => pair,
     };
 
-    let mut create_payload =
-        build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
-    if let Some(obj) = create_payload.as_object_mut() {
-        obj.remove("stream");
-        obj.remove("background");
-        obj.insert("type".into(), json!("response.create"));
-    }
-
-    let create_text = match serde_json::to_string(&create_payload) {
+    let create_text = match String::from_utf8(payload.contiguous()) {
         Ok(s) => s,
         Err(e) => return WsConnectAttempt::Fatal(ProviderError::Transport(e.to_string())),
     };
-
     if let Err(e) = ws_stream.send(Message::Text(create_text.into())).await {
         return WsConnectAttempt::FallbackToHttp {
             message: "WebSocket closed before sending request; falling back to HTTPS SSE.".into(),
