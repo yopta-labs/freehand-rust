@@ -61,7 +61,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 const MAX_ATTACHED_IMAGES: usize = 8;
-const MAX_IMAGE_INPUT_BYTES: usize = 20_000_000;
+pub const MAX_IMAGE_INPUT_BYTES: usize = 20_000_000;
 
 pub struct AppState {
     pub security: SecurityGate,
@@ -994,7 +994,18 @@ async fn handle_get_session(
     };
 
     let mode = q.get("history").map(|s| s.as_str());
-    let before = if matches!(mode, Some("recent" | "sent")) {
+    if let Some(reference) = q.get("tool_output") {
+        let dir = ctrl.inner.lock().unwrap().session.dir.clone();
+        return match crate::controller::read_tool_output(&dir, reference) {
+            Some(output) => json_ok(json!({"output":output})),
+            None => api_error(
+                StatusCode::CONFLICT,
+                "history_changed",
+                "Output changed. Reopen the session.",
+            ),
+        };
+    }
+    let before = if matches!(mode, Some("recent" | "sent" | "window")) {
         q.get("before").map(|s| s.as_str())
     } else {
         None
@@ -1027,10 +1038,8 @@ async fn handle_get_session(
 
     let mut out = Map::new();
     out.insert("state".into(), state_val);
-    if let Some(obj) = page.as_object() {
-        for (k, v) in obj {
-            out.insert(k.clone(), v.clone());
-        }
+    if let Value::Object(obj) = page {
+        out.extend(obj);
     }
     out.insert("said".into(), Value::String(said));
     out.insert("seq".into(), json!(seq));

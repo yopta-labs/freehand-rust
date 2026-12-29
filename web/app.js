@@ -843,7 +843,13 @@ function paceFrame(now) {
       p.end();
       continue;
     }
-    if (p.shown !== p.drawn) { p.drawn = p.shown; p.draw(p.raw.slice(0, p.shown)); }
+    // Coalesce partial updates for large answers, never the final flush above.
+    if (p.shown !== p.drawn && p.shown > 8192 && now - p.lastPaint < 90) { more = true; continue; }
+    if (p.shown !== p.drawn) {
+      p.drawn = p.shown;
+      p.lastPaint = now;
+      p.draw(p.raw.slice(0, p.shown));
+    }
     more ||= p.shown < p.raw.length;
   }
   if (stick) toBottom(); else syncLatest();
@@ -930,13 +936,46 @@ function addTool(name, args) {
   return { box, output, status, args, command: String(args.command ?? name), started: Date.now(), live: "" };
 }
 
+// Avoid retaining output strings in folded work. Reopening while a fetch is in
+// flight shares it; a late response from another conversation is never displayed.
+function lazyToolOutput(tool, reference) {
+  const session = view.session, load = sessionLoad;
+  let pending;
+  const current = () => load === sessionLoad && session === view.session && tool.box.isConnected;
+  const fetchOutput = async () => {
+    tool.output.textContent = "Loading…";
+    try {
+      const result = await api(`/api/sessions/${session}?tool_output=${encodeURIComponent(reference)}`);
+      if (!current()) return;
+      tool.output.textContent = result.output || "(no output)";
+      delete tool.output.loadOutput;
+      delete tool.output.dataset.deferred;
+      tool.box.removeEventListener("toggle", toggle);
+    } catch (error) {
+      if (current()) tool.output.textContent = `${error.message} · Close and reopen to retry.`;
+    } finally { pending = null; }
+  };
+  tool.output.dataset.deferred = "";
+  tool.output.loadOutput = () => pending ||= fetchOutput();
+  function toggle() {
+    if (tool.box.open && !tool.box.closest("details:not([open])")) tool.output.loadOutput?.();
+  }
+  tool.box.addEventListener("toggle", toggle);
+}
+log.addEventListener("toggle", (event) => {
+  if (event.target.open) for (const output of event.target.querySelectorAll(".tool-output")) {
+    if (!output.closest("details:not([open])")) output.loadOutput?.();
+  }
+}, true);
+
 function endTool(tool, data) {
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
   tool.status.textContent = data.status || "";
-  tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
+  if (data.output_ref) lazyToolOutput(tool, data.output_ref);
+  else tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
   tool.box.open = data.ok === false;
 }
 
@@ -1859,7 +1898,7 @@ function showEvent(ev) {
       if (!view.text) {
         endGroup();
         const node = add(el("div", "say"));
-        view.text = paced(node, (raw) => renderMarkdown(node, raw), () => fillSay(node, node.dataset.raw));
+        view.text = paced(node, (raw) => renderMarkdown(node, raw, true), () => fillSay(node, node.dataset.raw));
         view.callNodes?.add(node);
         if (!view.replaying) freshly(node);           // it comes in softly, then grows as it is written
       }
@@ -2094,6 +2133,68 @@ function withLinks(node, text) {
   return node;
 }
 
+// A virtual row retains data, not a detached DOM tree. The last turn is always live:
+// streaming, retry and draft controls must never point into a recycled fragment.
+const TURN_ROWS = ":scope > .you:not(.queued), :scope > .virtual-turn";
+const WINDOW_TURNS = 96;
+let windowFrame = 0;
+function turnSpacer(events, height) {
+  const node = el("div", "virtual-turn");
+  node.dataset.n = events[0].n;
+  node.dataset.at = (events[0].at || 0) * 1000;
+  node.events = events;
+  node.style.height = `${Math.max(1, height - 28)}px`;
+  node.setAttribute("aria-hidden", "true");
+  return node;
+}
+function mountTurn(node) {
+  if (!node?.matches(".virtual-turn")) return node;
+  const fragment = olderFragment(node.events, false), first = fragment.firstElementChild;
+  node.replaceWith(fragment);
+  return first;
+}
+function scheduleWindow() {
+  if (windowFrame) return;
+  windowFrame = requestAnimationFrame(() => {
+    windowFrame = 0;
+    if (!$('findbar').hidden || log.childElementCount < WINDOW_TURNS) return;
+    const rows = [...log.querySelectorAll(TURN_ROWS)];
+    if (rows.length <= WINDOW_TURNS) return;
+    const selection = getSelection();
+    if (!selection.isCollapsed && log.contains(selection.anchorNode)) return;
+    const bounds = log.getBoundingClientRect(), margin = Math.max(1000, bounds.height * 2);
+    // Finish all reads before swapping rows. Measure to the next turn to include collapsed margins.
+    const tops = rows.map(row => row.getBoundingClientRect().top);
+    const anchor = Math.max(0, tops.findLastIndex(top => top <= bounds.top));
+    const stick = nearBottom() && fromBottom() < 8;
+    let changed = false;
+    for (let i = 0; i < rows.length - 1; i++) {
+      const row = rows[i];
+      if (!row.events) continue;
+      if (tops[i + 1] > bounds.top - margin && tops[i] < bounds.bottom + margin) {
+        if (row.matches(".virtual-turn")) { rows[i] = mountTurn(row); changed = true; }
+        continue;
+      }
+      if (row.matches(".virtual-turn")) continue;
+      const nodes = [];
+      for (let n = row; n && n !== rows[i + 1]; n = n.nextElementSibling) nodes.push(n);
+      if (nodes.some(n => n.contains(document.activeElement) || n.matches(".turn[open], .live")
+        || n.querySelector(".step[open]:focus-within"))) continue;
+      const spacer = turnSpacer(row.events, tops[i + 1] - tops[i]);
+      row.before(spacer);
+      for (const n of nodes) n.remove();
+      rows[i] = spacer;
+      changed = true;
+    }
+    if (!changed) return;
+    if (stick) toBottom();
+    else {
+      log.scrollTop += rows[anchor].getBoundingClientRect().top - tops[anchor];
+      lastScrollTop = log.scrollTop;
+    }
+  });
+}
+
 function replay(history, busy, root) {
   Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
     tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
@@ -2101,7 +2202,27 @@ function replay(history, busy, root) {
   const last = history.at(-1);
   const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
-    for (const ev of running ? history.slice(0, -1) : history) show(ev);
+    const items = running ? history.slice(0, -1) : history;
+    const turns = items.flatMap((ev, i) => ev.type === "user" && !ev.queued ? [i] : []);
+    let index = 0;
+    for (let i = 0; i < items.length; i++) {
+      const ev = items[i];
+      if (i !== turns[index]) { show(ev); continue; }
+      const end = turns[++index] ?? items.length;
+      const events = items.slice(i, end);
+      if (turns.length > WINDOW_TURNS && index < turns.length - 24 && $("findbar").hidden) {
+        root.append(turnSpacer(events, 240));
+        view.userMessages.add(`turn:${ev.n}`);
+        for (const row of events) if (row.type === "user") view.sent.push(row.text);
+        i = end - 1;
+        continue;
+      }
+      show(ev);
+      if (index !== turns.length || !busy) {
+        const node = root.lastElementChild;
+        if (node?.matches(".you:not(.queued)")) node.events = events;
+      }
+    }
     closeBlocks();
     if (running) view.tool = addTool(last.name, last.args);
     if (!busy) { endGroup(); foldTurn(); }
@@ -2138,7 +2259,7 @@ function earlierButton(cursor, previews, cached = null) {
     button.disabled = true;
     button.textContent = "Loading…";
     try {
-      const path = `/api/sessions/${view.session}?history=recent&before=${encodeURIComponent(cursor)}`;
+      const path = `/api/sessions/${view.session}?history=window&before=${encodeURIComponent(cursor)}`;
       const page = await (cached || api(path));
       if (!current()) return false;
       const start = all ? 0 : olderStart(page.history);
@@ -2150,6 +2271,7 @@ function earlierButton(cursor, previews, cached = null) {
       }
       const anchor = button.nextElementSibling, top = anchor.getBoundingClientRect().top;
       button.replaceWith(fragment);
+      scheduleWindow();
       const shift = anchor.getBoundingClientRect().top - top;
       log.scrollTop += shift;
       lastScrollTop = log.scrollTop;
@@ -2171,14 +2293,16 @@ function earlierButton(cursor, previews, cached = null) {
 
 // A stream may still be writing into the last turn. Replay only the older turns offscreen, without replacing
 // live nodes, their selection, images, expanded details, or the pending reply's state.
-function olderFragment(history) {
+function olderFragment(history, remember = true) {
   const fragment = document.createDocumentFragment(), live = { ...view };
   try {
     view.state = view.sentPics = null;
     replay(history, false, fragment);
     fragment.querySelectorAll(".again").forEach((b) => b.remove());
-    live.sent = view.sent.concat(live.sent);
-    for (const key of view.userMessages) live.userMessages.add(key);
+    if (remember) {
+      live.sent = view.sent.concat(live.sent);
+      for (const key of view.userMessages) live.userMessages.add(key);
+    }
   } finally {
     Object.assign(view, live);
   }
@@ -2197,6 +2321,7 @@ async function loadThrough(n, wanted = () => true) {
 }
 
 function drawHistory(history, busy = false, older = null, previews = []) {
+  clearHighlights();
   backlog.at = -1;
   clearTimeout(view.retryTimer);
   view.waiting = [];
@@ -2206,6 +2331,7 @@ function drawHistory(history, busy = false, older = null, previews = []) {
   replay(history, busy, fragment);
   if (older) fragment.prepend(earlierButton(older, previews));
   log.replaceChildren(fragment);
+  scheduleWindow();
   if (!history.length) { log.append(welcome()); toBottom(); findAgain(); return; }
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
   if (busy) view.clock = Date.now();
@@ -2217,20 +2343,34 @@ function drawHistory(history, busy = false, older = null, previews = []) {
 }
 
 // Toolbars and images have state of their own: keep focus, loaded pixels and pending requests as tokens arrive.
-function renderMarkdown(node, text) {
+function renderMarkdown(node, text, streaming = false) {
   const selected = getSelection();
   if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
     clearTimeout(node._renderTimer);
-    node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text); }, 200);
+    node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text, streaming); }, 200);
     return;
   }
   clearTimeout(node._renderTimer);
   const template = document.createElement("template");
-  template.innerHTML = markdown(text);
+  // Parse the full source so an unfinished fence, table or formula can change
+  // earlier blocks. Only build DOM for the suffix whose rendered HTML changed.
+  const blocks = markdown(text, true), previous = node._blocks;
+  let stable = 0;
+  if (previous && node.childElementCount === previous.length) {
+    while (stable < blocks.length && blocks[stable] === previous[stable]) stable++;
+  }
+  node._blocks = streaming && text.length > 8192 ? blocks : null;
+  if (stable && stable === previous.length && stable === blocks.length) return;
+  template.innerHTML = (stable && stable < blocks.length ? "\n" : "") + blocks.slice(stable).join("\n");
   // Moving a live image into a template's inert document restarts its load, even if its src is unchanged.
   const content = document.adoptNode(template.content);
   const focus = node.contains(document.activeElement) ? document.activeElement : null;
-  const old = [...node.querySelectorAll(".code")];
+  const obsolete = stable ? document.createDocumentFragment() : node;
+  if (stable) {
+    const last = node.children[stable - 1];
+    while (last.nextSibling) obsolete.append(last.nextSibling);
+  }
+  const old = [...obsolete.querySelectorAll(".code")];
   const scrolls = old.map((block) => block.querySelector("pre").scrollLeft);
   content.querySelectorAll(".code").forEach((block, i) => {
     const previous = old[i];
@@ -2242,7 +2382,7 @@ function renderMarkdown(node, text) {
   });
   const images = new Map();
   const imageKey = (img) => JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
-  for (const img of node.querySelectorAll("img.md-img, code.md-img-error")) {
+  for (const img of obsolete.querySelectorAll("img.md-img, code.md-img-error")) {
     const key = imageKey(img), matches = images.get(key) || [];
     matches.push(img);
     images.set(key, matches);
@@ -2254,7 +2394,7 @@ function renderMarkdown(node, text) {
   });
   const foot = node.querySelector(":scope > .foot"), copyButton = node.querySelector(":scope > .copy-all");
   const changed = node.querySelector(":scope > .note.changed");   // folded in by foldTurn while it still flowed
-  node.replaceChildren(content);
+  if (stable) node.append(content); else node.replaceChildren(content);
   old.forEach((block, i) => { block.querySelector("pre").scrollLeft = scrolls[i]; });
   if (copyButton) node.prepend(copyButton);
   if (changed) node.append(changed);
@@ -3894,6 +4034,7 @@ function putInInput(text) {
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
 function clearSession(loading = false) {
+  clearHighlights();
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
   keep("freehand.lastSession", "");
@@ -3935,7 +4076,7 @@ async function openSession(id, carry = false, onOpen) {
   const current = () => load === sessionLoad;
   let data;
   try {
-    data = await api(`/api/sessions/${id}?history=recent`);
+    data = await api(`/api/sessions/${id}?history=window`);
   } catch (err) {
     if (!current()) return false;
     window.freehandSuggestions?.resume();
@@ -4298,8 +4439,8 @@ function localFileCard(file, index) {
   return card;
 }
 
-// A browser cannot tell the page where a binary file lives. Desktop references never read it as text or upload it.
-const TEXT_MAX = 200_000;
+// Browsers cannot expose a local path. Their text attachments travel with the message.
+const TEXT_MAX = 16_000_000;
 const TEXTISH = new RegExp("\\.(txt|md|markdown|rst|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|"
   + "scss|less|js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|m|mm|php|pl|lua|r|sql|sh|bash|"
   + "zsh|fish|ps1|bat|vue|svelte|tex|bib|diff|patch|proto|graphql|gradle|make|mk|cmake|dockerfile|gitignore|lock)$",
@@ -4388,12 +4529,14 @@ function attach(files, asPaths = false) {
     if (path && asPaths) { paths.push(path); continue; }
     const image = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
     const text = !/^image\//.test(file.type) && isText(file);
-    if (!text && !image) {
+    // The native picker supplies only metadata for large text, not an empty text file.
+    const localOnly = path && file.size > (desktop.inlineTextMaxBytes ?? TEXT_MAX);
+    if (!image && (!text || localOnly)) {
       if (path) {
         if (texts.some((f) => f.path === path)) continue;
         const attached = { name: file.name, size: file.size, path };
         texts.push(attached);
-        if (desktop?.thumbnailFor) {
+        if (!text && desktop?.thumbnailFor) {
           // A slow/unavailable system preview must not block sending, move drafts, or resurrect a removed file.
           const preview = Promise.resolve().then(() => desktop.thumbnailFor(file)).catch(() => "").then((url) => {
             if (texts.includes(attached) && /^data:image\/png;base64,/.test(url || "")) {
@@ -4439,7 +4582,8 @@ function attach(files, asPaths = false) {
 function withFiles(text, files) {
   const blocks = files.map((f) => {
     if (f.path) return quotePath(f.path);
-    const longest = Math.max(2, ...[...f.text.matchAll(/`+/g)].map((m) => m[0].length));
+    let longest = 2;
+    for (const match of f.text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
     const fence = "`".repeat(longest + 1);
     const lang = (f.name.match(/\.(\w+)$/) || [])[1] || "";
     return `${f.name}:\n${fence}${lang.toLowerCase()}\n${f.text.replace(/\n$/, "")}\n${fence}`;
@@ -5903,6 +6047,7 @@ const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
 const SETTINGS_HEADS = {
   defaults: ["General", "How conversations behave, and when Freehand asks for your attention."],
   appearance: ["Appearance", "Theme, type and spacing. The theme follows you to every window."],
+  voice: ["Voice input", "Local dictation with GigaAM. Audio stays on this device."],
   shortcuts: ["Shortcuts", "Keys for what you do most. Choose one and press the new keys."],
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
@@ -6028,7 +6173,7 @@ async function openSettings(tab = null, adding = null) {
   // the old Advanced page is each connection's Advanced settings now; a page there is not, General
   if (tab === "connections") { tab = "account"; adding = "advanced"; }
   tab = { health: "about" }[tab] || tab || (view.overview && !view.overview.ready ? "account" : "defaults");
-  if (!SETTINGS_HEADS[tab]) tab = "defaults";
+  if (!SETTINGS_HEADS[tab] || (tab === "voice" && !voiceBridge)) tab = "defaults";
   let data = null, loadError = null;
   const settingsUrl = withCwd("/api/settings"), settingsLocation = locationBody();
   let poll = 0;
@@ -6088,6 +6233,7 @@ async function openSettings(tab = null, adding = null) {
     };
     let modelConnection = null;
     const panes = {
+      voice() { voiceSettings(pane); },
       account() {
         const modelSettings = el("div", "settings-more model-settings");
         pane.append(modelSettings);
@@ -6419,11 +6565,69 @@ function connect(which) {
   openSettings("account", which === "more" || !which ? "pick" : which);
 }
 
+let voiceBridge = null;
+const VOICE_KEY = "Mod+Shift+D";
+const voiceBinding = () => recall("freehand.keybindings", {})?.voice || VOICE_KEY;
+function voicePrefs() {
+  const saved = recall("freehand.voice", {});
+  return {
+    deviceId: typeof saved?.deviceId === "string" ? saved.deviceId : "",
+    idleMinutes: [0, 1, 5, 15, 30, 60].includes(saved?.idleMinutes) ? saved.idleMinutes : 5,
+    silenceMs: [0, 1000, 2000, 3000, 5000].includes(saved?.silenceMs) ? saved.silenceMs : 0,
+    hold: saved?.hold === true,
+  };
+}
+function voiceSettings(pane) {
+  const prefs = voicePrefs();
+  const save = (key, value) => {
+    prefs[key] = value;
+    keep("freehand.voice", prefs);
+    if (key === "idleMinutes") voiceBridge("unload", 0).catch(err => toast(String(err)));
+    window.dispatchEvent(new Event("voice-preferences"));
+  };
+  const choice = (title, detail, key, values) => {
+    const select = el("select");
+    select.id = `voice-${key}`;
+    select.setAttribute("aria-label", title);
+    for (const [value, label] of values) select.add(new Option(label, value));
+    select.value = String(prefs[key]);
+    select.onchange = () => save(key, key === "deviceId" ? select.value : Number(select.value));
+    pane.append(card(title, detail, select));
+    return select;
+  };
+  const device = choice("Microphone", "Select an input device without starting a recording.",
+    "deviceId", [["", "System default"]]);
+  device.disabled = true;
+  voiceBridge("devices", 0).then(devices => {
+    if (!device.isConnected) return;
+    for (const {id, name} of devices) device.add(new Option(name || id, id));
+  }).catch(err => toast(String(err))).finally(() => {
+    if (!device.isConnected) return;
+    if (prefs.deviceId && ![...device.options].some(opt => opt.value === prefs.deviceId)) {
+      device.add(new Option("Unavailable microphone", prefs.deviceId));
+    }
+    device.value = prefs.deviceId;
+    device.disabled = false;
+  });
+  const shortcut = el("button", "btn keys-button", voiceBinding().replace("Mod+", MOD));
+  shortcut.type = "button";
+  shortcut.onclick = () => dialog.querySelector('button[data-tab="shortcuts"]').click();
+  pane.append(card("Dictation shortcut", "Change this combination in Shortcuts.", shortcut),
+    card("Push to talk", "Hold the shortcut or microphone button to speak. Release to insert the text.",
+      toggle(prefs.hold, value => save("hold", value), "Push to talk")));
+  choice("Stop after silence", "Only after speech is recognized. Never sends the message.", "silenceMs",
+    [[0, "Off"], [1000, "1 second"], [2000, "2 seconds"], [3000, "3 seconds"], [5000, "5 seconds"]]);
+  choice("Keep model in memory", "Reuse GigaAM between recordings. Changing this frees the current idle model.",
+    "idleMinutes", [[0, "Unload immediately"], [1, "1 minute"], [5, "5 minutes"], [15, "15 minutes"],
+      [30, "30 minutes"], [60, "1 hour"]]);
+}
+
 // A partial transcript is a preview, never a draft. Only the final result creates one undoable edit.
 function setupVoice(voice) {
   const button = $("voice"), cancel = $("voice-cancel"), track = $("voice-track"), preview = $("voice-preview");
   const state = $("voice-state"), meter = $("voice-meter"), time = $("voice-time");
-  const shortcut = MOD === "⌘" ? "⇧⌘D" : "Ctrl+Shift+D";
+  voiceBridge = voice;
+  if (!TABS.some(([id]) => id === "voice")) TABS.splice(3, 0, ["voice", "Voice input"]);
   const bars = Array.from({ length: 22 }, () => el("i"));
   meter.append(...bars);
   cancel.append(icon("close"));
@@ -6431,10 +6635,11 @@ function setupVoice(voice) {
 
   function show(active, listening = false) {
     const label = listening ? "Finish dictation" : "Voice input";
-    button.title = `${label} (${shortcut})`;
+    const hint = voicePrefs().hold && !active ? "Hold to talk" : label;
+    button.title = `${hint} (${voiceBinding().replace("Mod+", MOD)})`;
     button.setAttribute("aria-label", label);
     button.setAttribute("aria-pressed", String(listening));
-    button.disabled = active && !listening;
+    button.disabled = active && !listening && !view.voice?.held;
     button.replaceChildren(icon(listening ? "check" : "mic"));
     $("composer").classList.toggle("dictating", active);
     cancel.hidden = track.hidden = !active;
@@ -6446,6 +6651,7 @@ function setupVoice(voice) {
     }
   }
   show(false);
+  addEventListener("voice-preferences", () => { if (!view.voice) show(false); });
 
   function insert(text) {
     if (!text) { toast("No speech detected"); return; }
@@ -6459,12 +6665,12 @@ function setupVoice(voice) {
     revealLastLine();
   }
 
-  async function start() {
+  async function start(held = null) {
     if (view.sending || dialog.open || view.voice) return;
     hidePopup();
     window.freehandSuggestions?.cancel();
     const key = draftKey(), id = crypto.getRandomValues(new Uint32Array(1))[0];
-    const job = { cancel: abort, listening: false, finishing: false };
+    const job = { held, cancel: abort, listening: false, finishing: false };
     const current = () => view.voice === job;
     view.voice = job;
     function reset() {
@@ -6508,9 +6714,10 @@ function setupVoice(voice) {
     show(true);
     state.textContent = "Loading GigaAM…";
     try {
-      const result = await voice("start", id, update);
+      const result = await voice("start", id, update, voicePrefs());
       if (!current() || draftKey() !== key) return;
       if (result?.missing) {
+        job.held = null;
         const ok = await confirmDialog("Download GigaAM v4?",
           "Download the Russian and English model from Hugging Face (251 MB). Audio stays on this device. "
           + "Click the microphone again after installation to start dictating.", "Download");
@@ -6528,19 +6735,49 @@ function setupVoice(voice) {
   function toggle() {
     if (view.voice) view.voice.finish(); else start();
   }
-  button.addEventListener("click", toggle);
+  function release(held, cancelled = false) {
+    const job = view.voice;
+    if (!held || job?.held !== held) return;
+    job.held = null;
+    // A quick tap can end while the graphs are still loading. Never let a late
+    // listening event start a recording after the user released the control.
+    if (cancelled || !job.listening) job.cancel(); else job.finish();
+  }
+  button.addEventListener("pointerdown", event => {
+    if (!voicePrefs().hold || event.button !== 0 || !event.isPrimary || view.voice) return;
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    start(`pointer:${event.pointerId}`);
+  });
+  button.addEventListener("pointerup", event => release(`pointer:${event.pointerId}`));
+  for (const type of ["pointercancel", "lostpointercapture"]) {
+    button.addEventListener(type, event => release(`pointer:${event.pointerId}`, true));
+  }
+  button.addEventListener("click", event => {
+    if (!voicePrefs().hold || !event.detail) toggle();
+  });
   cancel.addEventListener("click", () => { view.voice?.cancel(); input.focus(); });
   addEventListener("pagehide", () => view.voice?.cancel());
+  addEventListener("blur", () => release(view.voice?.held, true));
+  document.addEventListener("keyup", event => {
+    const held = view.voice?.held;
+    if (!held || held.startsWith("pointer:")) return;
+    // macOS may suppress the letter's keyup when Command is released first.
+    const modifier = { Control: "Mod", Meta: "Mod", Shift: "Shift", Alt: "Alt" }[event.key];
+    if (event.code === held || (modifier && voiceBinding().split("+").includes(modifier))) release(held);
+  }, true);
   document.addEventListener("keydown", (event) => {
     if (dialog.open || composing(event) || event.defaultPrevented) return;
     const stop = view.voice && event.key === "Escape";
     const finish = view.voice && event.target === input && event.key === "Enter" && !event.shiftKey;
-    const hotkey = (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.code === "KeyD";
+    const hotkey = !event.target.closest?.(".termdock") && window.freehandWorkbench?.chord(event) === voiceBinding();
     if (!stop && !finish && !hotkey) return;
     event.preventDefault();
-    event.stopPropagation();   // Esc cancels the recording, not an agent working in the same conversation.
+    event.stopPropagation();
     if (event.repeat) return;
-    if (stop) { view.voice.cancel(); input.focus(); } else toggle();
+    if (stop) { view.voice.cancel(); input.focus(); }
+    else if (hotkey && voicePrefs().hold) { if (!view.voice) start(event.code); }
+    else toggle();
   }, true);
 }
 
@@ -6799,6 +7036,8 @@ for (const node of [log, $("drawer-body")]) {
   node.addEventListener("contextmenu", fileClick);
 }
 log.addEventListener("scroll", followScroll);
+log.addEventListener("scroll", scheduleWindow, { passive: true });
+new ResizeObserver(scheduleWindow).observe(log);
 initPanelResize();
 conversationTimeline(log, () => { view.stuck = false; syncLatest(); }, loadThrough);
 for (const node of [log, $("drawer-body")]) node.addEventListener("click", (event) => {
@@ -7020,7 +7259,18 @@ async function findMatches() {
     }
     if (finder.ranges !== pending || !wanted()) return;
   }
-  if (q) finder.ranges = findTextRanges(q);
+  if (q) {
+    const pending = finder.ranges;
+    for (const row of log.querySelectorAll(":scope > .virtual-turn")) mountTurn(row);
+    const lazy = [...log.querySelectorAll(".tool-output")].filter(node => node.loadOutput);
+    // Search is the only operation that needs the content of all collapsed tools.
+    if (lazy.length) $("findcount").textContent = "Loading…";
+    for (let i = 0; i < lazy.length; i += 4) {
+      await Promise.all(lazy.slice(i, i + 4).map(node => node.loadOutput?.()));
+      if (finder.ranges !== pending || $("findbar").hidden || $("findtext").value !== q) return;
+    }
+    finder.ranges = findTextRanges(q);
+  }
   finder.at = finder.ranges.length ? Math.min(Math.max(finder.at, 0), finder.ranges.length - 1) : -1;
   showMatch();
 }
@@ -7073,6 +7323,7 @@ function openFind() {
 }
 function closeFind() {
   $("findbar").hidden = true;
+  scheduleWindow();
   finder.ranges = [];
   if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
   input.focus();
@@ -7090,7 +7341,8 @@ document.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   if (!mod || event.altKey) return;
   const key = event.key.toLowerCase();
-  if (key === "f" && !event.shiftKey && (desktop || !$("findbar").hidden || log.querySelector(".earlier"))) {
+  if (key === "f" && !event.shiftKey && (desktop || !$("findbar").hidden
+      || log.querySelector(".earlier, .virtual-turn, .tool-output[data-deferred]"))) {
     event.preventDefault();
     openFind();  // native browser search cannot see unloaded turns
   }

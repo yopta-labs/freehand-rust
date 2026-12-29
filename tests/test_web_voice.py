@@ -111,3 +111,78 @@ def test_silence_never_deletes_selected_text_or_submits_draft(page):
     page.wait_for('!view.voice')
     assert page.eval("$('toasts').textContent.includes('No speech detected') && !view.session")
     assert page.eval("input.value === 'До замена после' && drafts[draftKey()] === input.value")
+
+
+def test_voice_preferences_select_input_and_rebind_shortcut(page):
+    page.eval("""window.calls=[];
+        setupVoice(async (action,id,update,options) => {
+          calls.push(action);
+          if (action==='devices') return [{id:'alsa:1', name:'USB <mic>'}];
+          if (action==='start') {
+            window.lastOptions=options; update({listening:true});
+            return new Promise(r=>window.resolveVoice=r);
+          }
+        });
+        void openSettings('voice')""")
+    page.wait_for("$('voice-deviceId')?.options.length===2")
+    assert page.eval("$('voice-deviceId').options[1].textContent") == 'USB <mic>'
+    assert page.eval("voicePrefs().idleMinutes===5 && voicePrefs().silenceMs===0 && !voicePrefs().hold")
+    page.eval("""for (const [k,v] of Object.entries({deviceId:'alsa:1',silenceMs:'2000',idleMinutes:'1'})) {
+        const field=$('voice-'+k);field.value=v;field.dispatchEvent(new Event('change'));
+    }""")
+    ui.click(page, "#dialog [aria-label='Push to talk']")
+    assert page.eval('calls') == ['devices', 'unload']
+    ui.click(page, '#dialog .keys-button')
+    page.wait_for("!!dialog.querySelector('[data-combo=\"Mod+Shift+D\"]')")
+    ui.click(page, '#dialog [data-combo="Mod+Shift+D"]')
+    ui.key(page, 'm', modifiers=10)
+    assert page.eval('voiceBinding()') == 'Mod+Shift+M'
+    ui.key(page, 'Escape')
+    page.wait_for('!dialog.open')
+    ui.key(page, 'd', modifiers=10)
+    assert page.eval('!view.voice')
+    ui.key(page, 'm', modifiers=10)
+    assert page.eval('calls.slice(-2)') == ['start', 'finish']
+    assert page.eval('lastOptions') == {'deviceId': 'alsa:1', 'silenceMs': 2000, 'idleMinutes': 1, 'hold': True}
+    page.eval("resolveVoice({text:'Готово'})")
+    page.wait_for("!view.voice && input.value==='Готово'")
+
+
+def test_push_to_talk_pointer_release_finishes_exactly_once(page):
+    fake_voice(page)
+    page.eval("keep('freehand.voice',{hold:true})")
+    ui.click(page, '#voice')
+    assert page.eval('calls.map(([action])=>action)') == ['start', 'finish']
+    page.eval("finishVoice('текст')")
+    page.wait_for('!view.voice')
+    assert page.eval('input.value') == 'До текст после'
+
+
+@pytest.mark.parametrize('release', ['before_ready', 'blur'])
+def test_push_to_talk_never_records_after_early_release_or_focus_loss(page, release):
+    page.eval("""keep('freehand.voice',{hold:true});window.calls=[];
+      setupVoice(async (action,id,update)=>{
+        calls.push(action);
+        if (action==='start') {window.partial=update;return new Promise(r=>window.done=r);}
+      });input.value='unchanged'""")
+    page.call('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'd', 'code': 'KeyD', 'modifiers': 10})
+    page.wait_for('!!view.voice')
+    if release == 'blur':
+        page.eval("partial({listening:true});window.dispatchEvent(new Event('blur'))")
+    page.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'd', 'code': 'KeyD', 'modifiers': 0})
+    assert page.eval('calls') == ['start', 'cancel']
+    page.eval("partial({listening:true});done({text:'late'})")
+    assert page.eval("!view.voice && input.value==='unchanged'")
+
+
+def test_push_to_talk_releasing_modifier_first_does_not_leave_microphone_active(page):
+    fake_voice(page)
+    page.eval("keep('freehand.voice',{hold:true})")
+    page.call('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'd', 'code': 'KeyD', 'modifiers': 12})
+    page.wait_for('view.voice?.listening')
+    page.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Meta', 'code': 'MetaLeft', 'modifiers': 8})
+    assert page.eval('view.voice.finishing && calls[1][0] === "finish"')
+    page.call('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'd', 'code': 'KeyD', 'modifiers': 0})
+    assert page.eval('calls.length') == 2
+    page.eval("finishVoice('конец')")
+    page.wait_for('!view.voice')

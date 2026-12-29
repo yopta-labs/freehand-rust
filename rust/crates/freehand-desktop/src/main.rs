@@ -5,7 +5,7 @@ mod voice;
 
 use base64::Engine;
 use freehand_core::config::{freehand_home, write_atomic_0600};
-use freehand_web::routes::AppState;
+use freehand_web::routes::{AppState, MAX_IMAGE_INPUT_BYTES};
 use freehand_web::sqlite_state::WorkbenchStateStore;
 use freehand_web::workbench::DesktopBridge;
 use freehand_web::{start_web_server, WebServerOptions};
@@ -33,13 +33,13 @@ const NOTICE_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const NOTICE_WIDTH: f64 = 384.0;
 const NOTICE_HEIGHT: f64 = 320.0;
 const NOTICE_GAP: f64 = 6.0;
-const INLINE_FILE_MAX_BYTES: u64 = 16_000_000;
+const INLINE_TEXT_MAX_BYTES: u64 = 200_000;
 #[cfg(target_os = "macos")]
 const THUMBNAIL_MAX_BYTES: u64 = 64_000_000;
 
 const ALLOWED_SHORTCUT_KEYS: &[&str] = &[
     "new", "switcher", "settings", "sidebar", "files", "git", "terminal", "tasks", "health",
-    "panel",
+    "panel", "voice",
 ];
 
 const RESERVED_SHORTCUT_VALUES: &[&str] = &[
@@ -621,7 +621,13 @@ fn inspect_local_path(path: &Path) -> Option<PickedFilePayload> {
     if meta.is_file() {
         let size = meta.len();
         let mime = guess_mime_for_path(path);
-        let data_b64 = if size <= INLINE_FILE_MAX_BYTES {
+        // Avoid copying large logs through base64 IPC just to attach their path.
+        // The image resizer still needs the actual bytes up to its input limit.
+        let inline_limit = match mime.as_str() {
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" => MAX_IMAGE_INPUT_BYTES as u64,
+            _ => INLINE_TEXT_MAX_BYTES,
+        };
+        let data_b64 = if size <= inline_limit {
             fs::read(path)
                 .ok()
                 .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
@@ -1403,10 +1409,11 @@ fn build_preload_init_script(auth_token: &str) -> String {
 
   window.freehandDesktop = {{
     platform: PLATFORM,
-    voice: {has_voice} ? async (action, id, onUpdate) => {{
+    inlineTextMaxBytes: {INLINE_TEXT_MAX_BYTES},
+    voice: {has_voice} ? async (action, id, onUpdate, options = null) => {{
       const updates = new window.__TAURI__.core.Channel();
       if (onUpdate) updates.onmessage = onUpdate;
-      return invokeDesktop("desktop_voice", {{ action, id, updates }});
+      return invokeDesktop("desktop_voice", {{ action, id, updates, options }});
     }} : null,
     pickFolder: async () => (await postDesktop("pick-folder")).folder || null,
     lastFolder: async () => (await postDesktop("last-folder")).folder || null,
@@ -1875,6 +1882,7 @@ mod tests {
             ("tasks", "Alt+4"),
             ("health", "Alt+5"),
             ("panel", "Mod+Alt+B"),
+            ("voice", "Mod+Shift+D"),
         ] {
             defaults.insert(k.to_string(), v.to_string());
         }
@@ -1901,6 +1909,27 @@ mod tests {
         assert!(validate_shortcuts_map(&unmod).is_err());
     }
 
+    #[test]
+    fn large_text_stays_on_disk_but_images_still_reach_the_resizer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("server.log");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(INLINE_TEXT_MAX_BYTES).unwrap();
+        assert!(inspect_local_path(&path).unwrap().data_b64.is_some());
+        file.set_len(INLINE_TEXT_MAX_BYTES + 1).unwrap();
+        let large = inspect_local_path(&path).unwrap();
+        assert_eq!(large.size, INLINE_TEXT_MAX_BYTES + 1);
+        assert_eq!(Path::new(&large.path), path.canonicalize().unwrap());
+        assert!(large.data_b64.is_none());
+
+        let image = tmp.path().join("screenshot.png");
+        fs::File::create(&image)
+            .unwrap()
+            .set_len(INLINE_TEXT_MAX_BYTES + 1)
+            .unwrap();
+        assert!(inspect_local_path(&image).unwrap().data_b64.is_some());
+    }
+
     #[tokio::test]
     async fn test_stat_paths_small_and_large_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1909,7 +1938,7 @@ mod tests {
 
         let large = tmp.path().join("archive.pdf");
         let f = fs::File::create(&large).unwrap();
-        f.set_len(INLINE_FILE_MAX_BYTES + 1024).unwrap();
+        f.set_len(32_000_000).unwrap();
 
         let items = desktop_stat_paths(vec![
             small.to_string_lossy().to_string(),
@@ -1927,7 +1956,7 @@ mod tests {
 
         assert_eq!(items[1].name, "archive.pdf");
         assert_eq!(items[1].mime, "application/pdf");
-        assert_eq!(items[1].size, INLINE_FILE_MAX_BYTES + 1024);
+        assert_eq!(items[1].size, 32_000_000);
         assert!(items[1].data_b64.is_none());
     }
 

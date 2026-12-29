@@ -12,10 +12,12 @@
   const label = (key) => { const s = sections.find((s) => s[0] === key); return tr(s[1], s[2]); };
   const defaultKeys = { new: "Mod+N", switcher: "Mod+K", settings: "Mod+,", sidebar: "Mod+B",
     files: "Alt+1", git: "Alt+2", terminal: "Mod+J", tasks: "Alt+4", health: "Alt+5", panel: "Mod+Alt+B" };
+  const availableKeys = () => voiceBridge ? { ...defaultKeys, voice: VOICE_KEY } : defaultKeys;
   let recordingKey = false;
   const syncKeys = () => {
-    const keys = { ...defaultKeys, ...recall("freehand.keybindings", {}) };
+    const keys = { ...availableKeys(), ...recall("freehand.keybindings", {}) };
     desktop?.setShortcuts?.(keys).catch(() => toast("Native shortcut settings could not be updated."));
+    window.dispatchEvent(new Event("voice-preferences"));
     const hint = $("new").querySelector("kbd");
     if (hint) hint.textContent = keys.new.replace("Mod+", MOD);
   };
@@ -2599,8 +2601,9 @@
     async shortcuts(body) {
       body.replaceChildren();
       const bindings = recall("freehand.keybindings", {});
-      for (const [id, fallback] of Object.entries(defaultKeys)) {
-        const title = { new: tr("New conversation", "新建会话"), switcher: tr("Go anywhere", "快速跳转"),
+      for (const [id, fallback] of Object.entries(availableKeys())) {
+        const title = { voice: tr("Voice input", "语音输入"),
+          new: tr("New conversation", "新建会话"), switcher: tr("Go anywhere", "快速跳转"),
           settings: tr("Settings", "设置"), sidebar: tr("Show or hide the sidebar", "显示或隐藏侧边栏"),
           terminal: tr("Terminal", "终端"), panel: tr("Side panel", "侧边面板"), files: tr("Files", "文件"),
           git: "Git", tasks: tr("Activity", "活动"), health: tr("About", "关于") }[id] || label(id);
@@ -2620,11 +2623,12 @@
             if (!(e.altKey || e.ctrlKey || e.metaKey) || e.key.length !== 1
               || ["Mod+Q", "Mod+W", "Mod+R", "Mod+L", "Mod+T", "Mod+C", "Mod+V", "Mod+X", "Mod+Z", "Mod+A"]
                 .includes(combo)
-              || Object.entries({ ...defaultKeys, ...bindings }).some(([k, v]) => k !== id && v === combo)) {
+              || Object.entries({ ...availableKeys(), ...bindings }).some(([k, v]) => k !== id && v === combo)) {
               toast("Choose a unique modified shortcut. Editing and system shortcuts are reserved.");
               bind.textContent = pretty(bindings[id] || fallback); return;
             }
-            bindings[id] = combo; keep("freehand.keybindings", bindings); bind.textContent = pretty(combo); syncKeys();
+            bindings[id] = combo; keep("freehand.keybindings", bindings); bind.textContent = pretty(combo);
+            bind.dataset.combo = combo; syncKeys();
           };
           document.addEventListener("keydown", capture, true);
         }, "keys-button");
@@ -2692,10 +2696,11 @@
   }
   document.addEventListener("keydown", (event) => {
     if (recordingKey || event.isComposing || dialog.open) return;
-    const bindings = { ...defaultKeys, ...recall("freehand.keybindings", {}) };
+    const bindings = { ...availableKeys(), ...recall("freehand.keybindings", {}) };
     const combo = chord(event), found = Object.entries(bindings).find(([, key]) => key === combo);
     // in the terminal every key is the shell's, but the ones that hide it or the panel
     if (event.target.closest?.(".termdock") && !(found && ["terminal", "panel"].includes(found[0]))) return;
+    if (found?.[0] === "voice") return;
     if (found) {
       event.preventDefault(); event.stopImmediatePropagation();
       const actions = { new: clearSession, switcher: commandPalette, settings: openSettings, sidebar: toggleSide,
@@ -2740,7 +2745,7 @@
     if (adding === "advanced") modelsView.advanced = "active";     // the default connection's full editor
     else if (adding) modelsView.adding = adding;
   };
-  window.freehandWorkbench = { open, render, feedback, editor, resetModels, selected: () => selected,
+  window.freehandWorkbench = { chord, open, render, feedback, editor, resetModels, selected: () => selected,
     actions: () => sections.map((s) => ({
       label: label(s[0]), detail: settingsTab[s[0]] ? tr("Settings", "设置") : tr("Side panel", "侧边面板"),
       run: () => open(s[0]),

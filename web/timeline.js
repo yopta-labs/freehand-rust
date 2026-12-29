@@ -55,7 +55,8 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     if (!turn) return;
     hide();
     if (!turn.node && !await loadThrough(index)) return;
-    const node = turn.node || log.querySelector(`.you[data-n="${index}"]`);
+    const node = mountTurn(turn.node?.isConnected ? turn.node :
+      log.querySelector(`.you[data-n="${index}"],.virtual-turn[data-n="${index}"]`));
     if (!node) return;
     beforeJump();
     node.tabIndex = -1;
@@ -150,16 +151,22 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     let changed = false;
     if (dirty) {
       dirty = false;
-      const nodes = [...log.querySelectorAll(":scope > .you:not(.queued)")];
+      const nodes = [...log.querySelectorAll(TURN_ROWS)];
       const earlier = log.querySelector(".earlier")?.previews || [];
       firstLoaded = earlier.length;
       changed = earlier.length + nodes.length !== turns.length
         || nodes.some((node, i) => node !== turns[i + earlier.length]?.node);
       if (changed) {
+        const previous = turns;
         turns = earlier.map((t) => ({ text: t.text || "Attached image", at: t.at * 1000 }));
         turns.push(...nodes.map((node) => ({ node,
-          text: node.querySelector(".text")?.textContent.trim().replace(/\s+/g, " ").slice(0, 240) || "Attached image",
+          text: (node.events?.[0].text || node.querySelector(".text")?.textContent || "")
+            .trim().replace(/\s+/g, " ").slice(0, 240) || "Attached image",
           at: Number(node.dataset.at) || 0 })));
+        // Hydrating a row changes its node, not its marker. Replacing buttons
+        // during a jump would dismiss an open preview and steal keyboard focus.
+        changed = previous.length !== turns.length || turns.some((t, i) =>
+          previous[i].text !== t.text || previous[i].at !== t.at);
       }
     }
     // One turn is all in sight already: a lone mark beside it would be a stray dot, not navigation.

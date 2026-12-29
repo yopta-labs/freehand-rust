@@ -5,8 +5,10 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,7 @@ pub struct TranscriptManager {
     pub transcript_sha: String,
     pub saved_len: usize,
     pub edited_pending: bool,
+    canonical_len: usize,
     last_edit_pair: Option<(Vec<Value>, Vec<Value>)>,
 }
 
@@ -88,6 +91,7 @@ impl TranscriptManager {
             items,
             transcript_sha: sha,
             edited_pending,
+            canonical_len: 0,
             last_edit_pair: None,
         };
         if restore {
@@ -105,6 +109,7 @@ impl TranscriptManager {
         if !unchanged || !matches_snapshot(&path, &bytes) {
             write_atomic_0600(&path, &bytes)?;
         }
+        self.canonical_len = bytes.len();
         self.transcript_sha = sha;
         self.saved_len = self.items.len();
 
@@ -112,6 +117,63 @@ impl TranscriptManager {
             let backup = Self::last_good_path(&self.session_dir);
             if !unchanged || !matches_snapshot(&backup, &bytes) {
                 write_atomic_0600(&backup, &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only for callers that appended to the saved prefix. Rewrites (edits, rewind,
+    /// compaction) always use save(), as does the first save of a foreign JSON file.
+    pub(crate) fn save_append(&mut self, good: bool) -> Result<()> {
+        if self.canonical_len < 64 * 1024
+            || self.saved_len == 0
+            || self.items.len() <= self.saved_len
+        {
+            return self.save(good);
+        }
+        let path = Self::transcript_path(&self.session_dir);
+        let Some(mut next) = clone_snapshot(&path) else {
+            return self.save(good);
+        };
+        let mut hash = Sha256::new();
+        let prefix = self.canonical_len - JSON_END.len();
+        let copied = std::io::copy(&mut next.as_file_mut().take(prefix as u64), &mut hash)?;
+        let mut closing = [0; JSON_END.len()];
+        anyhow::ensure!(
+            copied == prefix as u64
+                && next.as_file().metadata()?.len() == self.canonical_len as u64
+                && next.read_exact(&mut closing).is_ok()
+                && closing == JSON_END
+                && hex::encode(hash.clone().chain_update(closing).finalize())
+                    == self.transcript_sha,
+            "transcript changed during save; refusing to overwrite the edit"
+        );
+        self.capture_images_from(self.saved_len);
+        let delta = transcript_bytes(&self.items[self.saved_len..])?;
+        let suffix = delta
+            .strip_prefix(JSON_START)
+            .context("unexpected transcript envelope")?;
+        next.seek(SeekFrom::Start(prefix as u64))?;
+        next.write_all(b",")?;
+        next.write_all(suffix)?;
+        next.flush()?;
+        // Clone before publishing the editable path: an editor can replace it immediately.
+        let promote = good && !self.edited_pending;
+        let snapshot = if promote {
+            clone_snapshot(next.path())
+        } else {
+            None
+        };
+        next.persist(&path)?;
+        self.transcript_sha = hex::encode(hash.chain_update(b",").chain_update(suffix).finalize());
+        self.canonical_len = prefix + 1 + suffix.len();
+        self.saved_len = self.items.len();
+        if promote {
+            let backup = Self::last_good_path(&self.session_dir);
+            if let Some(snapshot) = snapshot {
+                snapshot.persist(backup)?;
+            } else {
+                write_atomic_0600(&backup, &transcript_bytes(&self.items)?)?;
             }
         }
         Ok(())
@@ -130,6 +192,7 @@ impl TranscriptManager {
         }
 
         self.adopt_edit(&raw).unwrap_or_else(|error| {
+            self.canonical_len = 0;
             self.transcript_sha = disk_sha;
             TranscriptEditOutcome::Invalid {
                 error: error.to_string(),
@@ -213,7 +276,7 @@ impl TranscriptManager {
             rollback.extend_from_slice(&self.items[self.saved_len..]);
             self.write_rollback(&rollback)?;
         }
-        self.save(true)
+        self.save_append(true)
     }
 
     // 0.0.5 could save the invocation only in last_good and the result only in
@@ -343,8 +406,12 @@ impl TranscriptManager {
     /// Freezes any local image file paths referenced in `transcript.json` into `<session_dir>/image-blobs/<sha256>`
     /// so subsequent working-tree edits or deletions never break conversation replay.
     fn capture_local_images(&mut self) {
+        self.capture_images_from(0);
+    }
+
+    fn capture_images_from(&mut self, start: usize) {
         let mut workdir = None;
-        for item in &mut self.items {
+        for item in &mut self.items[start..] {
             if item["role"] == "user" {
                 visit_images(&mut item["content"], &mut |url| {
                     if url.starts_with("data:")
@@ -372,7 +439,20 @@ impl TranscriptManager {
         }
     }
 
-    pub fn materialize_for_wire(&self) -> Vec<Value> {
+    pub fn materialize_for_wire(&self) -> Cow<'_, [Value]> {
+        if !self.items.iter().any(|item| {
+            item["role"] == "user"
+                && item["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        matches!(
+                            b["type"].as_str(),
+                            Some("input_image" | "image" | "image_url" | "tool_result")
+                        )
+                    })
+                })
+        }) {
+            return Cow::Borrowed(&self.items);
+        }
         let blobs = self.session_dir.join("image-blobs");
         let mut items = self.items.clone();
         for item in &mut items {
@@ -386,7 +466,7 @@ impl TranscriptManager {
                 });
             }
         }
-        items
+        Cow::Owned(items)
     }
 
     pub fn push_user_message(&mut self, provider: &str, text: &str, image_data_urls: &[String]) {
@@ -543,6 +623,47 @@ fn validate_tool_pairs(items: &[Value]) -> Result<()> {
         "tool call without a result"
     );
     Ok(())
+}
+
+const JSON_START: &[u8] = b"{\n  \"items\": [";
+const JSON_END: &[u8] = b"\n  ]\n}";
+
+// A reflink is a private copy, never a hard link. Updating a JSON tail in place
+// would expose a half-written file to both external editors and crash recovery.
+fn clone_snapshot(path: &Path) -> Option<tempfile::NamedTempFile> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let dest = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let source = fs::File::open(path).ok()?;
+        // SAFETY: FICLONE takes two live file descriptors, not pointers.
+        let result = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+        (result == 0).then_some(dest)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // std uses clonefile on APFS. Reopen because a clone replaces the inode.
+        let tmp = dest.into_temp_path();
+        fs::remove_file(&tmp).ok()?;
+        fs::copy(path, &tmp).ok()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)
+            .ok()?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .ok()?;
+        Some(tempfile::NamedTempFile::from_parts(file, tmp))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        drop(dest);
+        None
+    }
 }
 
 fn transcript_bytes(items: &[Value]) -> Result<Vec<u8>> {
@@ -1034,6 +1155,75 @@ mod storage_tests {
         assert_eq!(fs::read(&backup)?, expected);
         tm.save(true)?;
         assert_eq!(fs::read(&path)?, expected);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    #[test]
+    fn append_matches_full_json_and_preserves_independent_rollback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        tm.push_user_message("openai-responses", &"ю".repeat(50000), &[]);
+        tm.save(true)?;
+        let path = TranscriptManager::transcript_path(dir.path());
+        let backup = TranscriptManager::last_good_path(dir.path());
+        let base = fs::read(&path)?;
+        assert!(matches!(tm.materialize_for_wire(), Cow::Borrowed(_)));
+        tm.items
+            .push(json!({"type":"function_call","call_id":"run"}));
+        tm.save_append(false)?;
+        assert_eq!(fs::read(&backup)?, base);
+        tm.push_tool_result("openai-responses", "run", "one\ntwo");
+        tm.push_user_message("openai-responses", "ещё", &[]);
+        tm.save_append(true)?;
+        let expected = transcript_bytes(&tm.items)?;
+        assert_eq!(fs::read(&path)?, expected);
+        assert_eq!(tm.transcript_sha, sha256_hex(&expected));
+        assert_eq!(fs::read(&backup)?, expected);
+        fs::write(&path, "[]")?;
+        assert_eq!(fs::read(&backup)?, expected);
+        assert!(matches!(
+            tm.load_if_edited(),
+            TranscriptEditOutcome::Adopted { .. }
+        ));
+        tm.revert_to_last_good()?;
+        assert_eq!(fs::read(&path)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark with ~1M estimated tokens"]
+    fn benchmark_million_token_session() -> Result<()> {
+        for append in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut tm = TranscriptManager::load_or_init(dir.path())?;
+            for i in 0..1000 {
+                tm.items.push(json!({"type":"function_call","call_id":i.to_string(),"name":"bash","arguments":"{}"}));
+                tm.push_tool_result("openai-responses", &i.to_string(), &"x".repeat(4000));
+            }
+            tm.save(true)?;
+            let path = TranscriptManager::transcript_path(dir.path());
+            let cloned = clone_snapshot(&path).is_some();
+            let tokens = tm.estimated_tokens();
+            let now = std::time::Instant::now();
+            for _ in 0..20 {
+                tm.push_user_message("openai-responses", "next", &[]);
+                if append {
+                    tm.save_append(true)?;
+                } else {
+                    tm.save(true)?;
+                }
+            }
+            eprintln!(
+                "{tokens} estimated tokens, clone={cloned}, append={append}, 20 saves: {:?}",
+                now.elapsed()
+            );
+            assert_eq!(fs::read(&path)?, transcript_bytes(&tm.items)?);
+        }
         Ok(())
     }
 }

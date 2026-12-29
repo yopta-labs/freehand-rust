@@ -300,11 +300,25 @@ function codeRules(lang) {
   return rules;
 }
 
+// Bound both the number of entries and their combined source/markup size. Only
+// escaped highlighting is shared; wrap state and copy controls belong to the DOM.
+const highlightCache = new Map();
+const HIGHLIGHT_BUDGET = 1024 * 1024;
+let highlightSize = 0;
+function clearHighlights() { highlightCache.clear(); highlightSize = 0; }
+
 function highlight(code, lang) {
   lang = String(lang || "").toLowerCase();
   lang = Object.hasOwn(CODE_ALIASES, lang) ? CODE_ALIASES[lang] : lang;
   if (code.length > 60000 || !(Object.hasOwn(CODE_WORDS, lang) || ["latex", "bibtex", "markup"].includes(lang))) {
     return esc(code);
+  }
+  const key = lang + "\0" + code;
+  if (highlightCache.has(key)) {
+    const html = highlightCache.get(key);
+    highlightCache.delete(key);
+    highlightCache.set(key, html);
+    return html;
   }
   const rules = codeRules(lang), out = [];
   for (let at = 0; at < code.length;) {
@@ -320,7 +334,18 @@ function highlight(code, lang) {
     }
     if (!found) out.push(esc(code[at++]));
   }
-  return out.join("");
+  const html = out.join("");
+  const size = key.length + html.length;
+  if (size <= HIGHLIGHT_BUDGET / 2) {
+    while (highlightSize + size > HIGHLIGHT_BUDGET || highlightCache.size >= 256) {
+      const first = highlightCache.keys().next().value;
+      highlightSize -= first.length + highlightCache.get(first).length;
+      highlightCache.delete(first);
+    }
+    highlightCache.set(key, html);
+    highlightSize += size;
+  }
+  return html;
 }
 
 function codeBlock(code, lang) {
@@ -840,7 +865,7 @@ function inline(source) {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
 }
 
-function markdown(source) {
+function markdown(source, splitBlocks = false) {
   const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let para = [];
@@ -967,7 +992,7 @@ function markdown(source) {
     }
   }
   flush();
-  return out.join("\n");
+  return splitBlocks ? out : out.join("\n");
 }
 
 // ---- diffs ----------------------------------------------------------------------------------------------------------

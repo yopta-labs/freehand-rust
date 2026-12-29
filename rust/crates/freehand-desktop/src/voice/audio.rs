@@ -1,6 +1,6 @@
 use super::{
     gigaam::{Recognizer, RATE},
-    Job,
+    Job, VoiceOptions,
 };
 use anyhow::{bail, ensure, Context, Result};
 use cpal::{
@@ -86,10 +86,60 @@ impl Resample {
     }
 }
 
-pub fn listen(mut model: Recognizer<'_>, job: &Job, updates: Channel<Value>) -> Result<Value> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .context("No default microphone found")?;
+pub fn input_devices() -> Result<Value> {
+    let mut inputs = Vec::new();
+    for device in cpal::default_host().input_devices()? {
+        if let (Ok(id), Ok(info)) = (device.id(), device.description()) {
+            inputs.push(json!({"id":id.to_string(), "name":info.name()}));
+        }
+    }
+    Ok(Value::Array(inputs))
+}
+
+// Count quiet audio, not wall time: slow inference or an idle microphone must
+// not end a recording. Leading silence never arms the timer.
+#[derive(Default)]
+struct Silence {
+    quiet: usize,
+    heard: bool,
+}
+
+impl Silence {
+    fn finished(&mut self, pcm: &[f32], ms: u32, speech: bool) -> bool {
+        if ms == 0 || pcm.is_empty() {
+            return false;
+        }
+        self.heard |= speech;
+        let energy: f32 = pcm.iter().map(|x| x * x).sum();
+        if !self.heard || energy > pcm.len() as f32 * 0.008_f32.powi(2) {
+            self.quiet = 0;
+        } else {
+            self.quiet += pcm.len();
+        }
+        self.quiet >= RATE * ms.clamp(500, 30000) as usize / 1000
+    }
+}
+
+pub fn listen(
+    mut model: Recognizer<'_>,
+    job: &Job,
+    updates: Channel<Value>,
+    options: &VoiceOptions,
+) -> Result<Value> {
+    let host = cpal::default_host();
+    let device = if options.device_id.is_empty() {
+        host.default_input_device()
+            .context("No default microphone found")?
+    } else {
+        // Never silently switch to a different microphone after a device is unplugged.
+        let id = options
+            .device_id
+            .parse()
+            .context("Invalid microphone selection")?;
+        host.device_by_id(&id)
+            .context("Selected microphone unavailable. Choose another in Settings → Voice input.")?
+    };
+    let mut silence = Silence::default();
     let config = device
         .default_input_config()
         .context("Check microphone access in system settings")?;
@@ -136,7 +186,11 @@ pub fn listen(mut model: Recognizer<'_>, job: &Job, updates: Channel<Value>) -> 
         };
         last_packet = Instant::now();
         peak = samples.iter().fold(peak, |v, s| v.max(s.abs()));
-        let text = model.push(&resample.convert(&samples)?)?;
+        let pcm = resample.convert(&samples)?;
+        let text = model.push(&pcm)?;
+        if silence.finished(&pcm, options.silence_ms, !text.is_empty()) {
+            break;
+        }
         if last_update.elapsed() >= Duration::from_millis(80) {
             let mut update = json!({"listening": true, "level": peak.sqrt().min(1.0)});
             if text.len() != sent {
@@ -164,6 +218,18 @@ pub fn listen(mut model: Recognizer<'_>, job: &Job, updates: Channel<Value>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_is_optional_and_starts_only_after_recognized_speech() {
+        let mut detector = Silence::default();
+        let quiet = vec![0.0; RATE / 2];
+        assert!(!detector.finished(&quiet, 500, false));
+        assert!(!detector.finished(&quiet, 0, true));
+        assert!(!detector.finished(&quiet, 1000, true));
+        assert!(!detector.finished(&[0.1; 160], 1000, true));
+        assert!(!detector.finished(&quiet, 1000, true));
+        assert!(detector.finished(&quiet, 1000, true));
+    }
 
     #[test]
     fn downmix_and_resampling_preserve_packet_boundaries() -> Result<()> {

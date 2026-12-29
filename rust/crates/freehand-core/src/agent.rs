@@ -467,7 +467,8 @@ impl Agent {
 
             // Append model output items to transcript
             self.transcript.items.extend(turn_out.new_transcript_items);
-            self.transcript.save(turn_out.tool_calls.is_empty())?;
+            self.transcript
+                .save_append(turn_out.tool_calls.is_empty())?;
 
             // If model made no tool calls, the turn is complete!
             if turn_out.tool_calls.is_empty() {
@@ -604,7 +605,7 @@ impl Agent {
 
             self.process_transcript_edit(false, trace.as_mut(), &emit);
             if cancel.is_cancelled() {
-                self.transcript.save(true)?;
+                self.transcript.save_append(true)?;
                 end_status = "interrupted".into();
                 break;
             }
@@ -616,7 +617,7 @@ impl Agent {
                     .push_harness_note(&self.session.config.provider, &meter);
             }
 
-            self.transcript.save(true)?;
+            self.transcript.save_append(true)?;
             let _ = self.session.save_meta();
         }
 

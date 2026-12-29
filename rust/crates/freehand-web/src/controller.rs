@@ -12,9 +12,10 @@ use freehand_core::transcript::TranscriptManager;
 use freehand_core::ws_responses::should_use_ws_responses;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -1304,7 +1305,7 @@ pub fn list_stored_image_names(session_dir: &Path) -> Vec<String> {
 struct TurnBoundary {
     offset: usize,
     line_no: usize,
-    event_idx: usize,
+    image_idx: usize,
     preview: String,
     at: f64,
 }
@@ -1318,28 +1319,122 @@ fn strip_context_prefix(text: &str) -> String {
     text.to_string()
 }
 
-fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usize, usize) {
-    let j_path = session_dir.join("log").join("journal.jsonl");
-    let Ok(raw_bytes) = fs::read(&j_path) else {
-        return (Vec::new(), Vec::new(), 0, 0);
-    };
+// Keep only a lightweight turn index for pagination. Deserializing ignored fields
+// skips the output strings without building a DOM for every command in the session.
+#[derive(Deserialize)]
+struct JournalHeader {
+    kind: String,
+    users: Option<usize>,
+}
 
+fn history_index(file: &mut fs::File, previews: bool) -> (Vec<TurnBoundary>, usize, usize) {
+    let mut turns = Vec::new();
+    let mut reader = BufReader::new(file);
+    let (mut offset, mut lines, mut images) = (0, 0, 0);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if let Ok(header) = serde_json::from_slice::<JournalHeader>(&buf) {
+            match header.kind.as_str() {
+                "rewind" => turns.truncate(header.users.unwrap_or(0)),
+                "user" => {
+                    if let Ok(user) = serde_json::from_slice::<Value>(&buf) {
+                        if user["queued"] != true && user["context_only"] != true {
+                            let text = user["text"].as_str().unwrap_or_default();
+                            turns.push(TurnBoundary {
+                                offset,
+                                line_no: lines,
+                                image_idx: images,
+                                preview: if previews {
+                                    strip_context_prefix(text).chars().take(240).collect()
+                                } else {
+                                    String::new()
+                                },
+                                at: user["ts"].as_f64().unwrap_or_default(),
+                            });
+                        }
+                        images += user["images"].as_u64().unwrap_or_default() as usize;
+                    }
+                }
+                _ => {}
+            }
+        }
+        lines += 1;
+        offset += n;
+    }
+    (turns, offset, lines)
+}
+
+const MAX_LAZY_LINE: usize = 8 * 1024 * 1024;
+
+// A reference points at one immutable journal line, not a path supplied by the UI.
+pub(crate) fn read_tool_output(dir: &Path, reference: &str) -> Option<String> {
+    let mut parts = reference.split(':');
+    let offset: u64 = parts.next()?.parse().ok()?;
+    let size: usize = parts.next()?.parse().ok()?;
+    let digest = parts.next()?;
+    if !(1..=MAX_LAZY_LINE).contains(&size) || parts.next().is_some() {
+        return None;
+    }
+    let mut file = fs::File::open(dir.join("log/journal.jsonl")).ok()?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset - 1)).ok()?;
+        let mut previous = [0];
+        file.read_exact(&mut previous).ok()?;
+        if previous[0] != b'\n' {
+            return None;
+        }
+    }
+    let mut buf = vec![0; size];
+    file.read_exact(&mut buf).ok()?;
+    if hex::encode(Sha256::digest(&buf)) != digest {
+        return None;
+    }
+    let entry: Value = serde_json::from_slice(&buf).ok()?;
+    let output = entry["output"].as_str()?;
+    match entry["kind"].as_str()? {
+        "tool" => Some(output.to_owned()),
+        "tool_result" => Some(
+            freehand_core::session::read_python_tool_output(dir, output)
+                .trim_end_matches('\n')
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
+fn parse_journal(
+    session_dir: &Path,
+    reader: impl BufRead,
+    start: Option<&TurnBoundary>,
+    base: usize,
+    lazy: bool,
+) -> Vec<Value> {
     let stored_imgs = list_stored_image_names(session_dir);
-    let mut img_cursor = 0usize;
-
+    let mut img_cursor = start.map_or(0, |t| t.image_idx);
     let mut events: Vec<Value> = Vec::new();
-    let mut turns: Vec<TurnBoundary> = Vec::new();
+    let mut turns: Vec<usize> = Vec::new();
     let mut pending_py_tool: Option<(String, Value, f64)> = None;
-    let mut offset = 0usize;
-    let mut line_no = 0usize;
-
-    for slice in raw_bytes.split_inclusive(|&b| b == b'\n') {
+    let mut offset = start.map_or(0, |t| t.offset);
+    let mut reader = reader;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
         let line_offset = offset;
-        offset += slice.len();
-        let cur_line_no = line_no;
-        line_no += 1;
-
-        let Ok(v) = serde_json::from_slice::<Value>(slice) else {
+        offset += n;
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
             continue;
         };
         let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
@@ -1363,6 +1458,24 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
             }
         }
 
+        let mut add_output = |mut event: Value, output: &str, legacy: bool| {
+            if lazy
+                && n <= MAX_LAZY_LINE
+                && (output.len() >= 4096 || (legacy && !output.is_empty()))
+            {
+                let hash = hex::encode(Sha256::digest(&buf));
+                event["output_ref"] = json!(format!("{line_offset}:{n}:{hash}"));
+            } else if legacy {
+                event["output"] = json!(freehand_core::session::read_python_tool_output(
+                    session_dir,
+                    output
+                )
+                .trim_end_matches('\n'));
+            } else {
+                event["output"] = json!(output);
+            }
+            events.push(event);
+        };
         match kind {
             "user" => {
                 let queued = v.get("queued").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -1389,15 +1502,8 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
                 } else {
                     let clean_text = strip_context_prefix(raw_text);
                     if !queued {
-                        let turn_n = turns.len();
-                        let preview: String = clean_text.chars().take(240).collect();
-                        turns.push(TurnBoundary {
-                            offset: line_offset,
-                            line_no: cur_line_no,
-                            event_idx: events.len(),
-                            preview,
-                            at,
-                        });
+                        let turn_n = base + turns.len();
+                        turns.push(events.len());
                         events.push(json!({
                             "type": "user",
                             "text": clean_text,
@@ -1421,8 +1527,9 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
             }
             "rewind" => {
                 let keep_users = v.get("users").and_then(|u| u.as_u64()).unwrap_or(0) as usize;
+                let keep_users = keep_users.saturating_sub(base);
                 if keep_users < turns.len() {
-                    let cut_ev_idx = turns[keep_users].event_idx;
+                    let cut_ev_idx = turns[keep_users];
                     events.truncate(cut_ev_idx);
                     turns.truncate(keep_users);
                 }
@@ -1448,16 +1555,19 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
                 }
             }
             "tool" => {
-                events.push(json!({
-                    "type": "tool",
-                    "name": v.get("name").and_then(|s| s.as_str()).unwrap_or("bash"),
-                    "args": v.get("args").cloned().unwrap_or_else(|| json!({})),
-                    "done": true,
-                    "ok": v.get("ok").and_then(|b| b.as_bool()).unwrap_or(true),
-                    "status": v.get("status").and_then(|s| s.as_str()).unwrap_or(""),
-                    "output": v.get("output").and_then(|s| s.as_str()).unwrap_or(""),
-                    "at": at,
-                }));
+                add_output(
+                    json!({
+                        "type": "tool",
+                        "name": v.get("name").and_then(|s| s.as_str()).unwrap_or("bash"),
+                        "args": v.get("args").cloned().unwrap_or_else(|| json!({})),
+                        "done": true,
+                        "ok": v.get("ok").and_then(|b| b.as_bool()).unwrap_or(true),
+                        "status": v.get("status").and_then(|s| s.as_str()).unwrap_or(""),
+                        "at": at,
+                    }),
+                    v["output"].as_str().unwrap_or_default(),
+                    false,
+                );
             }
             "tool_call" => {
                 let tool_name = v
@@ -1534,23 +1644,15 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
                         String::new()
                     };
                     let out_raw = v.get("output").and_then(|s| s.as_str()).unwrap_or("");
-                    let output_text = if p_name == "bash" {
-                        freehand_core::session::read_python_tool_output(session_dir, out_raw)
-                            .trim_end_matches('\n')
-                            .to_string()
-                    } else {
-                        String::new()
-                    };
-                    events.push(json!({
-                        "type": "tool",
-                        "name": p_name,
-                        "args": p_args,
-                        "done": true,
-                        "ok": ok,
-                        "status": status,
-                        "output": output_text,
-                        "at": at,
-                    }));
+                    let legacy = p_name == "bash";
+                    add_output(
+                        json!({
+                            "type": "tool", "name": p_name, "args": p_args, "done": true,
+                            "ok": ok, "status": status, "at": at,
+                        }),
+                        if legacy { out_raw } else { "" },
+                        legacy,
+                    );
                 }
             }
             "tool_error" => {
@@ -1657,11 +1759,13 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
         }));
     }
 
-    (events, turns, raw_bytes.len(), line_no)
+    events
 }
 
 pub fn build_rich_history(session_dir: &Path) -> Vec<Value> {
-    parse_journal_full(session_dir).0
+    fs::File::open(session_dir.join("log/journal.jsonl"))
+        .map(|file| parse_journal(session_dir, BufReader::new(file), None, 0, false))
+        .unwrap_or_default()
 }
 
 fn parse_history_cursor(raw: &str) -> Option<(usize, usize)> {
@@ -1684,19 +1788,29 @@ pub fn paginate_session_history(
     before: Option<&str>,
 ) -> Result<Value, (StatusCode, &'static str, &'static str)> {
     let before_clean = before.map(|s| s.trim()).filter(|s| !s.is_empty());
-    let (events, turns, total_bytes, total_lines) = parse_journal_full(session_dir);
 
     let effective_mode = mode.unwrap_or("omitted");
-    if !matches!(effective_mode, "recent" | "sent") {
+    if !matches!(effective_mode, "recent" | "sent" | "window") {
         // Full unpaginated history (`omitted`)
         return Ok(json!({
-            "history": events,
+            "history": build_rich_history(session_dir),
             "previews": [],
             "older": Value::Null,
         }));
     }
 
-    let (end_turn, stop_offset, stop_line, stop_ev_idx) = if let Some(cur_str) = before_clean {
+    let Ok(mut file) = fs::File::open(session_dir.join("log/journal.jsonl")) else {
+        return Ok(if effective_mode == "sent" {
+            json!({"sent":[],"older":null})
+        } else {
+            json!({"history":[],"previews":[],"older":null})
+        });
+    };
+    let (turns, total_bytes, total_lines) = history_index(
+        &mut file,
+        before_clean.is_none() && effective_mode != "sent",
+    );
+    let (end_turn, stop_offset, stop_line) = if let Some(cur_str) = before_clean {
         let Some((turn_idx, byte_off)) = parse_history_cursor(cur_str) else {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -1712,9 +1826,9 @@ pub fn paginate_session_history(
             ));
         }
         let tb = &turns[turn_idx];
-        (turn_idx, tb.offset, tb.line_no, tb.event_idx)
+        (turn_idx, tb.offset, tb.line_no)
     } else {
-        (turns.len(), total_bytes, total_lines, events.len())
+        (turns.len(), total_bytes, total_lines)
     };
 
     if turns.is_empty() || end_turn == 0 {
@@ -1722,7 +1836,7 @@ pub fn paginate_session_history(
             return Ok(json!({ "sent": [], "older": Value::Null }));
         }
         return Ok(json!({
-            "history": events,
+            "history": build_rich_history(session_dir),
             "previews": [],
             "older": Value::Null,
         }));
@@ -1740,18 +1854,29 @@ pub fn paginate_session_history(
         first_turn -= 1;
     }
 
-    let start_ev_idx = if first_turn > 0 {
-        turns[first_turn].event_idx
-    } else {
-        0
-    };
+    let start = (first_turn > 0).then(|| &turns[first_turn]);
+    let offset = start.map_or(0, |t| t.offset);
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "history_changed",
+            "Conversation changed. Reopen it.",
+        )
+    })?;
+    let reader = BufReader::new(file.take((stop_offset - offset) as u64));
+    let slice = parse_journal(
+        session_dir,
+        reader,
+        start,
+        first_turn,
+        effective_mode != "recent",
+    );
     let older = if first_turn > 0 {
         Value::String(format!("{first_turn}:{}", turns[first_turn].offset))
     } else {
         Value::Null
     };
 
-    let slice = &events[start_ev_idx..stop_ev_idx];
     if effective_mode == "sent" {
         let sent: Vec<String> = slice
             .iter()
@@ -1780,11 +1905,10 @@ pub fn paginate_session_history(
             .collect()
     };
 
-    Ok(json!({
-        "history": slice,
-        "previews": previews,
-        "older": older,
-    }))
+    let mut result = json!({"older":older});
+    result["history"] = Value::Array(slice);
+    result["previews"] = Value::Array(previews);
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -1890,5 +2014,67 @@ mod tests {
         assert_eq!(returned["type"], "returned");
         assert_eq!(returned["texts"], expected);
         assert_eq!(ctrl.state_json()["queued"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_output_is_session_scoped_and_rejects_replaced_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("log")).unwrap();
+        let path = dir.path().join("log/journal.jsonl");
+        let output = "ж".repeat(4000);
+        let journal = format!(
+            "{}\n{}\n",
+            json!({"kind":"user","text":"question"}),
+            json!({"kind":"tool","output":output})
+        );
+        fs::write(&path, &journal).unwrap();
+        let page = paginate_session_history(dir.path(), Some("window"), None).unwrap();
+        let tool = &page["history"][1];
+        assert!(tool.get("output").is_none());
+        let key = tool["output_ref"].as_str().unwrap();
+        assert_eq!(read_tool_output(dir.path(), key).unwrap(), output);
+        assert_eq!(build_rich_history(dir.path())[1]["output"], output);
+        fs::write(&path, journal.replace('ж', "я")).unwrap();
+        assert!(read_tool_output(dir.path(), key).is_none());
+        assert!(read_tool_output(dir.path(), "0:99999999999:x").is_none());
+    }
+
+    #[test]
+    fn indexed_pages_match_full_history_after_rewinds_and_queued_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("log")).unwrap();
+        let mut journal = fs::File::create(dir.path().join("log/journal.jsonl")).unwrap();
+        for n in 0..80 {
+            if n == 65 {
+                writeln!(journal, "{}", json!({"kind":"rewind","users":47})).unwrap();
+            }
+            writeln!(
+                journal,
+                "{}",
+                json!({"kind":"user","text":format!("turn {n}")})
+            )
+            .unwrap();
+            writeln!(
+                journal,
+                "{}",
+                json!({"kind":"user","text":"extra","queued":true})
+            )
+            .unwrap();
+            writeln!(journal, "{}", json!({"kind":"assistant","text":"ok"})).unwrap();
+        }
+        let end = paginate_session_history(dir.path(), Some("window"), None).unwrap();
+        assert_eq!(end["previews"].as_array().unwrap().len(), 30);
+        let start =
+            paginate_session_history(dir.path(), Some("window"), end["older"].as_str()).unwrap();
+        let full: Vec<_> = [&start, &end]
+            .iter()
+            .flat_map(|p| p["history"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(full, build_rich_history(dir.path()));
     }
 }
