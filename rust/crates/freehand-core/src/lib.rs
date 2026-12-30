@@ -196,6 +196,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn undo_safety_keeps_previously_ignored_files_after_rules_change() -> anyhow::Result<()> {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));
+        let work = tmp.path().join("project");
+        let sess = tmp.path().join("session");
+        fs::create_dir_all(work.join("local"))?;
+        fs::create_dir_all(&sess)?;
+        fs::write(work.join(".gitignore"), ".env\nlocal/\n")?;
+        fs::write(work.join(".env"), "existing")?;
+        fs::write(work.join("local/file"), "personal")?;
+        let snaps = SnapshotManager::new(&work, &sess, "owner");
+        snaps.checkpoint("change ignores")?;
+        fs::write(work.join(".gitignore"), "")?;
+        fs::write(work.join("added"), "new")?;
+        snaps.finish_checkpoint()?;
+        SnapshotManager::new(&work, &sess, "owner").undo(true)?;
+        assert_eq!(fs::read_to_string(work.join(".env"))?, "existing");
+        assert_eq!(fs::read_to_string(work.join("local/file"))?, "personal");
+        assert!(!work.join("added").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn force_rewind_does_not_remove_a_previously_ignored_file_on_conflict(
+    ) -> anyhow::Result<()> {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));
+        let work = tmp.path().join("project");
+        let sess = tmp.path().join("session");
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&sess)?;
+        let file = work.join(".env");
+        fs::write(work.join(".gitignore"), ".env\n")?;
+        fs::write(&file, "existing")?;
+        let snaps = SnapshotManager::new(&work, &sess, "owner");
+        let before = snaps.checkpoint("expose")?.unwrap();
+        fs::write(work.join(".gitignore"), "")?;
+        snaps.finish_checkpoint()?;
+        snaps.checkpoint("edit")?;
+        fs::write(&file, "agent")?;
+        snaps.finish_checkpoint()?;
+        fs::write(&file, "manual")?;
+        snaps.rewind_code_to(&before.commit, true)?;
+        assert_eq!(fs::read_to_string(&file)?, "manual");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_shadow_git_snapshot_and_three_way_undo() {
         let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();

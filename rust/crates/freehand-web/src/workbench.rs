@@ -2756,11 +2756,12 @@ fn push_target(
         return None;
     }
     let track = upstream.is_empty() || requested.is_some();
-    let (remote, into) = if track {
-        let remote = requested
+    // A branch created from origin/main often tracks main for pulls. This is not a push destination.
+    let remote = if track {
+        requested
             .or_else(|| remotes.iter().find(|r| *r == "origin").map(String::as_str))
-            .or_else(|| remotes.first().map(String::as_str))?;
-        (remote.to_string(), branch.to_string())
+            .or_else(|| remotes.first().map(String::as_str))?
+            .to_owned()
     } else {
         let get = |key: &str| {
             run_git_str(root, &["config", "--get", key])
@@ -2771,26 +2772,46 @@ fn push_target(
         if base.is_empty() || base == "." {
             return None;
         }
-        let mut remote = get(&format!("branch.{branch}.pushRemote"));
-        if remote.is_empty() {
-            remote = get("remote.pushDefault");
-        }
-        if remote.is_empty() {
-            remote = base.clone();
-        }
-        let into = if remote == base {
-            get(&format!("branch.{branch}.merge"))
-                .strip_prefix("refs/heads/")?
-                .to_owned()
-        } else {
-            branch.to_string()
-        };
-        (remote, into)
+        [
+            get(&format!("branch.{branch}.pushRemote")),
+            get("remote.pushDefault"),
+            base,
+        ]
+        .into_iter()
+        .find(|r| !r.is_empty())?
     };
-    if remote.starts_with('-') || into.starts_with('-') || !remotes.contains(&remote) {
+    if remote.starts_with('-') || !remotes.contains(&remote) {
         return None;
     }
-    Some((remote, into, track))
+    Some((remote, branch.to_owned(), track))
+}
+
+#[test]
+fn push_safety_uses_local_branch_even_when_tracking_main() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let git = |args: &[&str]| run_git_checked(root, args);
+    git(&["init", "-q", "-b", "main"])?;
+    git(&["config", "user.name", "Freehand Test"])?;
+    git(&["config", "user.email", "test@localhost"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    git(&["commit", "--allow-empty", "-m", "base"])?;
+    git(&["init", "--bare", "-q", "remote.git"])?;
+    git(&["remote", "add", "origin", "./remote.git"])?;
+    git(&["push", "origin", "main"])?;
+    git(&["checkout", "-b", "feature/test", "--track", "origin/main"])?;
+    git(&["commit", "--allow-empty", "-m", "feature"])?;
+    assert!(push_current_branch(root, &json!({"expect":"origin/main"})).is_err());
+    push_current_branch(root, &json!({"expect":"origin/feature/test"}))?;
+    assert_eq!(
+        git(&["rev-parse", "origin/main"])?,
+        git(&["rev-parse", "main"])?
+    );
+    assert_eq!(
+        git(&["rev-parse", "origin/feature/test"])?,
+        git(&["rev-parse", "HEAD"])?
+    );
+    Ok(())
 }
 
 fn push_current_branch(root: &Path, body: &Value) -> anyhow::Result<String> {

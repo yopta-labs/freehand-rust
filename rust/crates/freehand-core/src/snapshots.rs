@@ -33,6 +33,8 @@ pub struct SnapshotEntry {
     pub end: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,8 +298,27 @@ impl SnapshotManager {
         let shadow = self.ensure_repo()?;
         let short_label: String = label.chars().take(200).collect();
         let commit = self.stage_and_commit(&shadow, &format!("before: {short_label}"))?;
+        // Preserve only names. A later .gitignore edit must not turn a pre-existing file into
+        // a creation attributed to the agent. Collapse ignored trees such as target/ and node_modules/.
+        let excluded = self.run_git(
+            &shadow,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+        )?;
+        let ignored = excluded
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
         let now = now_f64();
         let entry = SnapshotEntry {
+            ignored,
             commit,
             label: short_label,
             time: now,
@@ -854,6 +875,16 @@ impl SnapshotManager {
         let mut steps = Vec::new();
 
         for path in owned_paths {
+            // Even a forced multi-turn conflict falls back to the earliest snapshot. An
+            // ignored path there has no recoverable baseline: absence does not mean deletion.
+            if slice.iter().any(|entry| {
+                entry
+                    .ignored
+                    .iter()
+                    .any(|name| name == &path || (name.ends_with('/') && path.starts_with(name)))
+            }) {
+                continue;
+            }
             let now_oid = self.tree_entry(shadow, &now_commit, &path)?;
             let mut cur_target = match &now_oid {
                 Some(oid) => PlannedTarget::Commit {
@@ -871,7 +902,6 @@ impl SnapshotManager {
                 if before_oid == after_oid {
                     continue;
                 }
-
                 let matches_after = match (&cur_target, &after_oid) {
                     (PlannedTarget::Absent, None) => true,
                     (PlannedTarget::Commit { oid, .. }, Some(a_oid)) => oid == a_oid,
