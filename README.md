@@ -33,6 +33,9 @@ Freehand Rust - агент для работы с кодом в приложен
 
 ## Возможности
 
+- **[Подключения и очередь](rust/README.md#подключения-и-очередь-в-web-и-desktop).** Нажмите на модель, чтобы
+  сменить провайдера в открытом чате. Подтвердите передачу истории новому сервису. Пока агент работает,
+  **Enter** уточняет текущую задачу, а **Ctrl+Enter** ставит в очередь новую с выбранной моделью.
 - **Длинные диалоги.** При прокрутке вверх Freehand подгружает историю и сохраняет позицию чтения.
 - **Вложения.** В приложении текстовые файлы больше 200 КБ прикрепляются по пути (`Local file`).
   Агент может читать их частями. Не перемещайте файл, пока он нужен. В браузере текст до 16 МБ
@@ -74,7 +77,8 @@ Freehand Rust развивает [Microsoft FreeHand](https://github.com/microso
 Сохранены история изменений, [лицензия MIT](LICENSE) и [уведомления об авторстве](THIRD_PARTY_NOTICES.md).
 [Код исходной реализации на Python и Electron][legacy] доступен в истории проекта.
 
-[dmg]: https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.5/Freehand-0.0.5-arm64.dmg
-[cli]: https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.5/freehand-cli-0.0.5-aarch64-apple-darwin.tar.gz
+[dmg]: https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.8/Freehand-0.0.8-arm64.dmg
+[cli]:
+  https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.8/freehand-cli-0.0.8-aarch64-apple-darwin.tar.gz
 [latest]: https://github.com/yopta-labs/freehand-rust/releases/latest
 [legacy]: https://github.com/yopta-labs/freehand-rust/tree/v0.0.4
