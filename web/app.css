@@ -1806,6 +1806,8 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 /* One fixed line box for the chevron, the text and the button: baseline alignment would follow the larger chevron. */
 #outbox .queued { display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 12px; color: var(--muted);
   line-height: 20px; }
+#outbox .delivery { max-width: 40%; font-size: 12px; font-weight: 500; }
+#outbox [data-mode="steer"] .delivery { color: var(--ink); }
 #outbox details { flex: 1; min-width: 0; position: relative; }
 #outbox summary { cursor: pointer; display: grid; grid-template-columns: 12px minmax(0, 1fr); align-items: start;
   column-gap: 6px; list-style: none; }

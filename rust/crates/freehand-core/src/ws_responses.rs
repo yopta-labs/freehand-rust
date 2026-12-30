@@ -5,11 +5,12 @@ use crate::providers::{
     finalize_openai_responses_items, ProviderError, ProviderTurnOutput, StreamDelta, TokenUsage,
 };
 use crate::request::RequestBody;
+use crate::steering::{Delivery, Steering};
 use crate::VERSION;
 use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -44,7 +45,7 @@ pub fn should_use_ws_responses(
     has_steer_rx: bool,
     ws_disabled_for_session: bool,
 ) -> bool {
-    if ws_disabled_for_session {
+    if ws_disabled_for_session || cfg.provider != "openai-responses" {
         return false;
     }
     if cfg.api_base.starts_with("ws://") || cfg.api_base.starts_with("wss://") {
@@ -100,18 +101,8 @@ pub enum WsConnectAttempt {
     Fatal(ProviderError),
 }
 
-async fn next_steer_msg(rx_opt: &mut Option<&mut mpsc::UnboundedReceiver<String>>) -> String {
-    match rx_opt {
-        Some(rx) => match rx.recv().await {
-            Some(msg) => msg,
-            None => std::future::pending().await,
-        },
-        None => std::future::pending().await,
-    }
-}
-
 /// Executes an OpenAI Responses turn over `wss://.../responses` (or `ws://`), sending `response.create`
-/// and forwarding live mid-turn user steer messages (`response.steer`) from `steer_rx`.
+/// and forwarding live mid-turn user steer messages (`response.steer`) from the current turn.
 #[allow(clippy::too_many_arguments)]
 pub async fn try_openai_responses_ws(
     cfg: &SessionConfig,
@@ -121,12 +112,12 @@ pub async fn try_openai_responses_ws(
     tool_spec: &Value,
     session_id: &str,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
-    steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
+    steering: Option<&Steering>,
     cancel: &CancellationToken,
 ) -> WsConnectAttempt {
     let mut body = build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
     set_create_frame(&mut body);
-    send_openai_responses_ws(cfg, cred, &body, session_id, delta_tx, steer_rx, cancel).await
+    send_openai_responses_ws(cfg, cred, &body, session_id, delta_tx, steering, cancel).await
 }
 
 pub(crate) fn set_create_frame(body: &mut RequestBody) {
@@ -143,7 +134,7 @@ pub(crate) async fn send_openai_responses_ws(
     payload: &RequestBody,
     session_id: &str,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
-    mut steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
+    steering: Option<&Steering>,
     cancel: &CancellationToken,
 ) -> WsConnectAttempt {
     let ws_url = match http_to_ws_responses_url(&cfg.api_base) {
@@ -236,9 +227,16 @@ pub(crate) async fn send_openai_responses_ws(
     }
 
     let mut current_response_id: Option<String> = None;
-    let mut early_steers: VecDeque<String> = VecDeque::new();
-    let mut pending_steers: VecDeque<String> = VecDeque::new();
-    let mut accepted_steers: VecDeque<String> = VecDeque::new();
+    // A socket can deliver at most one update per request. Later ones stay in order for the next step.
+    let mut live_text = None;
+    let mut phase = Delivery::Waiting;
+    let mut ack_deadline = None;
+    let mark = |state| {
+        if let Some(inbox) = steering {
+            inbox.mark_live(state);
+            let _ = delta_tx.send(StreamDelta::SteeringChanged);
+        }
+    };
 
     let mut chained_output_items: Vec<Value> = Vec::new();
     let mut current_items_by_idx: BTreeMap<usize, Value> = BTreeMap::new();
@@ -254,26 +252,33 @@ pub(crate) async fn send_openai_responses_ws(
                 let _ = ws_stream.close(None).await;
                 return WsConnectAttempt::Fatal(ProviderError::Cancelled);
             }
-            steer_msg = next_steer_msg(&mut steer_rx) => {
-                if steer_msg.trim().is_empty() {
-                    continue;
-                }
-                if let Some(ref rid) = current_response_id {
-                    let frame = json!({
-                        "type": "response.steer",
-                        "previous_response_id": rid,
-                        "input": steer_msg,
-                    });
-                    if let Ok(txt) = serde_json::to_string(&frame) {
-                        if ws_stream.send(Message::Text(txt.into())).await.is_ok() {
-                            pending_steers.push_back(steer_msg);
-                        }
-                    }
-                } else {
-                    early_steers.push_back(steer_msg);
+            text = async { steering.unwrap().claim_live().await },
+                if steering.is_some() && streaming && current_response_id.is_some() && phase == Delivery::Waiting => {
+                let _ = delta_tx.send(StreamDelta::SteeringChanged);
+                let frame = json!({
+                    "type": "response.steer", "previous_response_id": current_response_id, "input": text,
+                });
+                live_text = Some(text);
+                phase = Delivery::Sending;
+                let send = ws_stream.send(Message::Text(frame.to_string().into()));
+                let sent = tokio::select! {
+                    _ = cancel.cancelled() => return WsConnectAttempt::Fatal(ProviderError::Cancelled),
+                    result = tokio::time::timeout(Duration::from_secs(15), send) => result,
+                };
+                if !matches!(sent, Ok(Ok(()))) {
+                    mark(Delivery::Deferred);
+                    return WsConnectAttempt::Fatal(ProviderError::Transport("WebSocket steer write failed".into()));
                 }
             }
+            _ = async { tokio::time::sleep_until(ack_deadline.unwrap()).await }, if ack_deadline.is_some() => {
+                break;
+            }
             frame_opt = ws_stream.next() => {
+                if !streaming
+                    && !matches!(frame_opt, Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_))))
+                {
+                    break;
+                }
                 let Some(frame_res) = frame_opt else {
                     return WsConnectAttempt::Fatal(ProviderError::Transport(
                         "WebSocket closed before response completed".into()
@@ -305,46 +310,34 @@ pub(crate) async fn send_openai_responses_ws(
                         let mut ended = false;
 
                         match ev_type {
-                            "response.steer.accepted" => {
-                                if let Some(s) = pending_steers.pop_front() {
-                                    accepted_steers.push_back(s);
-                                }
+                            "response.steer.accepted" if phase == Delivery::Sending => {
+                                phase = Delivery::Accepted;
+                                mark(phase);
                             }
-                            "response.steer.failed" => {
-                                let _ = pending_steers.pop_front();
+                            "response.steer.failed" if matches!(phase, Delivery::Sending | Delivery::Accepted) => {
+                                if crate::providers::invalid_prompt(&txt) {
+                                    return WsConnectAttempt::Fatal(classify_stream_error(&ev));
+                                }
+                                phase = Delivery::Deferred;
+                                mark(phase);
                             }
                             "response.created" => {
-                                if current_response_id.is_some() {
-                                    while let Some(steered_text) = accepted_steers.pop_front() {
-                                        chained_output_items.push(json!({
-                                            "type": "message",
-                                            "role": "user",
-                                            "content": [{ "type": "input_text", "text": steered_text }]
-                                        }));
-                                    }
+                                let id = ev.pointer("/response/id").and_then(Value::as_str);
+                                if id.is_some() && id == current_response_id.as_deref() {
+                                    continue;
                                 }
-                                current_response_id = ev
-                                    .get("response")
-                                    .and_then(|r| r.get("id"))
-                                    .and_then(|i| i.as_str())
-                                    .map(|s| s.to_string());
+                                if phase == Delivery::Accepted && id.is_some() {
+                                    chained_output_items.push(json!({
+                                        "type": "message", "role": "user",
+                                        "content": [{ "type": "input_text", "text": live_text }]
+                                    }));
+                                    // Commit only after the continuation itself succeeds.
+                                    phase = Delivery::Applied;
+                                    ack_deadline = None;
+                                }
+                                current_response_id = id.map(str::to_owned);
                                 current_items_by_idx.clear();
                                 streaming = true;
-
-                                if let Some(ref rid) = current_response_id {
-                                    while let Some(early) = early_steers.pop_front() {
-                                        let frame = json!({
-                                            "type": "response.steer",
-                                            "previous_response_id": rid,
-                                            "input": early,
-                                        });
-                                        if let Ok(ftxt) = serde_json::to_string(&frame) {
-                                            if ws_stream.send(Message::Text(ftxt.into())).await.is_ok() {
-                                                pending_steers.push_back(early);
-                                            }
-                                        }
-                                    }
-                                }
                             }
                             "response.output_text.delta" => {
                                 if let Some(d) = ev.get("delta").and_then(|d| d.as_str()) {
@@ -412,11 +405,13 @@ pub(crate) async fn send_openai_responses_ws(
                             let has_tool_calls = chained_output_items.iter().any(|it| {
                                 it.get("type").and_then(|t| t.as_str()) == Some("function_call")
                             });
-                            if has_tool_calls
-                                || (pending_steers.is_empty() && accepted_steers.is_empty())
-                            {
+                            if has_tool_calls || !matches!(phase, Delivery::Sending | Delivery::Accepted) {
                                 break;
                             }
+                            // Some servers complete the original response but never acknowledge the steer.
+                            ack_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + Duration::from_secs(3)
+                            });
                         }
                     }
                     _ => {}
@@ -425,6 +420,11 @@ pub(crate) async fn send_openai_responses_ws(
         }
     }
 
+    match phase {
+        Delivery::Applied => mark(Delivery::Applied),
+        Delivery::Accepted | Delivery::Sending => mark(Delivery::Deferred),
+        _ => {}
+    }
     let _ = ws_stream.close(None).await;
     let out = finalize_openai_responses_items(
         chained_output_items,

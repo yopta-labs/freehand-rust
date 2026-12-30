@@ -15,6 +15,7 @@ mod request;
 pub mod session;
 pub mod snapshots;
 pub mod stats_gc;
+pub mod steering;
 pub mod transcript;
 pub mod ws_responses;
 
@@ -626,6 +627,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_unconfirmed_steer_is_in_next_request_once_and_preempts_stale_tools() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));
+        for case in [
+            "failed",
+            "no_ack",
+            "accepted_with_tools",
+            "closed",
+            "no_continuation",
+            "refusal",
+        ] {
+            let work = tmp.path().join(case);
+            fs::create_dir_all(&work).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_base = format!("ws://{}/v1", listener.local_addr().unwrap());
+            let server = async {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+                let frame = |value: Value| Message::Text(value.to_string().into());
+                let _create = ws.next().await.unwrap().unwrap();
+                ws.send(frame(
+                    json!({"type":"response.created", "response":{"id":"original"}}),
+                ))
+                .await
+                .unwrap();
+                let update = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let update: Value = serde_json::from_str(&update).unwrap();
+                assert_eq!(update["type"], "response.steer");
+                assert_eq!(update["input"], "new instructions");
+                if case == "refusal" {
+                    ws.send(frame(
+                        json!({"type":"response.steer.failed", "error":{"code":"invalid_prompt"}}),
+                    ))
+                    .await
+                    .unwrap();
+                    return;
+                }
+                if case == "failed" {
+                    ws.send(frame(json!({"type":"response.steer.failed"})))
+                        .await
+                        .unwrap();
+                } else if case.starts_with("accepted") || case == "no_continuation" {
+                    ws.send(frame(json!({"type":"response.steer.accepted"})))
+                        .await
+                        .unwrap();
+                }
+                let mut output = vec![];
+                if case != "closed" && case != "no_continuation" {
+                    output.push(json!({"type":"function_call", "name":"bash", "call_id":"obsolete",
+                                       "arguments":json!({"command":"echo bad > stale"}).to_string()}));
+                }
+                ws.send(frame(
+                    json!({"type":"response.completed","response":{"output":output}}),
+                ))
+                .await
+                .unwrap();
+                if case == "closed" {
+                    ws.close(None).await.unwrap();
+                }
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut next = tokio_tungstenite::accept_async(sock).await.unwrap();
+                let body = next.next().await.unwrap().unwrap().into_text().unwrap();
+                let next_input = serde_json::from_str::<Value>(&body).unwrap()["input"].clone();
+                let items = next_input.as_array().unwrap();
+                assert_eq!(
+                    items.last().unwrap()["content"][0]["text"],
+                    "new instructions"
+                );
+                assert_eq!(items.iter().filter(|v| v["role"] == "user").count(), 2);
+                if !output.is_empty() {
+                    let replies: Vec<_> = items
+                        .iter()
+                        .filter(|v| v["type"] == "function_call_output")
+                        .collect();
+                    assert_eq!(replies.len(), 1);
+                    assert_eq!(replies[0]["call_id"], "obsolete");
+                    assert!(replies[0]["output"]
+                        .as_str()
+                        .unwrap()
+                        .contains("interrupted"));
+                }
+                next.send(frame(
+                    json!({"type":"response.completed","response":{"output":[]}}),
+                ))
+                .await
+                .unwrap();
+            };
+            let session = SessionHandle::create(CreateSessionOpts {
+                cwd: Some(work.clone()),
+                provider: Some("openai-responses".into()),
+                model: Some("gpt-4.1".into()),
+                api_base: Some(api_base),
+                ..Default::default()
+            })
+            .unwrap();
+            let mut agent = Agent::new(session).unwrap();
+            let inbox = agent.attach_steer_channel();
+            inbox.send("new instructions".into()).unwrap();
+            let work_turn = agent.run_turn(
+                Some(UserTurnInput {
+                    text: "start".into(),
+                    ..Default::default()
+                }),
+                None,
+                CancellationToken::new(),
+            );
+            let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(server, work_turn)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {case}"));
+            if case == "refusal" {
+                assert_eq!(result.unwrap().status, "stopped_refusal");
+                assert_eq!(agent.take_pending_steers(), ["new instructions"]);
+                continue;
+            }
+            assert_eq!(result.unwrap().turns_used, 2);
+            assert!(!work.join("stale").exists());
+            assert!(agent.take_pending_steers().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn test_ws_responses_live_steer_and_https_fallback() {
         let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
@@ -737,6 +862,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.final_reply, "Steered reply!");
+        assert_eq!(res.turns_used, 1);
+        assert!(agent.take_pending_steers().is_empty());
+        let steered = agent
+            .transcript
+            .items
+            .iter()
+            .filter(|item| {
+                item["role"] == "user" && item["content"][0]["text"] == "also add exclamation"
+            })
+            .count();
+        assert_eq!(steered, 1);
         assert_eq!(agent.session.meta.input_tokens, 25);
         let trace = crate::calltrace::TraceReader::open_at(&crate::calltrace::trace_dir_for_path(
             &agent.session.dir,

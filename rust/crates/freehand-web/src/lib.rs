@@ -132,7 +132,7 @@ mod tests {
     use std::process::Command as StdCommand;
     use std::sync::OnceLock;
     use std::time::Duration;
-    use tokio::sync::{mpsc, Mutex as AsyncMutex};
+    use tokio::sync::Mutex as AsyncMutex;
 
     pub(crate) fn env_lock() -> &'static AsyncMutex<()> {
         static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
@@ -953,11 +953,12 @@ mod tests {
         assert_eq!(ctrl.state_json()["usage"], json!(usage));
 
         // Attach a live steer channel while busy + test queued image storage + live steer delivery
-        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
+        let mut agent =
+            freehand_core::agent::Agent::new(ctrl.inner.lock().unwrap().session.clone()).unwrap();
         {
             let mut g = ctrl.inner.lock().unwrap();
             g.busy = true;
-            g.steer_tx = Some(steer_tx);
+            g.steering = Some(agent.attach_steer_channel());
         }
 
         let steer_resp: Value = client
@@ -971,7 +972,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(steer_resp["result"], "queued");
-        assert_eq!(steer_rx.recv().await.unwrap(), "Focus on edge cases!");
+        assert_eq!(agent.take_pending_steers(), ["Focus on edge cases!"]);
 
         // Queue a message with a base64 PNG image while busy -> stored in queued-images/0001.png
         let b64_png = base64::engine::general_purpose::STANDARD.encode(TINY_PNG);
@@ -1060,7 +1061,7 @@ mod tests {
         {
             let mut g = ctrl.inner.lock().unwrap();
             g.busy = false;
-            g.steer_tx = None;
+            g.steering = None;
             g.queue.clear();
             crate::controller::store_session_image(&g.session.dir, TINY_PNG).unwrap();
             g.session.append_journal(

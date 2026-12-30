@@ -1819,6 +1819,11 @@ function showEvent(ev) {
       }
       view.sent.push(ev.text);
       const mine = add(userNode(ev));
+      // A WebSocket continuation can stream before the update is committed to history.
+      if (ev.live && !view.replaying) {
+        const reply = [...view.callNodes].find(n => n.parentNode === log);
+        if (reply) reply.before(mine);
+      }
       mine.dataset.at = view.clock;
       if (!view.replaying) {                          // just sent: it settles into place; history is simply there
         mine.classList.add("fresh");
@@ -2031,6 +2036,7 @@ function showEvent(ev) {
     case "retry_end":
       break;
     case "transport_fallback":
+      if (!view.replaying && view.state) { view.state.steer = false; hint(); }
       rollbackCall();
       transportNotice(ev);
       working("thinking");
@@ -4653,15 +4659,15 @@ function waitingNode(entry) {
   node.dataset.mode = entry.mode || "";
   if (entry.id) node.dataset.id = entry.id;
   const details = el("details"), summary = el("summary");
-  const how = entry.mode === "queue" ? "Queued for after this turn" : "Waiting to be sent";
+  const status = el("span", "delivery");
+  status.setAttribute("role", "status");
   const message = splitMessageFiles(entry.text);
   const preview = message.text.split("\n")[0]
     || [...message.files, ...(entry.images || [])].map((file) => file.name).join(", ") || "Attached files";
   summary.append(el("span", "queue-preview", preview));
-  summary.setAttribute("aria-label", how + ": " + preview);
-  details.addEventListener("toggle", () => {
-    summary.setAttribute("aria-label", details.open ? "Collapse queued message" : how + ": " + preview);
-  });
+  const label = () => summary.setAttribute("aria-label",
+    details.open ? "Collapse queued message" : status.textContent + ": " + preview);
+  details.addEventListener("toggle", label);
   details.append(summary);
   const body = el("div", "queue-body", message.text);
   if (message.files.length) body.append(sentFileList(message.files));
@@ -4716,7 +4722,17 @@ function waitingNode(entry) {
       }
     } finally { back.disabled = false; }
   }));
-  node.append(details, back);
+  node.updateDelivery = (delivery) => {
+    if (node.dataset.delivery === (delivery || "")) return;
+    node.dataset.delivery = delivery || "";
+    const states = { waiting: "Current task", sending: "Sending update…", accepted: "Update accepted",
+                     deferred: "Retry at next step", applied: "Update received" };
+    status.textContent = entry.mode === "queue" ? "Queued" : states[delivery] || "Waiting to be sent";
+    back.hidden = ["sending", "accepted", "applied"].includes(delivery);
+    label();
+  };
+  node.updateDelivery(entry.delivery);
+  node.append(status, details, back);
   return node;
 }
 
@@ -4726,7 +4742,10 @@ function syncWaiting(state) {
   const previous = [...view.waiting];
   view.waiting = entries.map((entry) => {
     const i = previous.findIndex((n) => entry.id ? n.dataset.id === entry.id : n.dataset.text === entry.text);
-    return i < 0 ? waitingNode(entry) : previous.splice(i, 1)[0];
+    if (i < 0) return waitingNode(entry);
+    const [node] = previous.splice(i, 1);
+    node.updateDelivery(entry.delivery);
+    return node;
   });
   syncOutbox();
 }

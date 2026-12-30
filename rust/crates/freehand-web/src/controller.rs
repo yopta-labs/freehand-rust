@@ -8,6 +8,7 @@ use freehand_core::config::{
 use freehand_core::providers::call_provider_with_options;
 use freehand_core::session::{now_unix, SessionHandle};
 use freehand_core::snapshots::SnapshotManager;
+use freehand_core::steering::Steering;
 use freehand_core::transcript::TranscriptManager;
 use freehand_core::ws_responses::should_use_ws_responses;
 use serde::{Deserialize, Serialize};
@@ -67,7 +68,7 @@ pub struct ControllerInner {
     pub retry: Option<Value>,
     pub transport_notice: Option<Value>,
     pub said: String,
-    pub steer_tx: Option<mpsc::UnboundedSender<String>>,
+    pub steering: Option<Arc<Steering>>,
     pub suggestion_turn: Option<String>,
     pub suggestion_cancel: Option<CancellationToken>,
 }
@@ -113,7 +114,7 @@ impl SessionController {
                 retry: None,
                 transport_notice: None,
                 said: String::new(),
-                steer_tx: None,
+                steering: None,
                 suggestion_turn,
                 suggestion_cancel: None,
             }),
@@ -122,8 +123,18 @@ impl SessionController {
         })
     }
 
-    pub fn emit(&self, mut payload: Value) -> u64 {
+    pub fn emit(&self, payload: Value) -> u64 {
+        self.emit_locked(&mut self.inner.lock().unwrap(), payload)
+    }
+
+    fn queue_changed(&self) {
+        // A delayed snapshot must not put a just-consumed update back in another window's outbox.
         let mut guard = self.inner.lock().unwrap();
+        let state = build_controller_state(&guard);
+        self.emit_locked(&mut guard, json!({"type": "queue_changed", "state": state}));
+    }
+
+    fn emit_locked(&self, guard: &mut ControllerInner, mut payload: Value) -> u64 {
         guard.seq += 1;
         let seq = guard.seq;
         if let Some(obj) = payload.as_object_mut() {
@@ -207,11 +218,15 @@ impl SessionController {
                     msg.pending_raw_images.push(bytes);
                 }
                 if msg.mode == "steer"
-                    && msg.image_data_urls.is_empty()
-                    && guard
-                        .steer_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.send(msg.text.clone()).is_ok())
+                    && guard.steering.as_ref().is_some_and(|inbox| {
+                        inbox
+                            .enqueue(
+                                msg.id.clone(),
+                                msg.text.clone(),
+                                msg.image_data_urls.clone(),
+                            )
+                            .is_ok()
+                    })
                 {
                     guard.live_steers.push_back(msg);
                 } else {
@@ -227,13 +242,14 @@ impl SessionController {
                 }
                 guard.queue.push_back(msg);
                 guard.busy = true;
+                guard.steering = Some(Arc::default());
                 guard.stopping = false;
                 guard.since = now_unix();
             }
             busy
         };
         if queued {
-            self.emit(json!({ "type": "queue_changed", "state": self.state_json() }));
+            self.queue_changed();
             "queued"
         } else {
             let this = Arc::clone(self);
@@ -245,32 +261,26 @@ impl SessionController {
     }
 
     fn finish_steering(&self, agent: &mut Agent) {
-        let delivered = {
-            let mut g = self.inner.lock().unwrap();
-            g.steer_tx = None;
-            let unread = agent.take_pending_steers().len();
-            let mut sent = std::mem::take(&mut g.live_steers);
-            // After transport fallback or a late send, unread messages still need their own turn.
-            for msg in sent
-                .split_off(sent.len().saturating_sub(unread))
-                .into_iter()
-                .rev()
-            {
-                g.queue.push_front(msg);
-            }
-            sent
-        };
-        for msg in delivered {
-            let event = json!({
-                "text": msg.text, "images": 0, "queued": true, "queue_id": msg.id,
-            });
-            agent
-                .session
-                .append_journal("user", agent.session.meta.turn, event.clone());
-            let mut payload = event;
-            payload["type"] = json!("user");
-            self.emit(payload);
+        let mut g = self.inner.lock().unwrap();
+        g.steering = None;
+        agent.take_pending_steers();
+        // Only a committed user event consumes an update. Late sends take priority over new turns.
+        while let Some(msg) = g.live_steers.pop_back() {
+            g.queue.push_front(msg);
         }
+    }
+
+    pub fn withdraw(&self, id: Option<&str>, text: &Value) -> Option<QueuedMessage> {
+        let mut g = self.inner.lock().unwrap();
+        let matches = |msg: &QueuedMessage| id.map_or_else(|| text == &msg.text, |id| id == msg.id);
+        if let Some(i) = g.queue.iter().rposition(matches) {
+            return g.queue.remove(i);
+        }
+        let i = g.live_steers.iter().rposition(matches)?;
+        if g.steering.as_ref()?.withdraw(&g.live_steers[i].id) {
+            return g.live_steers.remove(i);
+        }
+        None
     }
 
     fn return_waiting(&self) {
@@ -278,9 +288,11 @@ impl SessionController {
             let mut g = self.inner.lock().unwrap();
             g.busy = false;
             g.stopping = false;
-            g.steer_tx = None;
+            g.steering = None;
             g.cancel = None;
-            std::mem::take(&mut g.queue)
+            let mut messages = std::mem::take(&mut g.live_steers);
+            messages.append(&mut g.queue);
+            messages
         };
         if waiting.is_empty() {
             return;
@@ -320,13 +332,14 @@ impl SessionController {
                         guard.since = now_unix();
                         guard.said.clear();
                         let has_more = !guard.queue.is_empty();
-                        (Some((m, guard.session.clone(), tok)), has_more)
+                        let inbox = guard.steering.get_or_insert_with(Default::default).clone();
+                        (Some((m, guard.session.clone(), tok, inbox)), has_more)
                     }
                     None => {
                         guard.busy = false;
                         guard.stopping = false;
                         guard.cancel = None;
-                        guard.steer_tx = None;
+                        guard.steering = None;
                         guard.doing = None;
                         guard.retry = None;
                         guard.said.clear();
@@ -335,16 +348,12 @@ impl SessionController {
                 }
             };
 
-            let Some((msg, sess_snapshot, cancel_tok)) = next_msg else {
+            let Some((msg, sess_snapshot, cancel_tok, inbox)) = next_msg else {
                 break;
             };
 
             if queue_still_nonempty {
-                let st = self.state_json();
-                self.emit(json!({
-                    "type": "queue_changed",
-                    "state": st,
-                }));
+                self.queue_changed();
             }
 
             let mut agent = match Agent::new(sess_snapshot) {
@@ -357,18 +366,13 @@ impl SessionController {
                 }
             };
 
-            let steer_tx = agent.attach_steer_channel();
-            let ws_steerable = should_use_ws_responses(&agent.session.config, true, false);
-            {
-                let mut guard = self.inner.lock().unwrap();
-                guard.steer_tx = if ws_steerable { Some(steer_tx) } else { None };
-            }
+            agent.set_steering(inbox);
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
             let ctrl_for_events = Arc::clone(&self);
             let relay = tokio::spawn(async move {
                 while let Some(aev) = ev_rx.recv().await {
-                    ctrl_for_events.handle_agent_event(aev);
+                    ctrl_for_events.handle_turn_event(aev, Some(&msg.id));
                 }
             });
 
@@ -390,7 +394,6 @@ impl SessionController {
                 let mut guard = self.inner.lock().unwrap();
                 guard.session =
                     SessionHandle::load_dir(&agent.session.dir).unwrap_or(agent.session);
-                guard.steer_tx = None;
                 guard.doing = None;
                 guard.said.clear();
             }
@@ -425,6 +428,10 @@ impl SessionController {
     }
 
     pub fn handle_agent_event(&self, ev: AgentEvent) {
+        self.handle_turn_event(ev, None);
+    }
+
+    fn handle_turn_event(&self, ev: AgentEvent, queue_id: Option<&str>) {
         match ev {
             AgentEvent::User {
                 text,
@@ -435,7 +442,26 @@ impl SessionController {
                     "type": "user",
                     "text": text,
                     "images": images,
-                    "n": turn_index,
+                    "n": turn_index, "queue_id": queue_id,
+                }));
+            }
+            AgentEvent::SteeringChanged => self.queue_changed(),
+            AgentEvent::Steered { id, live } => {
+                let (msg, dir) = {
+                    let mut g = self.inner.lock().unwrap();
+                    let Some(i) = g.live_steers.iter().position(|msg| msg.id == id) else {
+                        return;
+                    };
+                    (g.live_steers.remove(i).unwrap(), g.session.dir.clone())
+                };
+                let pictures: Vec<_> = msg
+                    .pending_raw_images
+                    .iter()
+                    .filter_map(|bytes| store_session_image(&dir, bytes).ok())
+                    .collect();
+                self.emit(json!({
+                    "type": "user", "text": msg.text, "images": msg.image_data_urls.len(),
+                    "pictures": pictures, "queued": true, "queue_id": id, "live": live,
                 }));
             }
             AgentEvent::ModelCall { turn } => {
@@ -443,7 +469,6 @@ impl SessionController {
                     let mut g = self.inner.lock().unwrap();
                     g.doing = Some(doing_with_preserved_label(&g.doing, "thinking", None));
                     g.retry = None;
-                    g.transport_notice = None;
                     g.said.clear();
                 }
                 self.emit(json!({
@@ -578,7 +603,6 @@ impl SessionController {
                 });
                 {
                     let mut g = self.inner.lock().unwrap();
-                    g.steer_tx = None;
                     g.retry = None;
                     g.said.clear();
                     g.transport_notice = Some(ev.clone());
@@ -1085,13 +1109,13 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
                 "id": q.id,
                 "text": q.text,
                 "mode": q.mode,
+                "delivery": inner.steering.as_ref().and_then(|inbox| inbox.delivery(&q.id)),
                 "images": q.attachments,
             })
         })
         .collect();
 
-    let steer_capable =
-        should_use_ws_responses(&s.config, true, false) && inner.transport_notice.is_none();
+    let steer_capable = should_use_ws_responses(&s.config, true, inner.transport_notice.is_some());
 
     json!({
         "id": s.id,
@@ -1999,7 +2023,7 @@ mod tests {
         {
             let mut g = ctrl.inner.lock().unwrap();
             g.busy = true;
-            g.steer_tx = Some(agent.attach_steer_channel());
+            g.steering = Some(agent.attach_steer_channel());
         }
         for text in ["first", "second"] {
             ctrl.send_or_queue(text.into(), "steer".into(), vec![]);

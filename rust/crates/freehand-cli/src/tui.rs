@@ -576,7 +576,7 @@ impl TuiApp {
                     self.entries.push(ChatEntry::Assistant(d));
                 }
             }
-            AgentEvent::BlockEnd => {}
+            AgentEvent::BlockEnd | AgentEvent::SteeringChanged | AgentEvent::Steered { .. } => {}
             AgentEvent::ToolStart { args, .. } => {
                 let cmd = args
                     .get("command")

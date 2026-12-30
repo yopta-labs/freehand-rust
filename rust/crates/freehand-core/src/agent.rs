@@ -14,12 +14,14 @@ use crate::providers::{
 };
 use crate::session::{SessionHandle, TokenTotals};
 use crate::snapshots::{ChangedFileInfo, SnapshotManager};
+use crate::steering::{Steer, Steering};
 use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +32,11 @@ pub enum AgentEvent {
         text: String,
         images: usize,
         turn_index: usize,
+    },
+    SteeringChanged,
+    Steered {
+        id: String,
+        live: bool,
     },
     ModelCall {
         turn: u64,
@@ -113,7 +120,7 @@ pub struct Agent {
     pub session: SessionHandle,
     pub transcript: TranscriptManager,
     pub snapshots: SnapshotManager,
-    steer_rx: Option<mpsc::UnboundedReceiver<String>>,
+    steering: Option<Arc<Steering>>,
     ws_disabled: bool,
 }
 
@@ -126,7 +133,7 @@ impl Agent {
             session,
             transcript,
             snapshots,
-            steer_rx: None,
+            steering: None,
             ws_disabled: false,
         })
     }
@@ -136,19 +143,53 @@ impl Agent {
         self.snapshots = SnapshotManager::new(&workdir, &self.session.dir, &self.session.id);
     }
 
-    /// Attaches a live mid-turn user steering channel (`response.steer` over WebSocket Responses).
-    pub fn attach_steer_channel(&mut self) -> mpsc::UnboundedSender<String> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.steer_rx = Some(rx);
-        tx
+    pub fn attach_steer_channel(&mut self) -> Arc<Steering> {
+        self.steering.get_or_insert_with(Default::default).clone()
+    }
+
+    pub fn set_steering(&mut self, inbox: Arc<Steering>) {
+        self.steering = Some(inbox);
     }
 
     pub fn take_pending_steers(&mut self) -> Vec<String> {
-        let Some(mut rx) = self.steer_rx.take() else {
-            return Vec::new();
+        let Some(inbox) = self.steering.take() else {
+            return vec![];
         };
-        rx.close();
-        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+        inbox.drain(true).into_iter().map(|msg| msg.text).collect()
+    }
+
+    fn has_updates(&self) -> bool {
+        self.steering.as_ref().is_some_and(|s| s.has_pending())
+    }
+
+    fn record_update(&self, msg: Steer, live: bool, emit: &impl Fn(AgentEvent)) {
+        self.session.append_journal(
+            "user", self.session.meta.turn,
+            json!({"text": msg.text, "images": msg.images.len(), "queued": true, "queue_id": msg.id}),
+        );
+        emit(AgentEvent::Steered { id: msg.id, live });
+    }
+
+    // Only at a complete tool boundary, after compaction, so no user input splits a call/result pair.
+    fn add_updates(&mut self, emit: &impl Fn(AgentEvent)) -> Result<()> {
+        let Some(inbox) = &self.steering else {
+            return Ok(());
+        };
+        let pending = inbox.drain(false);
+        if !pending.is_empty() {
+            for msg in &pending {
+                self.transcript.push_user_message(
+                    &self.session.config.provider,
+                    &msg.text,
+                    &msg.images,
+                );
+            }
+            self.transcript.save_user_turn()?;
+            for msg in pending {
+                self.record_update(msg, false, emit);
+            }
+        }
+        Ok(())
     }
 
     /// Explicitly compacts the conversation context now, archiving the full pre-compaction transcript
@@ -330,6 +371,16 @@ impl Agent {
                 }
             };
 
+            if self.has_updates()
+                && (step_turns > 0
+                    || !crate::ws_responses::should_use_ws_responses(
+                        &self.session.config,
+                        true,
+                        self.ws_disabled,
+                    ))
+            {
+                self.add_updates(&emit)?;
+            }
             let system_prompt = render_runtime_prompt(
                 &self.session.dir,
                 &self.session.config.provider,
@@ -350,6 +401,7 @@ impl Agent {
                             StreamDelta::Text(s) => AgentEvent::TextDelta(s),
                             StreamDelta::Reasoning(s) => AgentEvent::ReasoningDelta(s),
                             StreamDelta::BlockEnd => AgentEvent::BlockEnd,
+                            StreamDelta::SteeringChanged => AgentEvent::SteeringChanged,
                         };
                         let _ = tx.send(ev);
                     }
@@ -367,7 +419,7 @@ impl Agent {
                 &self.session.id,
                 next_turn_no,
                 trace.as_mut(),
-                self.steer_rx.as_mut(),
+                self.steering.as_deref(),
                 &mut self.ws_disabled,
                 delta_tx,
                 |attempt, status, wait_s, detail| {
@@ -474,6 +526,14 @@ impl Agent {
             let _ = self.session.save_meta();
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
 
+            // A successful chained response already contains this user item in its transcript.
+            self.transcript.items.extend(turn_out.new_transcript_items);
+            self.transcript
+                .save_append(turn_out.tool_calls.is_empty())?;
+            if let Some(msg) = self.steering.as_ref().and_then(|s| s.take_applied()) {
+                self.record_update(msg, true, &emit);
+            }
+
             // Record thought & assistant text in journal
             if !turn_out.reasoning_text.trim().is_empty() {
                 self.session.append_journal(
@@ -491,13 +551,10 @@ impl Agent {
                 final_reply = turn_out.assistant_text.clone();
             }
 
-            // Append model output items to transcript
-            self.transcript.items.extend(turn_out.new_transcript_items);
-            self.transcript
-                .save_append(turn_out.tool_calls.is_empty())?;
-
-            // If model made no tool calls, the turn is complete!
             if turn_out.tool_calls.is_empty() {
+                if self.has_updates() {
+                    continue;
+                }
                 end_status = "replied".into();
                 break;
             }
@@ -505,7 +562,8 @@ impl Agent {
             // Execute each `bash` tool call (with `pre_bash` & `post_bash` lifecycle hooks)
             let workdir = PathBuf::from(&self.session.config.workdir);
             for (idx, tc) in turn_out.tool_calls.iter().enumerate() {
-                if cancel.is_cancelled() {
+                // Never start the rest of a batch planned before the user's new instructions.
+                if cancel.is_cancelled() || self.has_updates() {
                     self.close_cancelled_calls(&turn_out.tool_calls[idx..]);
                     break;
                 }
@@ -549,6 +607,13 @@ impl Agent {
                                     ),
                                     false,
                                     "blocked by hook".to_string(),
+                                )
+                            } else if cancel.is_cancelled() || self.has_updates() {
+                                // A pre-bash hook may have taken long enough for an update to arrive.
+                                (
+                                    "[interrupted by the user before this finished]".into(),
+                                    false,
+                                    "not started".into(),
                                 )
                             } else {
                                 let (live_tx, mut live_rx) = mpsc::unbounded_channel::<String>();

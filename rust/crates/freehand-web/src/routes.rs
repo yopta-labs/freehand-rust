@@ -3527,14 +3527,7 @@ async fn handle_session_unqueue(
         .get("queue_id")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let removed = {
-        let mut g = ctrl.inner.lock().unwrap();
-        let pos = g.queue.iter().rposition(|m| match qid {
-            Some(id) => m.id == id,
-            None => body["text"] == m.text,
-        });
-        pos.and_then(|idx| g.queue.remove(idx))
-    };
+    let removed = ctrl.withdraw(qid, &body["text"]);
     let Some(removed) = removed else {
         return api_error(
             StatusCode::CONFLICT,

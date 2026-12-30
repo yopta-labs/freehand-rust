@@ -6,6 +6,7 @@ use crate::cloud_providers::{
 };
 use crate::config::SessionConfig;
 use crate::request::RequestBody;
+use crate::steering::Steering;
 use crate::ws_responses::{send_openai_responses_ws, should_use_ws_responses, WsConnectAttempt};
 use crate::VERSION;
 use anyhow::Result;
@@ -22,6 +23,7 @@ pub enum StreamDelta {
     Text(String),
     Reasoning(String),
     BlockEnd,
+    SteeringChanged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,7 +230,7 @@ pub async fn call_provider_with_options(
     session_id: &str,
     turn: u64,
     mut trace: Option<&mut CallTrace>,
-    mut steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
+    steering: Option<&Steering>,
     ws_disabled: &mut bool,
     delta_tx: mpsc::UnboundedSender<StreamDelta>,
     on_retry: impl Fn(u32, Option<u16>, f64, &str),
@@ -244,7 +246,7 @@ pub async fn call_provider_with_options(
     }
     let mut body = build_request(route, cfg, cred, system_prompt, wire_items, tool_spec);
     let mut ws = route == ResolvedRoute::OpenAiResponses
-        && should_use_ws_responses(cfg, steer_rx.is_some(), *ws_disabled);
+        && should_use_ws_responses(cfg, steering.is_some(), *ws_disabled);
     if ws {
         crate::ws_responses::set_create_frame(&mut body);
     }
@@ -259,13 +261,7 @@ pub async fn call_provider_with_options(
         let res = match route {
             ResolvedRoute::OpenAiResponses if ws => {
                 match send_openai_responses_ws(
-                    cfg,
-                    cred,
-                    &body,
-                    session_id,
-                    &delta_tx,
-                    steer_rx.as_deref_mut(),
-                    &cancel,
+                    cfg, cred, &body, session_id, &delta_tx, steering, &cancel,
                 )
                 .await
                 {
