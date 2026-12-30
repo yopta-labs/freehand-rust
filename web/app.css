@@ -1030,7 +1030,13 @@ a, .file-open { color: var(--link); }
 .code-bar { padding: 4px 8px 0 14px; min-height: 32px; }
 .code-tools { display: inline-flex; align-items: center; gap: 2px; }
 .code-bar button { opacity: .7; }
-.code.wrap pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-bar button[data-md-view] { padding-inline: 8px; opacity: 1; }
+.code-bar:has([data-md-view]) { flex-wrap: wrap; gap: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--hair); }
+.md-preview { padding: 14px; }
+.md-preview > :first-child { margin-top: 0; }
+.md-preview > :last-child { margin-bottom: 0; }
+.code-tools:has([data-md-view]) { flex-wrap: wrap; }
+.code.wrap > pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .step .cmd > .i { vertical-align: -.2em; margin-right: 7px; color: var(--muted); }
 #latest { box-shadow: var(--shadow); padding: 6px 12px; }
 #sessions .row[aria-busy] { background: var(--hover); cursor: progress; }
