@@ -9,7 +9,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use url::Url;
 
 pub const DEFAULT_MODELS_CATALOG_URL: &str = "https://models.dev/api.json";
@@ -562,7 +561,7 @@ fn check_real_path_within(root: &Path, candidate: &Path) -> bool {
     true
 }
 
-fn compute_dir_or_file_bytes(path: &Path) -> u64 {
+pub(crate) fn compute_dir_or_file_bytes(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -611,7 +610,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-fn list_gc_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(crate) fn list_gc_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     match fs::symlink_metadata(root) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Ok(meta) if meta.is_dir() => {}
@@ -632,7 +631,7 @@ fn list_gc_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 /// Prunes old `~/.freehand/trash`, orphaned `trace/`, old session `log/outputs`,
-/// missing-workdir `snapshots/` (running `git gc --auto` on active snapshot repos), and rotated `web.log.*`.
+/// unreferenced snapshot objects, and rotated `web.log.*`.
 pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
     let home = freehand_home();
     let cutoff = now_unix() - (days as f64) * 86_400.0;
@@ -797,7 +796,9 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
         }
     }
 
-    // 4. Stale `snapshots/*` with missing workdir + `git gc --auto` on live repos
+    // Maintenance must share the checkpoint writer lock, even when requested from a separate CLI.
+    let mut snapshot_actions = Vec::new();
+    let mut snapshot_bytes = 0;
     let snaps_dir = home.join("snapshots");
     if snaps_dir.is_dir() && !is_symlink(&snaps_dir) {
         if let Ok(entries) = fs::read_dir(&snaps_dir) {
@@ -811,16 +812,14 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let wf = repo.join("workdir");
-                if wf.is_file() && !is_symlink(&wf) {
-                    if let Ok(raw_target) = fs::read_to_string(&wf) {
-                        let target = PathBuf::from(raw_target.trim());
+                if !repo.join("workdir").is_file() || !repo.join("HEAD").is_file() {
+                    continue;
+                }
+                let result = crate::snapshots::maintenance::maintain(&repo, dry_run, now_unix());
+                let (label, bytes, skipped_reason) = match result {
+                    Ok(report) => {
                         let age = file_mtime_unix(&repo);
-                        if target.is_absolute()
-                            && matches!(target.try_exists(), Ok(false))
-                            && age > 0.0
-                            && age < cutoff
-                        {
+                        if report.orphan_lock.is_some() && age > 0.0 && age < cutoff {
                             record_removal(
                                 "snapshots",
                                 format!("snapshots/{name} (missing workdir)"),
@@ -828,17 +827,32 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
                             );
                             continue;
                         }
+                        git_gc_repos += usize::from(report.compacted);
+                        if report.changes == 0 && report.bytes == 0 {
+                            continue;
+                        }
+                        let action = if dry_run { "would clean" } else { "cleaned" };
+                        let label = format!(
+                            "{action} snapshots/{name} ({} stale references or temporary files)",
+                            report.changes
+                        );
+                        snapshot_bytes += report.bytes;
+                        (label, report.bytes, None)
                     }
-                }
-                if !dry_run && repo.join("HEAD").exists() {
-                    let gc_status = Command::new("git")
-                        .arg(format!("--git-dir={}", repo.display()))
-                        .args(["gc", "--auto", "--quiet"])
-                        .output();
-                    if matches!(gc_status, Ok(out) if out.status.success()) {
-                        git_gc_repos += 1;
-                    }
-                }
+                    Err(e) => (
+                        format!("skipped snapshots/{name}: {e}"),
+                        0,
+                        Some(e.to_string()),
+                    ),
+                };
+                snapshot_actions.push(GcAction {
+                    category: "snapshots".into(),
+                    label,
+                    path: repo,
+                    bytes,
+                    removed: !dry_run && skipped_reason.is_none(),
+                    skipped_reason,
+                });
             }
         }
     }
@@ -868,6 +882,11 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
         }
     }
 
+    freed_bytes += snapshot_bytes;
+    for action in snapshot_actions {
+        summary_lines.push(format!("  {}", action.label));
+        actions.push(action);
+    }
     if !can_prune_traces {
         let msg = "Skipped trace cleanup: could not safely enumerate sessions and trash.";
         summary_lines.push(msg.to_owned());

@@ -276,3 +276,247 @@ async fn protect_old_child_paths_when_a_folder_becomes_a_repo_after_the_turn() -
     assert_eq!(fs::read_to_string(path)?, "agent");
     Ok(())
 }
+
+const DAY: f64 = 86_400.;
+
+fn age(path: &Path) -> Result<()> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x100); // FILE_WRITE_ATTRIBUTES; Git objects are read-only.
+    }
+    options
+        .open(path)?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(32 * 86_400))?;
+    Ok(())
+}
+
+fn pinned(s: &SnapshotManager, oid: &str) -> bool {
+    s.run_git(
+        s.shadow_git.as_ref().unwrap(),
+        &["rev-parse", "--verify", &format!("refs/freehand/{oid}")],
+    )
+    .is_ok()
+}
+
+#[tokio::test]
+async fn bounded_idle_history_keeps_live_fork_and_expired_indices_cannot_reappear() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let file = s.workdir.join("notes");
+    fs::write(&file, "base")?;
+    let first = s.checkpoint("edit")?.unwrap();
+    fs::write(&file, "new")?;
+    s.finish_checkpoint()?;
+    let other = session(&s.workdir, "fork")?;
+    fs::copy(s.snapshots_json_path(), other.snapshots_json_path())?;
+    let mut old = s.load_entries();
+    old[0].time -= 32. * DAY;
+    old[0].end_time = Some(now_f64() - 31. * DAY);
+    s.save_entries(&old)?;
+    assert!(s.load_entries().is_empty());
+    assert!(s.rewind_preview_commit(&first.commit).is_err());
+    let repo = s.shadow_git.as_ref().unwrap();
+    maintenance::maintain(repo, false, now_f64() + 2. * DAY)?;
+    assert!(pinned(&s, &first.commit));
+    other.undo(false)?;
+    assert_eq!(fs::read_to_string(&file)?, "base");
+    let second = s.checkpoint("second")?.unwrap();
+    assert_eq!(s.load_entries().len(), 1);
+    let mut entries = vec![old[0].clone(); 102];
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.label = i.to_string();
+    }
+    entries.push(second);
+    s.save_entries(&entries)?;
+    let saved: Vec<SnapshotEntry> = read_optional_json(&s.snapshots_json_path())?.unwrap();
+    assert_eq!(saved.len(), 100);
+    assert_eq!(s.load_entries()[0].label, "3");
+    assert_eq!(s.load_entries()[99].label, "second");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gc_reclaims_real_unreachable_blobs_without_removing_shared_objects() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let path = s.workdir.join("item");
+    fs::write(&path, "old data")?;
+    let old = s.checkpoint("same")?.unwrap();
+    let repo = s.shadow_git.as_ref().unwrap();
+    let blob =
+        String::from_utf8(s.run_git(repo, &["rev-parse", &format!("{}:item", old.commit)])?)?;
+    for dir in fs::read_dir(repo.join("objects"))? {
+        let dir = dir?;
+        if dir.file_name().len() == 2 {
+            for object in fs::read_dir(dir.path())? {
+                age(&object?.path())?;
+            }
+        }
+    }
+    s.save_entries(&[])?;
+    let other = session(&s.workdir, "second")?;
+    fs::write(&path, "live data")?;
+    let live = other.checkpoint("same")?.unwrap();
+    let later = now_f64() + 2. * DAY;
+    let dry = maintenance::maintain(repo, true, later)?;
+    assert_eq!(dry.changes, 1);
+    assert!(pinned(&s, &old.commit));
+    let report = maintenance::maintain(repo, false, later)?;
+    assert!(report.compacted);
+    assert!(!pinned(&s, &old.commit));
+    assert!(s.run_git(repo, &["cat-file", "-t", blob.trim()]).is_err());
+    assert!(pinned(&other, &live.commit));
+    assert_eq!(
+        other.read_blob(repo, &live.commit, "item").unwrap(),
+        b"live data"
+    );
+    assert_eq!(fs::read_to_string(path)?, "live data");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gc_preserves_trash_and_fails_closed_for_busy_or_corrupt_history() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let before = s.checkpoint("initial")?.unwrap();
+    let repo = s.shadow_git.as_ref().unwrap();
+    let future = now_f64() + 32. * DAY;
+    let guard = s.lock_store()?;
+    assert!(maintenance::maintain(repo, false, future).is_err());
+    drop(guard);
+    crate::session::trash_session("first")?;
+    maintenance::maintain(repo, false, future)?;
+    assert!(pinned(&s, &before.commit));
+    crate::session::restore_trashed_session("first")?;
+    fs::write(s.snapshots_json_path(), "[broken")?;
+    assert!(maintenance::maintain(repo, false, future).is_err());
+    assert!(pinned(&s, &before.commit));
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_undo_backup_survives_maintenance_without_any_session_checkpoints() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let repo = s.shadow_git.as_ref().unwrap();
+    let file = s.workdir.join("file");
+    fs::write(&file, "base")?;
+    s.checkpoint("edit")?;
+    fs::write(&file, "agent")?;
+    s.finish_checkpoint()?;
+    fs::write(&file, "manual")?;
+    s.undo(true)?;
+    assert!(s.load_entries().is_empty());
+    let backup: OverwrittenBackup = read_optional_json(&s.overwritten_backup_path())?.unwrap();
+    maintenance::maintain(repo, false, now_f64() + 32. * DAY)?;
+    assert!(pinned(&s, &backup.before_commit));
+    assert!(pinned(&s, backup.restored_commit.as_deref().unwrap()));
+    s.put_back()?;
+    assert_eq!(fs::read_to_string(file)?, "manual");
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_branch_is_released_only_after_pinning_live_history() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let repo = s.shadow_git.as_ref().unwrap();
+    fs::write(s.workdir.join("note"), "keep")?;
+    let before = s.checkpoint("legacy")?.unwrap();
+    s.run_git(repo, &["update-ref", "HEAD", &before.commit])?;
+    s.run_git(
+        repo,
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/freehand/{}", before.commit),
+        ],
+    )?;
+    s.run_git(repo, &["commit", "--allow-empty", "-qm", "legacy tip"])?;
+    let later = now_f64() + 2. * DAY;
+    let mut invalid = before.clone();
+    invalid.commit = "a".repeat(40);
+    s.save_entries(&[invalid])?;
+    assert!(maintenance::maintain(repo, false, later).is_err());
+    assert!(s.run_git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok());
+    s.save_entries(std::slice::from_ref(&before))?;
+    maintenance::maintain(repo, false, later)?;
+    assert!(s.run_git(repo, &["rev-parse", "--verify", "HEAD"]).is_err());
+    assert!(pinned(&s, &before.commit));
+    assert_eq!(s.read_blob(repo, &before.commit, "note").unwrap(), b"keep");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_gc_dry_run_does_not_change_objects_or_the_project_index() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    git(&s.workdir, &["init", "-q"])?;
+    fs::write(s.workdir.join("file"), "kept")?;
+    git(&s.workdir, &["add", "file"])?;
+    let index = s.workdir.join(".git/index");
+    let expected = fs::read(&index)?;
+    s.checkpoint("initial")?;
+    let repo = s.shadow_git.as_ref().unwrap();
+    let dir = repo.join("objects/ff");
+    fs::create_dir_all(&dir)?;
+    let stale = dir.join("tmp_obj_123456");
+    let new = dir.join("tmp_obj_new123");
+    let other = dir.join("unrelated");
+    for path in [&stale, &new, &other] {
+        fs::write(path, "keep")?;
+    }
+    age(&stale)?;
+    age(&other)?;
+    let dry = crate::stats_gc::run_garbage_collection(7, true);
+    assert_eq!(dry.freed_bytes, 4);
+    assert!(stale.exists() && new.exists() && other.exists());
+    let report = crate::stats_gc::run_garbage_collection(7, false);
+    assert_eq!(report.git_gc_repos, 1, "{:?}", report.summary_lines);
+    assert!(!stale.exists() && new.exists() && other.exists());
+    assert_eq!(fs::read(index)?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_pins_lose_their_index_root_and_old_staging_files_only() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let repo = s.shadow_git.as_ref().unwrap();
+    let first = s.checkpoint("initial")?.unwrap();
+    let second = s.checkpoint("initial")?.unwrap();
+    assert_ne!(first.commit, second.commit);
+    let stage = repo.join("stage-Z1Q21Z");
+    let other = repo.join("stage-unknown");
+    fs::create_dir(&stage)?;
+    fs::create_dir(&other)?;
+    let later = now_f64() + DAY * 32.;
+    maintenance::maintain(repo, true, later)?;
+    assert!(stage.exists() && repo.join("index").exists() && pinned(&s, &first.commit));
+    maintenance::maintain(repo, false, later)?;
+    assert!(!stage.exists() && !repo.join("index").exists());
+    assert!(!pinned(&s, &first.commit) && !pinned(&s, &second.commit));
+    assert!(other.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gc_never_follows_linked_session_metadata_or_manages_a_projects_dot_git() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    git(&s.workdir, &["init", "-q"])?;
+    let cp = s.checkpoint("edit")?.unwrap();
+    let repo = s.shadow_git.as_ref().unwrap();
+    let outside = s.session_dir.join("other");
+    fs::rename(s.snapshots_json_path(), &outside)?;
+    std::os::unix::fs::symlink(&outside, s.snapshots_json_path())?;
+    let later = now_f64() + DAY * 32.;
+    assert!(maintenance::maintain(repo, false, later).is_err());
+    assert!(maintenance::maintain(&s.workdir.join(".git"), false, later).is_err());
+    assert!(pinned(&s, &cp.commit));
+    Ok(())
+}

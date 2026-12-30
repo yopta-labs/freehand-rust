@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod capture;
+pub(crate) mod maintenance;
 #[cfg(test)]
 mod tests;
 pub use capture::disk_free_bytes;
@@ -156,7 +157,9 @@ impl SnapshotManager {
     }
 
     fn try_entries(&self) -> Result<Vec<SnapshotEntry>> {
-        Ok(read_optional_json(&self.snapshots_json_path())?.unwrap_or_default())
+        let mut entries = read_optional_json(&self.snapshots_json_path())?.unwrap_or_default();
+        maintenance::retain(&mut entries, now_f64());
+        Ok(entries)
     }
 
     fn lock_store(&self) -> Result<fs::File> {
@@ -171,7 +174,8 @@ impl SnapshotManager {
     }
 
     pub fn save_entries(&self, entries: &[SnapshotEntry]) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(entries)?;
+        let start = entries.len().saturating_sub(maintenance::MAX_CHECKPOINTS);
+        let bytes = serde_json::to_vec_pretty(&entries[start..])?;
         write_atomic_0600(&self.snapshots_json_path(), &bytes)
     }
 
@@ -250,12 +254,13 @@ impl SnapshotManager {
     }
 
     fn commit_snapshot(&self, shadow: &Path, msg: &str) -> Result<String> {
-        self.run_git(
-            shadow,
-            &["commit", "-q", "--allow-empty", "--no-verify", "-m", msg],
-        )?;
-        let head = self.run_git(shadow, &["rev-parse", "HEAD"])?;
-        Ok(String::from_utf8_lossy(&head).trim().to_string())
+        // A shared HEAD with parent links would retain every other session's expired files forever.
+        let tree = String::from_utf8(self.run_git(shadow, &["write-tree"])?)?;
+        let unique = format!("{} {msg}", uuid::Uuid::new_v4().simple());
+        let raw = self.run_git(shadow, &["commit-tree", tree.trim(), "-m", &unique])?;
+        let id = String::from_utf8(raw)?.trim().to_owned();
+        self.run_git(shadow, &["update-ref", &format!("refs/freehand/{id}"), &id])?;
+        Ok(id)
     }
 
     pub fn checkpoint(&self, label: &str) -> Result<Option<SnapshotEntry>> {
@@ -266,7 +271,7 @@ impl SnapshotManager {
         let mut entries = self.try_entries()?;
         let shadow = self.ensure_repo()?;
         let short_label: String = label.chars().take(200).collect();
-        let before = self.capture(&shadow, &format!("before: {short_label}"), MAX_TURN_BYTES)?;
+        let before = self.capture(&shadow, "before turn", MAX_TURN_BYTES)?;
         let now = now_f64();
         let entry = SnapshotEntry {
             ignored: before.ignored,
@@ -280,6 +285,8 @@ impl SnapshotManager {
         };
         entries.push(entry.clone());
         self.save_entries(&entries)?;
+        drop(_guard);
+        maintenance::schedule(&shadow);
         Ok(Some(entry))
     }
 
@@ -836,8 +843,9 @@ impl SnapshotManager {
             if fs::canonicalize(workdir).ok().as_ref() != Some(&self.workdir) {
                 continue;
             }
-            let others: Vec<SnapshotEntry> =
+            let mut others: Vec<SnapshotEntry> =
                 read_optional_json(&peer.path().join("snapshots.json"))?.unwrap_or_default();
+            maintenance::retain(&mut others, now_f64());
             for other in others {
                 if other.owner != peer.file_name().to_string_lossy() {
                     continue;
@@ -1074,6 +1082,12 @@ fn count_line_deltas(old_bytes: &[u8], new_bytes: &[u8]) -> (usize, usize) {
 }
 
 pub fn store_for_workdir(canon_workdir: &Path) -> PathBuf {
+    freehand_home()
+        .join("snapshots")
+        .join(store_name(canon_workdir))
+}
+
+fn store_name(canon_workdir: &Path) -> String {
     let base_name = canon_workdir
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -1092,9 +1106,7 @@ pub fn store_for_workdir(canon_workdir: &Path) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(canon_workdir.to_string_lossy().as_bytes());
     let hex_hash = hex::encode(hasher.finalize());
-    freehand_home()
-        .join("snapshots")
-        .join(format!("{}-{}", safe_name, &hex_hash[..16]))
+    format!("{}-{}", safe_name, &hex_hash[..16])
 }
 
 fn project_git_common_dir(workdir: &Path) -> Result<PathBuf> {
