@@ -146,19 +146,23 @@ pub fn effective_compaction_threshold(
 
 /// Detects HTTP / provider context-length-exceeded errors eligible for last-resort overflow compaction.
 pub fn is_context_overflow_error(err: &ProviderError) -> bool {
-    let (status, body) = match err {
-        ProviderError::Http { status, body, .. } => (*status, body.as_str()),
-        ProviderError::TranscriptRejected { status, body } => (*status, body.as_str()),
-        _ => return false,
-    };
-    let lower = body.to_lowercase();
+    match err {
+        ProviderError::Http { body, .. } | ProviderError::TranscriptRejected { body, .. } => {
+            context_overflow_message(&body.to_lowercase())
+        }
+        _ => false,
+    }
+}
+
+// A gateway may enforce a byte limit (413) unrelated to the model's token budget.
+pub(crate) fn context_overflow_message(lower: &str) -> bool {
     if lower.contains("rate limit")
         || lower.contains("too many requests")
         || lower.contains("throttl")
     {
         return false;
     }
-    if status == 413 || lower.contains("context_length_exceeded") {
+    if lower.contains("context_length_exceeded") {
         return true;
     }
     const OVERFLOW_PATTERNS: &[&str] = &[

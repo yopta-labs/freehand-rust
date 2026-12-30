@@ -65,6 +65,8 @@ pub enum ProviderError {
         body: String,
         retryable: bool,
     },
+    #[error("Invalid provider response: {0}")]
+    InvalidResponse(String),
     #[error("transport error: {0}")]
     Transport(String),
 }
@@ -472,6 +474,13 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
         return ProviderError::InvalidPrompt { status, body };
     }
     let lower = body.to_lowercase();
+    if crate::compaction::context_overflow_message(&lower) {
+        return ProviderError::Http {
+            status,
+            body,
+            retryable: false,
+        };
+    }
     // An unsupported model/parameter is not a reason to discard an edited history.
     let input_error = matches!(status, 400 | 422)
         && ([
@@ -490,13 +499,7 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
                     .iter()
                     .any(|e| matches!(e["param"].as_str(), Some("input" | "messages")))
             }));
-    if tool_pair_error(&lower)
-        || (input_error
-            && !lower.contains("context_length_exceeded")
-            && !lower.contains("maximum context length")
-            && !lower.contains("prompt is too long")
-            && !lower.contains("context window exceed"))
-    {
+    if tool_pair_error(&lower) || input_error {
         return ProviderError::TranscriptRejected { status, body };
     }
     let retryable = matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
@@ -571,35 +574,62 @@ pub(crate) fn build_openai_responses_payload(
     RequestBody::new(payload, "input", clean_input)
 }
 
+// A done item is not permission to run it: the enclosing response can still be incomplete.
+pub(crate) fn check_response_end(kind: &str, response: &Value) -> Result<(), ProviderError> {
+    if kind == "response.completed"
+        && matches!(response["status"].as_str(), None | Some("completed"))
+    {
+        return Ok(());
+    }
+    let reason = response["incomplete_details"]["reason"]
+        .as_str()
+        .unwrap_or("unknown reason");
+    if crate::compaction::context_overflow_message(&reason.to_lowercase()) {
+        return Err(classify_http_error(400, reason.to_owned()));
+    }
+    Err(ProviderError::InvalidResponse(format!(
+        "incomplete response ({reason})"
+    )))
+}
+
 pub(crate) fn finalize_openai_responses_items(
     items: Vec<Value>,
     mut assistant_text: String,
     reasoning_text: String,
     usage: TokenUsage,
-    completed_tx: Option<&mpsc::UnboundedSender<StreamDelta>>,
-) -> ProviderTurnOutput {
+    completed_tx: &mpsc::UnboundedSender<StreamDelta>,
+) -> Result<ProviderTurnOutput, ProviderError> {
+    let mut calls = std::collections::HashMap::new();
     let mut new_items = Vec::new();
     let mut tool_calls = Vec::new();
     let mut message_text = String::new();
-    for item in items {
+    for mut item in items {
         let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
         if item_type == "function_call" {
-            let call_id = item
-                .get("call_id")
-                .or_else(|| item.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("call_0")
-                .to_string();
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("bash")
-                .to_string();
-            let arguments = item
-                .get("arguments")
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}")
-                .to_string();
+            if !matches!(item["status"].as_str(), None | Some("completed")) {
+                return Err(ProviderError::InvalidResponse(
+                    "incomplete function call".into(),
+                ));
+            }
+            let call_id = item["call_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| item["id"].as_str().filter(|s| !s.is_empty()))
+                .ok_or_else(|| ProviderError::InvalidResponse("missing call_id".into()))?
+                .to_owned();
+            let name = item["name"].as_str().unwrap_or_default().to_owned();
+            let arguments = item["arguments"].as_str().unwrap_or("{}").to_owned();
+            if let Some(&idx) = calls.get(&call_id) {
+                let prev: &ToolCallRequest = &tool_calls[idx];
+                if prev.name != name || prev.arguments != arguments {
+                    return Err(ProviderError::InvalidResponse(
+                        "conflicting calls with the same call_id".into(),
+                    ));
+                }
+                continue;
+            }
+            item["call_id"] = json!(call_id);
+            calls.insert(call_id.clone(), tool_calls.len());
             tool_calls.push(ToolCallRequest {
                 call_id,
                 name,
@@ -622,9 +652,7 @@ pub(crate) fn finalize_openai_responses_items(
     if !message_text.is_empty() {
         // A Responses gateway may send the entire answer in response.completed, without text deltas.
         if assistant_text.is_empty() {
-            if let Some(tx) = completed_tx {
-                let _ = tx.send(StreamDelta::Text(message_text.clone()));
-            }
+            let _ = completed_tx.send(StreamDelta::Text(message_text.clone()));
         }
         assistant_text = message_text;
     } else if !assistant_text.is_empty() {
@@ -635,13 +663,13 @@ pub(crate) fn finalize_openai_responses_items(
         }));
     }
 
-    ProviderTurnOutput {
+    Ok(ProviderTurnOutput {
         new_transcript_items: new_items,
         assistant_text,
         reasoning_text,
         tool_calls,
         usage,
-    }
+    })
 }
 
 pub(crate) async fn parse_openai_responses_sse_response(
@@ -653,7 +681,6 @@ pub(crate) async fn parse_openai_responses_sse_response(
     let mut assistant_text = String::new();
     let mut reasoning_text = String::new();
     let mut usage = TokenUsage::default();
-    let completed;
 
     let mut sse = SseLineParser::default();
     let mut resp = resp;
@@ -709,8 +736,7 @@ pub(crate) async fn parse_openai_responses_sse_response(
                     let _ = delta_tx.send(StreamDelta::BlockEnd);
                 }
                 "response.completed" | "response.incomplete" => {
-                    completed =
-                        ev_type == "response.completed" && ev["response"]["status"] != "incomplete";
+                    check_response_end(ev_type, &ev["response"])?;
                     if let Some(resp_obj) = ev.get("response") {
                         if items_by_idx.is_empty() {
                             if let Some(arr) = resp_obj.get("output").and_then(|o| o.as_array()) {
@@ -739,13 +765,13 @@ pub(crate) async fn parse_openai_responses_sse_response(
         }
     }
 
-    Ok(finalize_openai_responses_items(
+    finalize_openai_responses_items(
         items_by_idx.into_values().collect(),
         assistant_text,
         reasoning_text,
         usage,
-        completed.then_some(delta_tx),
-    ))
+        delta_tx,
+    )
 }
 
 fn http_responses_url(api_base: &str) -> String {
@@ -827,22 +853,76 @@ pub(crate) fn build_openai_chat_payload(
     RequestBody::new(payload, "messages", messages)
 }
 
+#[derive(Default)]
+struct ChatCall {
+    index: Option<u64>,
+    id: String,
+    name: String,
+    arguments: String,
+    extra: serde_json::Map<String, Value>,
+}
+
+// Compatibility gateways may reuse index 0 for each call or omit it altogether.
+// A fragment must belong to exactly one unfinished call. Never guess based on position.
+fn chat_fragment<'a>(
+    calls: &'a mut Vec<ChatCall>,
+    tc: &Value,
+) -> Result<&'a mut ChatCall, ProviderError> {
+    let index = tc["index"]
+        .as_u64()
+        .or_else(|| tc["index"].as_str()?.parse().ok());
+    let id = tc["id"].as_str().unwrap_or_default();
+    let named = tc["function"]["name"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    let mut slot = calls.iter().position(|c| !id.is_empty() && c.id == id);
+    if slot.is_none() {
+        let mut candidates = calls.iter().enumerate().filter(|(_, c)| {
+            (index.is_none() || c.index == index) && (id.is_empty() || (c.id.is_empty() && !named))
+        });
+        if let Some((pos, c)) = candidates.next() {
+            if !named && candidates.clone().next().is_none() {
+                slot = Some(pos);
+            } else {
+                for (n, candidate) in std::iter::once((pos, c)).chain(candidates) {
+                    if serde_json::from_str::<serde::de::IgnoredAny>(&candidate.arguments).is_err()
+                        && slot.replace(n).is_some()
+                    {
+                        return Err(ProviderError::InvalidResponse(
+                            "ambiguous tool-call continuation".into(),
+                        ));
+                    }
+                }
+                if slot.is_none() && !named {
+                    return Err(ProviderError::InvalidResponse(
+                        "unmatched tool-call continuation".into(),
+                    ));
+                }
+            }
+        }
+    }
+    let pos = slot.unwrap_or_else(|| {
+        calls.push(ChatCall {
+            index,
+            ..Default::default()
+        });
+        calls.len() - 1
+    });
+    let call = &mut calls[pos];
+    if !id.is_empty() {
+        call.id = id.to_owned();
+    }
+    Ok(call)
+}
+
 pub(crate) async fn parse_openai_chat_sse_response(
     resp: reqwest::Response,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    #[derive(Default)]
-    struct PartialCall {
-        id: String,
-        name: String,
-        arguments: String,
-        extra: serde_json::Map<String, Value>,
-    }
-
     let mut assistant_text = String::new();
     let mut reasoning_text = String::new();
-    let mut calls_by_idx: BTreeMap<usize, PartialCall> = BTreeMap::new();
+    let mut calls = Vec::new();
     let mut usage = TokenUsage::default();
     let mut sse = SseLineParser::default();
     let mut resp = resp;
@@ -888,6 +968,14 @@ pub(crate) async fn parse_openai_chat_sse_response(
             else {
                 continue;
             };
+            if matches!(
+                choice["finish_reason"].as_str(),
+                Some("length" | "content_filter")
+            ) {
+                return Err(ProviderError::InvalidResponse(
+                    "truncated chat response".into(),
+                ));
+            }
             finished |= !choice["finish_reason"].is_null();
             let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
                 continue;
@@ -909,17 +997,8 @@ pub(crate) async fn parse_openai_chat_sse_response(
                 }
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                for (pos, tc) in tcs.iter().enumerate() {
-                    let idx = tc
-                        .get("index")
-                        .and_then(|i| i.as_u64())
-                        .unwrap_or(pos as u64) as usize;
-                    let entry = calls_by_idx.entry(idx).or_default();
-                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                        if !id.is_empty() {
-                            entry.id = id.to_string();
-                        }
-                    }
+                for tc in tcs {
+                    let entry = chat_fragment(&mut calls, tc)?;
                     if let Some(fields) = tc.as_object() {
                         for (k, v) in fields {
                             if !matches!(k.as_str(), "index" | "id" | "function" | "type")
@@ -950,9 +1029,10 @@ pub(crate) async fn parse_openai_chat_sse_response(
 
     let mut tool_calls = Vec::new();
     let mut wire_tool_calls = Vec::new();
-    for (idx, pc) in calls_by_idx {
+    calls.sort_by_key(|c| c.index.unwrap_or(u64::MAX));
+    for pc in calls {
         let call_id = if pc.id.is_empty() {
-            format!("call_{idx}")
+            format!("call_{}", uuid::Uuid::new_v4().simple())
         } else {
             pc.id
         };
@@ -1200,6 +1280,15 @@ impl AnthStreamAccumulator {
             }
             "message_stop" => self.finished = true,
             "message_delta" => {
+                if matches!(
+                    ev["delta"]["stop_reason"].as_str(),
+                    Some("max_tokens" | "model_context_window_exceeded")
+                ) {
+                    return Err(classify_http_error(
+                        400,
+                        ev["delta"]["stop_reason"].to_string(),
+                    ));
+                }
                 self.finished |= ev["delta"]["stop_reason"].is_string();
                 if let Some(u) = ev.get("usage") {
                     if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
@@ -1492,6 +1581,106 @@ mod tests {
 
     fn sse(body: &str) -> reqwest::Response {
         response("text/event-stream", body)
+    }
+
+    #[tokio::test]
+    async fn responses_call_identity_is_not_the_output_index() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let call = json!({"type":"function_call","call_id":"a","name":"bash","arguments":"{}"});
+        let mut other = call.clone();
+        other["call_id"] = json!("b");
+        let output = json!([call, call, other]);
+        let body = json!({"type":"response.completed","response":{"output":output}});
+        let out = parse_openai_responses_sse_response(
+            sse(&format!("data: {body}\n\n")),
+            &tx,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.new_transcript_items, vec![call, other]);
+    }
+
+    #[tokio::test]
+    async fn incomplete_terminal_discards_even_previously_done_calls() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let call = json!({"type":"function_call","call_id":"a","name":"bash","arguments":"{}"});
+        let done = json!({"type":"response.output_item.done","item":call});
+        let terminal = json!({"status":"incomplete","output":[call],
+            "incomplete_details":{"reason":"model_context_window_exceeded"}});
+        let event = json!({"type":"response.incomplete","response":terminal});
+        for resp in [
+            sse(&format!("data: {done}\n\ndata: {event}\n\n")),
+            response("application/json", &terminal.to_string()),
+        ] {
+            let err = parse_openai_responses_sse_response(resp, &tx, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(crate::compaction::is_context_overflow_error(&err));
+        }
+    }
+
+    #[test]
+    fn context_errors_need_an_explicit_signal_not_a_transport_status() {
+        use crate::compaction::is_context_overflow_error;
+        assert!(!is_context_overflow_error(&classify_http_error(
+            413,
+            "body too large".into()
+        )));
+        for code in [413, 500, 503] {
+            let err = classify_http_error(code, "context_length_exceeded".into());
+            assert!(is_context_overflow_error(&err));
+            assert!(matches!(
+                err,
+                ProviderError::Http {
+                    retryable: false,
+                    ..
+                }
+            ));
+        }
+    }
+
+    async fn chat_tool_stream(calls: Vec<Value>) -> Result<ProviderTurnOutput, ProviderError> {
+        let mut body = String::new();
+        for call in calls {
+            let chunk = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        parse_openai_chat_sse_response(
+            sse(&body),
+            &mpsc::unbounded_channel().0,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn chat_reused_and_missing_indices_do_not_mix_arguments() {
+        for idx in [json!(0), Value::Null] {
+            let a = json!({"index":idx,"id":"a","function":{"name":"bash","arguments":"{"}});
+            let b = json!({"index":idx,"id":"b","function":{"name":"bash","arguments":"{"}});
+            let tail = json!({"index":idx,"function":{"arguments":"}"}});
+            assert!(chat_tool_stream(vec![a.clone(), b.clone(), tail.clone()])
+                .await
+                .is_err());
+            let out = chat_tool_stream(vec![
+                a,
+                b,
+                json!({"id":"b","function":{"arguments":"\"x\":1}"}}),
+                tail,
+            ])
+            .await
+            .unwrap();
+            assert_eq!(out.tool_calls.len(), 2);
+            assert_eq!(out.tool_calls[0].arguments, "{}");
+            assert_eq!(out.tool_calls[1].arguments, "{\"x\":1}");
+        }
+        let c = json!({"function":{"name":"bash","arguments":"{}"}});
+        let out = chat_tool_stream(vec![c.clone(), c]).await.unwrap();
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_ne!(out.tool_calls[0].call_id, out.tool_calls[1].call_id);
     }
 
     #[tokio::test]

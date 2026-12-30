@@ -244,7 +244,6 @@ pub(crate) async fn send_openai_responses_ws(
     let mut reasoning_text = String::new();
     let mut total_usage = TokenUsage::default();
     let mut streaming = true;
-    let mut completed = false;
 
     loop {
         tokio::select! {
@@ -363,7 +362,9 @@ pub(crate) async fn send_openai_responses_ws(
                                 let _ = delta_tx.send(StreamDelta::BlockEnd);
                             }
                             "response.completed" | "response.incomplete" => {
-                                completed = ev_type == "response.completed" && ev["response"]["status"] != "incomplete";
+                                if let Err(err) = crate::providers::check_response_end(ev_type, &ev["response"]) {
+                                    return WsConnectAttempt::Fatal(err);
+                                }
                                 if let Some(resp_obj) = ev.get("response") {
                                     if current_items_by_idx.is_empty() {
                                         if let Some(arr) = resp_obj.get("output").and_then(|o| o.as_array()) {
@@ -426,12 +427,14 @@ pub(crate) async fn send_openai_responses_ws(
         _ => {}
     }
     let _ = ws_stream.close(None).await;
-    let out = finalize_openai_responses_items(
+    match finalize_openai_responses_items(
         chained_output_items,
         assistant_text,
         reasoning_text,
         total_usage,
-        completed.then_some(delta_tx),
-    );
-    WsConnectAttempt::Success(out)
+        delta_tx,
+    ) {
+        Ok(out) => WsConnectAttempt::Success(out),
+        Err(err) => WsConnectAttempt::Fatal(err),
+    }
 }
