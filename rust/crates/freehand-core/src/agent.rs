@@ -826,19 +826,14 @@ impl Agent {
 
         let cred = resolve_credential(&self.session.config).await?;
         let mut summary_parts: Vec<String> = Vec::new();
-        let mut tasks: Vec<(&[Value], &str, bool)> = Vec::new();
-        if !prepared.history.is_empty() {
-            tasks.push((&prepared.history, &prepared.previous_summary, false));
-        }
-        if !prepared.split_prefix.is_empty() {
-            tasks.push((&prepared.split_prefix, "", true));
-        }
-        if tasks.is_empty() {
-            return Ok(None);
-        }
-
-        let mut ws_off = true; // Summarization uses tool-free single-turn HTTP SSE
-        for (slice, prev, is_split) in tasks {
+        let mut ws_off = true;
+        let mut previous = prepared.previous_summary.as_str();
+        for (slice, is_split) in [(&prepared.history, false), (&prepared.split_prefix, true)] {
+            if slice.is_empty() {
+                continue;
+            }
+            // A long single turn may have a split prefix but no preceding complete turns.
+            let prev = std::mem::take(&mut previous);
             let prompt_text = build_summary_prompt(slice, prev, is_split);
             let mut tmp_tm = TranscriptManager::load_or_init(&self.session.dir)?;
             tmp_tm.items.clear();
@@ -867,9 +862,14 @@ impl Agent {
             self.apply_usage(&out.usage, cred.is_chatgpt_plan);
             self.session.meta.last_context_tokens = saved_last_ctx;
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
-            if !out.assistant_text.trim().is_empty() {
-                summary_parts.push(out.assistant_text.trim().to_string());
+            // The archive and replacement cover both slices. Never commit half a checkpoint.
+            if out.assistant_text.trim().is_empty()
+                || !out.tool_calls.is_empty()
+                || cancel.is_cancelled()
+            {
+                return Ok(None);
             }
+            summary_parts.push(out.assistant_text.trim().to_string());
         }
 
         let summary = summary_parts.join("\n\n");

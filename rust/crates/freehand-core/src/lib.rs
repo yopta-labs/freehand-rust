@@ -1020,6 +1020,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_compaction_keeps_previous_context_and_requires_both_parts() -> anyhow::Result<()>
+    {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("profile"));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}/v1", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for answer in ["new summary", "first half", "   "] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                requests.push(read_full_http_request(&mut sock).await);
+                let msg = json!({"role":"assistant","type":"message","content":[{"text":answer}]});
+                let event = json!({"type":"response.completed","response":{"output":[msg]}});
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                    Connection: close\r\n\r\ndata: {event}\n\n"
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let session = SessionHandle::create(CreateSessionOpts {
+            cwd: Some(tmp.path().to_owned()),
+            provider: Some("openai-responses".into()),
+            model: Some("gpt-4.1".into()),
+            api_base: Some(base),
+            ..Default::default()
+        })?;
+        let mut agent = Agent::new(session)?;
+        let user = json!({"role":"user","content":"current request"});
+        let assistant = json!({"role":"assistant","content":"recent text"});
+        agent.transcript.items = crate::compaction::build_compacted_transcript_items(
+            "openai-responses",
+            "preserve-checkpoint",
+            &[user.clone(), assistant.clone()],
+        );
+        agent.transcript.save(true)?;
+        assert!(agent
+            .compact_now(None, CancellationToken::new())
+            .await?
+            .is_some());
+        agent.transcript.items = vec![user.clone(), assistant.clone(), user, assistant];
+        agent.transcript.save(true)?;
+        let path = agent.session.dir.join("transcript.json");
+        let before = fs::read(&path)?;
+        let original = agent.transcript.items.clone();
+        assert!(agent
+            .compact_now(None, CancellationToken::new())
+            .await?
+            .is_none());
+        assert_eq!(agent.transcript.items, original);
+        assert_eq!(fs::read(path)?, before);
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), server).await??;
+        assert!(requests[0].contains("preserve-checkpoint"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_hooks_pre_bash_veto_and_calltrace_verify_and_compaction_and_export() {
         let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
