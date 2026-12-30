@@ -665,7 +665,7 @@ async fn parse_bedrock_eventstream_anthropic(
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let mut buf: Vec<u8> = Vec::new();
-    let mut synthetic_sse: Vec<u8> = Vec::new();
+    let mut acc = crate::providers::AnthStreamAccumulator::default();
     let mut stream = resp.bytes_stream();
     let timer = tokio::time::sleep(idle * KEEPALIVE_GRACE);
     tokio::pin!(timer);
@@ -700,15 +700,20 @@ async fn parse_bedrock_eventstream_anthropic(
             {
                 if let Some(b64) = wrapper.get("bytes").and_then(|v| v.as_str()) {
                     if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        if crate::providers::is_ping(&decoded) {
+                        // Feed each frame immediately; buffering until EOF hides streaming and inflates TTFT.
+                        let Ok(event) = serde_json::from_slice::<Value>(&decoded) else {
+                            continue;
+                        };
+                        if event["type"] == "ping" {
                             continue;
                         }
                         timer
                             .as_mut()
                             .reset(tokio::time::Instant::now() + idle * KEEPALIVE_GRACE);
-                        synthetic_sse.extend_from_slice(b"data: ");
-                        synthetic_sse.extend_from_slice(&decoded);
-                        synthetic_sse.extend_from_slice(b"\n\n");
+                        acc.feed_event(&event, delta_tx)?;
+                        if event["type"] == "message_stop" {
+                            return acc.finish();
+                        }
                     }
                 } else if let Some(msg) = wrapper.get("message").and_then(|v| v.as_str()) {
                     return Err(ProviderError::Http {
@@ -723,7 +728,7 @@ async fn parse_bedrock_eventstream_anthropic(
         }
     }
 
-    crate::providers::parse_anthropic_sse_bytes(&synthetic_sse, delta_tx)
+    acc.finish()
 }
 
 // =========================================================================
@@ -1227,4 +1232,68 @@ pub(crate) async fn send_vertex_claude(
     let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
     parse_anthropic_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timings;
+    use futures_util::stream;
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::http::Response;
+
+    fn frame(event: Value) -> Vec<u8> {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(event.to_string());
+        let payload = json!({"bytes": encoded}).to_string();
+        let mut frame = (16 + payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend([0; 8]);
+        frame.extend(payload.as_bytes());
+        frame.extend([0; 4]);
+        frame
+    }
+
+    #[tokio::test]
+    async fn bedrock_emits_deltas_before_the_next_frame_and_measures_ttft() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut body = frame(json!({"type":"message_start", "message":{"usage":{
+            "input_tokens":3, "cache_read_input_tokens":8, "cache_creation_input_tokens":1
+        }}}));
+        body.extend(frame(
+            json!({"type":"content_block_start", "content_block":{"type":"text"}}),
+        ));
+        body.extend(frame(
+            json!({"type":"content_block_delta", "delta":{"type":"text_delta","text":"hi"}}),
+        ));
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let tail = body.split_off(body.len() - 6);
+        let chunks = stream::iter([Ok::<_, std::io::Error>(body), Ok(tail)])
+            .chain(stream::once(async move {
+                wait.await.unwrap();
+                Ok(frame(json!({"type":"message_stop"})))
+            }))
+            .chain(stream::pending());
+        let response = Response::new(reqwest::Body::wrap_stream(chunks)).into();
+        let cancel = CancellationToken::new();
+        let result = timings::scoped(async {
+            timings::begin(false);
+            timings::dispatch();
+            let read =
+                parse_bedrock_eventstream_anthropic(response, Duration::from_secs(2), &tx, &cancel);
+            let unblock = async {
+                assert!(matches!(rx.recv().await, Some(StreamDelta::Text(t)) if t == "hi"));
+                resume.send(()).unwrap();
+            };
+            let (out, ()) = tokio::join!(read, unblock);
+            let out = out.unwrap();
+            assert_eq!(out.assistant_text, "hi");
+            timings::finish(Some(&out.usage));
+            timings::take()
+        });
+        let turn = tokio::time::timeout(Duration::from_secs(3), result)
+            .await
+            .unwrap();
+        assert!(turn.requests[0].ttft_us.is_some());
+        assert_eq!(turn.requests[0].cached_tokens, Some(8));
+        assert_eq!(turn.requests[0].input_tokens, 12);
+    }
 }

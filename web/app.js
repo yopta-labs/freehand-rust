@@ -856,8 +856,19 @@ function paceFrame(now) {
   if (more) pace(); else pacedAt = 0;
 }
 
+// Keep only settled blocks for recycling streamed turns. Reuse the assembled text and the final tool
+// result, never retain a delta sequence, a state snapshot or a discarded attempt. More complex edits
+// (including interleaved user messages) stay mounted until we have the authoritative journal on reload.
+const JOURNAL_ONLY = new Set(["retry", "transport_fallback", "context_edit", "compaction_start", "compaction",
+  "interrupt", "finish", "returned", "shared", "shell", "snapshot_warning", "turn_resume"]);
+
+function rememberBlock(block) {
+  view.recording?.events.push({ ...block, at: view.clock / 1000 });
+}
+
 function closeBlocks(now = false) {
   if (view.text) {
+    rememberBlock({ type: "assistant", text: view.text.raw });
     view.text.node.dataset.raw = view.text.raw;       // its copy button has it all while the rest flows in
     closePaced(view.text, now);
   }
@@ -1151,7 +1162,7 @@ function settle(change) {
 }
 
 // *end*: when the turn's last event happened.
-function foldTurn(end = view.clock) {
+function foldTurn(end = view.clock, stats = null) {
   const root = view.replayRoot || log;
   const stick = nearBottom();
   let anchor, top;
@@ -1181,6 +1192,7 @@ function foldTurn(end = view.clock) {
     .find((x) => x.parentNode === root && x.matches(".say:not(.think)"));
   if (answer && !answer.querySelector(".foot")) {
     answerFoot(answer, Number(start.dataset.n), finished);
+    if (stats) answer.querySelector(":scope > .foot").append(stats);
     // what the turn changed is part of its answer: above the answer's copy and time, not under them
     const changed = answer.nextElementSibling;
     if (changed?.matches(".note") && changed.querySelector(":scope > .chip.files")) {
@@ -1714,6 +1726,73 @@ function clockTime(ms) {
     : d.toLocaleString([], { month: "short", day: "numeric", ...options });
 }
 
+function durationLabel(us) {
+  if (!Number.isFinite(us)) return "—";
+  const ru = document.documentElement.lang === "ru", ms = ru ? "мс" : "ms";
+  if (us > 0 && us < 1000) return `<1 ${ms}`;
+  if (us < 1000000) return `${Math.round(us / 1000)} ${ms}`;
+  return `${(us / 1000000).toFixed(2)} ${ru ? "с" : "s"}`;
+}
+
+function timingButton({ requests, tools, tools_us: toolTime }, total) {
+  const button = el("button", "act timing", durationLabel(total));
+  button.type = "button";
+  button.title = "Turn performance";
+  button.setAttribute("aria-label", button.title);
+  button.addEventListener("click", () => openDialog((box, done) => {
+    box.setAttribute("aria-label", "Turn performance");
+    const title = el("h2", "", "Turn performance");
+    title.append(el("span", "", durationLabel(total)));
+    const stack = el("div", "time-bar"), legend = el("dl", "breakdown");
+    const sum = (field) => requests.reduce((n, item) => n + item[field], 0);
+    const prep = sum("prepare_us"), provider = sum("provider_us");
+    for (const [label, value, color] of [
+      ["Request preparation", prep, "--accent"], ["Provider round trips", provider, "--violet"],
+      ["Tool execution", toolTime, "--ok"], ["Other and backoff", Math.max(0, total - prep - provider - toolTime),
+        "--faint"],
+    ]) {
+      const segment = el("span"), key = el("dt", "", label);
+      key.style.setProperty("--key", `var(${color})`);
+      if (label === "Tool execution") key.append(el("span", "", ` × ${tools}`));
+      segment.style.background = `var(${color})`;
+      segment.style.flexGrow = value;
+      stack.append(segment);
+      legend.append(key, el("dd", "", durationLabel(value)));
+    }
+    box.append(title, stack, legend);
+    const note = el("p", "hint");
+    note.append(el("span", "", "TTFT runs from dispatch to the first text, reasoning or tool argument delta."), " ",
+      el("span", "", "Headers and TTFT overlap. Provider time includes network and generation. — means unavailable."));
+    box.append(note);
+    const list = el("div", "time-list");
+    const count = (n) => n.toLocaleString(document.documentElement.lang || "en");
+    requests.forEach((req, i) => {
+      const row = el("section", "request-time");
+      const head = el("h3", "", `#${i + 1} · ${req.ws ? "WebSocket" : "HTTP"}`);
+      if (req.compaction) head.append(el("small", "", "Compaction"));
+      if (!req.ok) head.append(el("small", "failed", "Failed"));
+      const grid = el("dl");
+      const metric = (key, value) => grid.append(el("dt", "", key), el("dd", "", value));
+      metric("Request preparation", durationLabel(req.prepare_us));
+      metric("Provider time", durationLabel(req.provider_us));
+      metric(req.ws ? "WS handshake" : "HTTP headers", durationLabel(req.headers_us));
+      metric("First token (TTFT)", durationLabel(req.ttft_us));
+      if (req.ttft_us != null) metric("After first token", durationLabel(req.provider_us - req.ttft_us));
+      const { input_tokens: input, output_tokens: output, cached_tokens: cached } = req;
+      if (input || output) metric("Input / output", `${count(input)} / ${count(output)}`);
+      const rate = input > 0 && Number.isFinite(cached) ? (100 * cached / input).toFixed(2) : null;
+      metric("Cache hit rate", rate == null ? "—" : `${count(cached)} / ${count(input)} · ${rate}%`);
+      row.append(head, grid);
+      list.append(row);
+    });
+    const actions = el("div", "row"), close = el("button", "btn ink", "Close");
+    close.addEventListener("click", () => done(null));
+    actions.append(close);
+    box.append(list, actions);
+  }, "turn-performance"));
+  return button;
+}
+
 // Under a turn's answer: copy it, branch the conversation from here into a new chat, and when the turn ended.
 function answerFoot(node, n, ended) {
   node.classList.add("final");
@@ -1772,6 +1851,7 @@ function show(ev) {
     syncLatest();
   }
   if (view.retry && CALL_THROUGH.has(ev.type)) { view.retry = null; drawRetry(); }
+  if (ev.type === "user" || JOURNAL_ONLY.has(ev.type)) view.recording = null;
   showEvent(ev);
   const busy = atWork(view.state);
   if ((ev.type === "user" || ev.type === "model_call") && (busy || ev.type === "model_call")) ensureLive();
@@ -1831,6 +1911,11 @@ function showEvent(ev) {
         if (reply) reply.before(mine);
       }
       mine.dataset.at = view.clock;
+      if (!view.replaying && !ev.queued) {
+        const { type, text, n, pictures, images, pics } = ev;
+        view.recording = { mine, events: [{ type, text, n, pictures, images, pics, at: view.clock / 1000 }] };
+        scheduleWindow();
+      }
       if (!view.replaying) {                          // just sent: it settles into place; history is simply there
         mine.classList.add("fresh");
         setTimeout(() => mine.classList.remove("fresh"), 400);
@@ -1927,6 +2012,7 @@ function showEvent(ev) {
     case "assistant":
       closeBlocks();
       endGroup();
+      rememberBlock({ type: "assistant", text: ev.text, cut: ev.cut });
       add(sayNode(ev.text, ev.cut ? "say cut" : "say"));
       break;
     case "reasoning":
@@ -1945,6 +2031,7 @@ function showEvent(ev) {
       view.callNodes = new Set();
       closeBlocks();
       view.tool = addTool(ev.name, ev.args);
+      if (view.recording) view.recording.tool = { type: "tool", name: ev.name, args: ev.args };
       // Fast commands finish before the next status tick; keep their purpose through the following model call.
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       working(toolDescription(ev.args) || "working");
@@ -1966,6 +2053,11 @@ function showEvent(ev) {
       }
       break;
     case "tool_end":
+      if (view.recording?.tool) {
+        const { output, output_ref, ok, status } = ev;
+        rememberBlock({ ...view.recording.tool, output, output_ref, ok, status });
+        view.recording.tool = null;
+      }
       if (view.tool) endTool(view.tool, ev);
       view.tool = null;
       working("thinking");
@@ -2019,6 +2111,7 @@ function showEvent(ev) {
     case "changes":
       closeBlocks();
       endGroup();
+      rememberBlock({ type: ev.type, files: ev.files, commit: ev.commit, to: ev.to });
       add(el("div", "note")).append(filesChip(ev));
       if (!view.replaying) refreshChangedSoon();      // idle normally follows and refreshes immediately
       break;
@@ -2084,7 +2177,18 @@ function showEvent(ev) {
         });
       }
       if (!view.replaying) syncOutbox();
-      settle(foldTurn);
+      const stats = Array.isArray(ev.timings?.requests) && ev.timings.requests.length
+        ? timingButton(ev.timings, ev.elapsed_s * 1000000) : null;
+      settle(() => foldTurn(view.clock, stats));
+      if (good && view.recording && !view.recording.tool) {
+        const { mine, events } = view.recording;
+        const { type, status, timings, elapsed_s } = ev;
+        rememberBlock({ type, status, timings, elapsed_s });
+        mine.events = events;
+        view.historyChars = (view.historyChars || 0) + renderSize(events);
+        scheduleWindow();
+      }
+      view.recording = null;
       view.workDescription = "";
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
@@ -2096,6 +2200,9 @@ function showEvent(ev) {
           again.addEventListener("click", () => tryAgain(ev.retry_id));
           receipt.append(again);
         }
+        if (stats && !stats.parentNode) receipt.append(stats);
+      } else if (stats && !stats.parentNode) {
+        add(el("div", "note")).append(stats);
       }
       if (ev.not_sent && ev.not_sent.length) {
         const back = !view.replaying && ev.give_back && ev.give_back.length;
@@ -2162,7 +2269,29 @@ function withLinks(node, text) {
 // A virtual row retains data, not a detached DOM tree. The last turn is always live:
 // streaming, retry and draft controls must never point into a recycled fragment.
 const TURN_ROWS = ":scope > .you:not(.queued), :scope > .virtual-turn";
-const WINDOW_TURNS = 96;
+const WINDOW_TURNS = 96, WINDOW_CHARS = 48 * 1024;
+// Count source text, not journal size: in particular the summary repeats the answer, and deferred
+// command results, reasoning and inline image data do not create Markdown nodes.
+const renderSize = items => items.reduce((sum, ev) => sum + renderChars(ev), 0);
+function renderChars(ev) {
+  if (ev.type === "assistant" || ev.type === "user") return ev.text?.length || 0;
+  if (ev.type === "tool" || ev.type === "shell") return ev.output?.length || 0;
+  return 0;
+}
+
+// Keep the initial render small too. A single fenced reply can expand to thousands of highlight spans.
+function visibleTail(items, turns) {
+  if (!turns.length || !$('findbar').hidden) return 0;
+  if (turns.length <= WINDOW_TURNS && view.historyChars <= WINDOW_CHARS) return 0;
+  let chars = 0, start = turns.length - 1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    chars += renderChars(items[i]);
+    if (chars > WINDOW_CHARS / 3 || start <= turns.length - 24) break;
+    if (i === turns[start - 1]) start--;
+  }
+  return start;
+}
+
 let windowFrame = 0;
 function turnSpacer(events, height) {
   const node = el("div", "virtual-turn");
@@ -2183,9 +2312,10 @@ function scheduleWindow() {
   if (windowFrame) return;
   windowFrame = requestAnimationFrame(() => {
     windowFrame = 0;
-    if (!$('findbar').hidden || log.childElementCount < WINDOW_TURNS) return;
+    const heavy = view.historyChars > WINDOW_CHARS;
+    if (!$('findbar').hidden || (!heavy && log.childElementCount < WINDOW_TURNS)) return;
     const rows = [...log.querySelectorAll(TURN_ROWS)];
-    if (rows.length <= WINDOW_TURNS) return;
+    if (!heavy && rows.length <= WINDOW_TURNS) return;
     const selection = getSelection();
     if (!selection.isCollapsed && log.contains(selection.anchorNode)) return;
     const bounds = log.getBoundingClientRect(), margin = Math.max(1000, bounds.height * 2);
@@ -2197,7 +2327,9 @@ function scheduleWindow() {
     for (let i = 0; i < rows.length - 1; i++) {
       const row = rows[i];
       if (!row.events) continue;
-      if (tops[i + 1] > bounds.top - margin && tops[i] < bounds.bottom + margin) {
+      // Separate the load and eviction boundaries so small scroll reversals don't rebuild code blocks.
+      const pad = row.matches(".virtual-turn") ? margin : margin * 1.5;
+      if (tops[i + 1] > bounds.top - pad && tops[i] < bounds.bottom + pad) {
         if (row.matches(".virtual-turn")) { rows[i] = mountTurn(row); changed = true; }
         continue;
       }
@@ -2222,7 +2354,8 @@ function scheduleWindow() {
 }
 
 function replay(history, busy, root) {
-  Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
+  Object.assign(view, { replayRoot: root, replaying: true, recording: null, retry: null,
+    callNodes: new Set(), text: null,
     tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
     sent: [], clock: 0 });
   const last = history.at(-1);
@@ -2230,14 +2363,17 @@ function replay(history, busy, root) {
   try {
     const items = running ? history.slice(0, -1) : history;
     const turns = items.flatMap((ev, i) => ev.type === "user" && !ev.queued ? [i] : []);
+    view.historyChars = renderSize(items);
+    const start = visibleTail(items, turns);
     let index = 0;
     for (let i = 0; i < items.length; i++) {
       const ev = items[i];
       if (i !== turns[index]) { show(ev); continue; }
       const end = turns[++index] ?? items.length;
       const events = items.slice(i, end);
-      if (turns.length > WINDOW_TURNS && index < turns.length - 24 && $("findbar").hidden) {
-        root.append(turnSpacer(events, 240));
+      if (index <= start) {
+        const chars = renderSize(events);
+        root.append(turnSpacer(events, Math.min(12000, 240 + chars / 3)));
         view.userMessages.add(`turn:${ev.n}`);
         for (const row of events) if (row.type === "user") view.sent.push(row.text);
         i = end - 1;
@@ -2263,7 +2399,7 @@ function olderStart(history) {
   let start = history.length, chars = 0;
   for (let i = history.length - 1; i >= 0; i--) {
     const ev = history[i];
-    chars += (ev.text?.length || 0) + (ev.output?.length || 0);
+    chars += renderChars(ev);
     if (ev.type !== "user" || ev.queued) continue;
     if (chars > 8192 && start < history.length) return start;
     start = i;
@@ -2326,6 +2462,7 @@ function olderFragment(history, remember = true) {
     replay(history, false, fragment);
     fragment.querySelectorAll(".again").forEach((b) => b.remove());
     if (remember) {
+      live.historyChars = (live.historyChars || 0) + view.historyChars;
       live.sent = view.sent.concat(live.sent);
       for (const key of view.userMessages) live.userMessages.add(key);
     }
@@ -4134,8 +4271,8 @@ function clearSession(loading = false) {
   stopListening();
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
-    text: null, tool: null, group: null, waiting: [],
-                       userMessages: new Set(), sent: [], workDescription: "" });
+    text: null, tool: null, group: null, recording: null, waiting: [],
+    userMessages: new Set(), sent: [], historyChars: 0, workDescription: "" });
   bringDraft();
   setWorking(false);
   closeDrawer();

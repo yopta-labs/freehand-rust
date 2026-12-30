@@ -109,3 +109,78 @@ def test_preview_of_large_file_is_bounded(page):
     page.open_session()
     assert page.eval('''api(at('file-preview?path=large.txt')).then(r=>
         [r.text.length,r.text.startsWith('preview'),r.cut,r.size])''') == [256000, True, True, 128 * 1024 * 1024]
+
+
+def test_few_heavy_turns_budget_the_first_paint_and_preserve_stream_and_search(page):
+    page.eval(r'''window.heavyRows = Array.from({length: 12}, (_, n) => [
+        {type:'user',text:'Question ' + n,n,at:1700000000+n},
+        {type:'assistant',text:`**Result-${n}**\n\n` + 'Some long text. '.repeat(650)},
+        {type:'turn_end',status:'done'}]).flat();
+        drawHistory(heavyRows);window.lastReply=log.querySelector('.say:last-child')''')
+    assert page.eval('log.querySelectorAll(".say").length <= 3 && fromBottom()<2')
+    page.eval('view.stuck=false; log.scrollTop=0')
+    page.wait_for('log.querySelector(".you + .say strong")?.textContent === "Result-0"')
+    assert page.eval('lastReply.isConnected && log.querySelectorAll(".say").length < 6')
+    page.eval('openFind(); $("findtext").value="Result-7"; findMatches()')
+    page.wait_for('finder.ranges.length === 1')
+    page.eval('closeFind(); toBottom()')
+    page.wait_for('log.querySelectorAll(".say").length < 4 && fromBottom()<2')
+    assert page.eval('lastReply.isConnected && view.sent.length === 12')
+    page.eval('drawHistory(heavyRows.slice(0,-2), true); show({type:"text",delta:"still writing"})')
+    page.eval('window.active=view.text.node; view.stuck=false; log.scrollTop=0')
+    page.wait_for('log.querySelector(".you + .say strong")?.textContent === "Result-0"')
+    assert page.eval('active.isConnected && view.text.node === active && view.text.raw === "still writing"')
+
+
+def test_large_hidden_reasoning_and_repeated_summary_do_not_virtualize_short_history(page):
+    page.eval('''drawHistory(Array.from({length: 16}, (_, n) => [
+        {type:'user', text:'Test', n}, {type:'thought', text:'hidden'.repeat(2000)},
+        {type:'assistant', text:'ok'}, {type:'turn_end',status:'done',summary:'copy'.repeat(2000)}]).flat())''')
+    assert page.eval('!log.querySelector(".virtual-turn") && log.querySelectorAll(".say").length === 16')
+
+
+def test_newly_streamed_long_replies_can_be_recycled_without_reloading(page):
+    page.eval('''drawHistory([]);for(let n=0;n<10;n++) {
+        show({type:'user',n,text:'Turn '+n});show({type:'text',delta:'**Live-'+n+'** '+'x'.repeat(7500)});
+        show({type:'turn_end',status:'done'});
+    }''')
+    page.wait_for('log.querySelector(".virtual-turn[data-n=\\"0\\"]")')
+    page.eval('view.stuck=false; log.scrollTop=0')
+    page.wait_for('log.querySelector(".you + .say strong")?.textContent === "Live-0"')
+    assert page.eval('view.sent.length === 10')
+    assert page.eval('log.querySelector(".you + .say").dataset.raw.endsWith("x".repeat(7500))')
+
+
+def test_streamed_tool_turn_replays_final_blocks_only_and_retains_timings(page):
+    page.eval('''drawHistory([]);
+        show({type:'user',n:0,text:'Run'});show({type:'text',delta:'Before'});
+        show({type:'tool_start',name:'bash',args:{command:'printf test'}});
+        show({type:'tool_output',delta:'transient'});
+        show({type:'tool_end',ok:true,status:'ok',output:'test'});
+        show({type:'text',delta:'After'});show({type:'block_end'});show({type:'text',delta:' tool'});
+        show({type:'turn_end',status:'done',elapsed_s:1,
+            timings:{requests:[{ok:true,ws:false,prepare_us:20,provider_us:100000}],tools:1,tools_us:5000}});
+        for (let n=1;n<9;n++) {
+            show({type:'user',n,text:'Turn '+n});show({type:'text',delta:'x'.repeat(8000)});
+            show({type:'turn_end',status:'done'});
+        }''')
+    page.wait_for('log.querySelector(".virtual-turn[data-n=\\"0\\"]")')
+    assert page.eval('log.querySelector(".virtual-turn").events.map(e=>e.type)') == [
+        'user', 'assistant', 'tool', 'assistant', 'turn_end']
+    page.eval('view.stuck=false; log.scrollTop=0')
+    page.wait_for('!!log.querySelector(".say.final .timing")')
+    assert page.eval('log.querySelector(".say.final").dataset.raw') == 'After tool'
+    assert page.eval('log.querySelector(".tool-output").textContent') == 'test'
+    assert page.eval('log.querySelector(".turn .say").dataset.raw') == 'Before'
+    assert page.eval('!log.textContent.includes("transient") && view.sent.length === 9')
+
+
+def test_replaying_older_page_does_not_replace_recording_or_recycle_steered_turn(page):
+    page.eval('''drawHistory([]);show({type:'user',n:7,text:'new'});show({type:'text',delta:'A'});
+        olderFragment([{type:'user',text:'earlier',n:0},{type:'assistant',text:'old'}],false);
+        show({type:'text',delta:'B'});show({type:'turn_end',status:'done'})''')
+    assert page.eval('log.querySelector(".you").events[1].text') == 'AB'
+    page.eval('''show({type:'user',n:8,text:'next'});show({type:'text',delta:'Before'});
+        show({type:'user',queued:true,live:true,text:'update'});show({type:'text',delta:'After'});
+        show({type:'turn_end',status:'done'})''')
+    assert page.eval('!log.querySelector(".you[data-n=\\"8\\"]").events && !!log.querySelector(".queued")')

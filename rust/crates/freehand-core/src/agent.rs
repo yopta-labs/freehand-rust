@@ -15,6 +15,7 @@ use crate::providers::{
 use crate::session::{SessionHandle, TokenTotals};
 use crate::snapshots::{ChangedFileInfo, SnapshotLimit, SnapshotManager};
 use crate::steering::{Steer, Steering};
+use crate::timings::{self, TurnTimings};
 use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,8 @@ pub enum AgentEvent {
         status: String,
         summary: String,
         elapsed_s: f64,
+        #[serde(default)]
+        timings: TurnTimings,
     },
 }
 
@@ -279,6 +282,15 @@ impl Agent {
     /// Executes one full interactive or headless user turn (potentially many ReAct model+bash iterations)
     /// until the model replies without calling `bash`, hits `max_turns`, errors, or is interrupted.
     pub async fn run_turn(
+        &mut self,
+        user_input: Option<UserTurnInput>,
+        events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<TurnResult> {
+        timings::scoped(self.run_turn_inner(user_input, events_tx, cancel)).await
+    }
+
+    async fn run_turn_inner(
         &mut self,
         user_input: Option<UserTurnInput>,
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
@@ -481,6 +493,7 @@ impl Agent {
             {
                 self.add_updates(&emit)?;
             }
+            timings::preparing(false);
             let system_prompt = render_runtime_prompt(
                 &self.session.dir,
                 &self.session.config.provider,
@@ -702,6 +715,7 @@ impl Agent {
                     args: args_val.clone(),
                 });
 
+                let tool_started = Instant::now();
                 let (output_for_model, ok, status_label) = if tc.name != "bash" {
                     let msg = format!(
                         "[harness] unknown tool '{}'; only 'bash' is available.",
@@ -790,6 +804,7 @@ impl Agent {
                     }
                 };
 
+                timings::tool_done(tool_started);
                 self.transcript.push_tool_result(
                     &self.session.config.provider,
                     &tc.call_id,
@@ -858,6 +873,7 @@ impl Agent {
         }
 
         let elapsed_s = turn_started.elapsed().as_secs_f64();
+        let timings = timings::take();
         self.session.meta.status = "idle".into();
         // Only a clean stop at a model boundary is resumable. A tool execution or storage
         // failure returns early, without a marker. Refusals and interruptions are terminal.
@@ -885,6 +901,7 @@ impl Agent {
                 "retry_id": retry_id,
                 "summary": final_reply,
                 "elapsed_s": elapsed_s,
+                "timings": timings,
             }),
         );
 
@@ -905,6 +922,7 @@ impl Agent {
             status: end_status.clone(),
             summary: final_reply.clone(),
             elapsed_s,
+            timings,
         });
 
         Ok(TurnResult {
@@ -975,6 +993,7 @@ impl Agent {
             self.session.check_cost_limit()?;
             // A long single turn may have a split prefix but no preceding complete turns.
             let prev = std::mem::take(&mut previous);
+            timings::preparing(true);
             let prompt_text = build_summary_prompt(slice, prev, is_split);
             let mut tmp_tm = TranscriptManager::load_or_init(&self.session.dir)?;
             tmp_tm.items.clear();

@@ -1,4 +1,21 @@
 export default {
+  "Turn performance": "Время и токены",
+  "Request preparation": "Подготовка запроса",
+  "Provider round trips": "Запросы к провайдеру",
+  "Tool execution": "Инструменты",
+  "Other and backoff": "Прочее и паузы перед повторами",
+  "TTFT runs from dispatch to the first text, reasoning or tool argument delta.":
+    "TTFT — от отправки до первого фрагмента текста, рассуждения или аргументов инструмента.",
+  "Headers and TTFT overlap. Provider time includes network and generation. — means unavailable.":
+    "Заголовки и TTFT не суммируются. Время провайдера включает сеть и генерацию. Прочерк — нет данных.",
+  "Compaction": "Сжатие",
+  "Provider time": "Время провайдера",
+  "WS handshake": "Открытие WebSocket",
+  "HTTP headers": "До заголовков HTTP",
+  "First token (TTFT)": "Первый токен (TTFT)",
+  "After first token": "После первого токена",
+  "Input / output": "Вход / выход",
+  "Cache hit rate": "Из кеша",
   "$1 d": "$1 дн.",
   "$1 turns · $2–$3 of $4": "Ходов: $1 · $2–$3 из $4",
   "Turn $1: $2": "Ход $1: $2",

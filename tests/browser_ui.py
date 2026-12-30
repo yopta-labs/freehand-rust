@@ -6,7 +6,28 @@ import json
 import os
 import time
 import uuid
+from urllib.parse import urlsplit
 from pathlib import Path
+
+
+def seed_session(home, project, events=(), **usage):
+    sid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    folder = home / "sessions" / sid
+    (folder / "log").mkdir(parents=True)
+    (folder / ".state").mkdir()
+    config = json.loads((home / "config.json").read_text(encoding="utf-8"))
+    files = {
+        "session.json": dict(id=sid, project=str(project), cwd=str(project), interactive=True, created=time.time()),
+        "config.json": dict(config, workdir=str(project), interactive=True, web=True),
+        ".state/meta.json": dict(session_id=sid, **usage),
+        "transcript.json": [],
+    }
+    for name, value in files.items():
+        (folder / name).write_text(json.dumps(value), encoding="utf-8")
+    with (folder / "log/journal.jsonl").open("w", encoding="utf-8") as journal:
+        for event in events:
+            print(json.dumps(event), file=journal)
+    return sid
 
 
 class BrowserPage:
@@ -22,9 +43,14 @@ class BrowserPage:
         self.call = tab.context.new_cdp_session(tab).send
 
     def navigate(self, url):
-        self.call("Page.navigate", {"url": url})
-        self.tab.wait_for_selector("#log .welcome", state="attached")
-        self.wait_for("Boolean(view.overview && window.freehandWorkbench)")
+        # Old EventSource callbacks can still navigate the previous document during a restart.
+        # Wait for the new origin, which may restore the last chat instead of showing the welcome page.
+        if self.tab.url != "about:blank":
+            self.tab.goto("about:blank")
+        self.tab.goto(url, wait_until="domcontentloaded")
+        assert urlsplit(self.tab.url).netloc == urlsplit(url).netloc
+        self.wait_for("Boolean(view.overview && window.freehandWorkbench && "
+                      "(document.querySelector('#log .welcome') || (view.session && view.state)))")
 
     def eval(self, expression):
         response = self.call("Runtime.evaluate", {
@@ -50,23 +76,7 @@ class BrowserPage:
         self.eval("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))")
 
     def create_session(self, events=(), **usage):
-        sid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
-        folder = self.home / "sessions" / sid
-        (folder / "log").mkdir(parents=True)
-        (folder / ".state").mkdir()
-        config = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
-        files = {
-            "session.json": dict(id=sid, project=self.project, cwd=self.project, interactive=True, created=time.time()),
-            "config.json": dict(config, workdir=self.project, interactive=True, web=True),
-            ".state/meta.json": dict(session_id=sid, **usage),
-            "transcript.json": [],
-        }
-        for name, value in files.items():
-            (folder / name).write_text(json.dumps(value), encoding="utf-8")
-        with (folder / "log/journal.jsonl").open("w", encoding="utf-8") as journal:
-            for event in events:
-                print(json.dumps(event), file=journal)
-        return sid
+        return seed_session(self.home, self.project, events, **usage)
 
     def open_session(self, **usage):
         sid = self.create_session(**usage)

@@ -132,35 +132,22 @@ impl TranscriptManager {
             return self.save(good);
         }
         let path = Self::transcript_path(&self.session_dir);
-        let Some(mut next) = clone_snapshot(&path) else {
-            return self.save(good);
-        };
-        let mut hash = Sha256::new();
         let prefix = self.canonical_len - JSON_END.len();
-        let copied = std::io::copy(&mut next.as_file_mut().take(prefix as u64), &mut hash)?;
-        let mut closing = [0; JSON_END.len()];
-        anyhow::ensure!(
-            copied == prefix as u64
-                && next.as_file().metadata()?.len() == self.canonical_len as u64
-                && next.read_exact(&mut closing).is_ok()
-                && closing == JSON_END
-                && hex::encode(hash.clone().chain_update(closing).finalize())
-                    == self.transcript_sha,
-            "transcript changed during save; refusing to overwrite the edit"
-        );
+        let (mut next, hash) =
+            append_base(&path, prefix, &self.transcript_sha, clone_snapshot(&path))?;
         self.capture_images_from(self.saved_len);
         let delta = transcript_bytes(&self.items[self.saved_len..])?;
         let suffix = delta
             .strip_prefix(JSON_START)
             .context("unexpected transcript envelope")?;
-        next.seek(SeekFrom::Start(prefix as u64))?;
         next.write_all(b",")?;
         next.write_all(suffix)?;
         next.flush()?;
-        // Clone before publishing the editable path: an editor can replace it immediately.
-        let promote = good && !self.edited_pending;
-        let snapshot = if promote {
-            clone_snapshot(next.path())
+        // Prepare both private files before publishing either. An editor may replace the public
+        // path immediately, and an out-of-space error while copying must leave both snapshots intact.
+        let backup = Self::last_good_path(&self.session_dir);
+        let snapshot = if good && !self.edited_pending {
+            Some(backup_snapshot(&mut next, &backup)?)
         } else {
             None
         };
@@ -168,13 +155,8 @@ impl TranscriptManager {
         self.transcript_sha = hex::encode(hash.chain_update(b",").chain_update(suffix).finalize());
         self.canonical_len = prefix + 1 + suffix.len();
         self.saved_len = self.items.len();
-        if promote {
-            let backup = Self::last_good_path(&self.session_dir);
-            if let Some(snapshot) = snapshot {
-                snapshot.persist(backup)?;
-            } else {
-                write_atomic_0600(&backup, &transcript_bytes(&self.items)?)?;
-            }
+        if let Some(snapshot) = snapshot {
+            snapshot.persist(backup)?;
         }
         Ok(())
     }
@@ -632,6 +614,75 @@ pub(crate) fn validate_tool_pairs(items: &[Value]) -> Result<()> {
 
 const JSON_START: &[u8] = b"{\n  \"items\": [";
 const JSON_END: &[u8] = b"\n  ]\n}";
+
+// On ext4/tmpfs, stream the saved prefix to a private file while verifying it. This avoids
+// serializing the old JSON again or keeping a second, transcript-sized buffer in memory.
+fn append_base(
+    path: &Path,
+    prefix: usize,
+    expected: &str,
+    cloned: Option<tempfile::NamedTempFile>,
+) -> Result<(tempfile::NamedTempFile, Sha256)> {
+    let mut hash = Sha256::new();
+    let mut closing = [0; JSON_END.len()];
+    let next = if let Some(mut next) = cloned {
+        let file = next.as_file_mut();
+        anyhow::ensure!(
+            file.metadata()?.len() == (prefix + JSON_END.len()) as u64,
+            "transcript size changed"
+        );
+        std::io::copy(&mut file.take(prefix as u64), &mut hash)?;
+        file.read_exact(&mut closing)?;
+        file.seek(SeekFrom::Start(prefix as u64))?;
+        next
+    } else {
+        anyhow::ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "transcript is not a regular file"
+        );
+        let mut source = fs::File::open(path)?;
+        let mut next = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        let mut buffer = vec![0; 128 * 1024];
+        let mut left = prefix;
+        while left > 0 {
+            let size = left.min(buffer.len());
+            source.read_exact(&mut buffer[..size])?;
+            hash.update(&buffer[..size]);
+            next.write_all(&buffer[..size])?;
+            left -= size;
+        }
+        source.read_exact(&mut closing)?;
+        anyhow::ensure!(
+            source.read(&mut buffer[..1])? == 0,
+            "transcript grew during save"
+        );
+        next
+    };
+    anyhow::ensure!(
+        closing == JSON_END
+            && hex::encode(hash.clone().chain_update(closing).finalize()) == expected,
+        "transcript changed during save; refusing to overwrite the edit"
+    );
+    Ok((next, hash))
+}
+
+fn backup_snapshot(
+    next: &mut tempfile::NamedTempFile,
+    backup: &Path,
+) -> Result<tempfile::NamedTempFile> {
+    if let Some(snapshot) = clone_snapshot(next.path()) {
+        return Ok(snapshot);
+    }
+    let mut snapshot = tempfile::NamedTempFile::new_in(backup.parent().unwrap())?;
+    let source = next.as_file_mut();
+    source.rewind()?;
+    let size = std::io::copy(source, snapshot.as_file_mut())?;
+    anyhow::ensure!(
+        size == source.metadata()?.len(),
+        "incomplete transcript backup"
+    );
+    Ok(snapshot)
+}
 
 // A reflink is a private copy, never a hard link. Updating a JSON tail in place
 // would expose a half-written file to both external editors and crash recovery.
@@ -1199,6 +1250,56 @@ mod incremental_tests {
         ));
         tm.revert_to_last_good()?;
         assert_eq!(fs::read(&path)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_prefix_matches_snapshot_and_rejects_external_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("transcript.json");
+        let original = transcript_bytes(&[json!({"role":"user", "content":"a".repeat(400000)})])?;
+        let sha = sha256_hex(&original);
+        let prefix = original.len() - JSON_END.len();
+        fs::write(&path, &original)?;
+        let (file, hash) = append_base(&path, prefix, &sha, None)?;
+        assert_eq!(fs::read(file.path())?, original[..prefix]);
+        assert_eq!(hex::encode(hash.chain_update(JSON_END).finalize()), sha);
+        let mut edited = original.clone();
+        edited[300000] = b'b';
+        for bad in [
+            &edited[..],
+            &original[..prefix],
+            &[&original[..], b" "].concat(),
+        ] {
+            fs::write(&path, bad)?;
+            assert!(append_base(&path, prefix, &sha, None).is_err());
+            assert_eq!(fs::read(&path)?, bad);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn append_never_replaces_external_edit_or_backup_on_conflict() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tm = TranscriptManager::load_or_init(dir.path())?;
+        tm.push_user_message("openai-responses", &"a".repeat(100000), &[]);
+        tm.save(true)?;
+        let path = TranscriptManager::transcript_path(dir.path());
+        let backup = TranscriptManager::last_good_path(dir.path());
+        let original = fs::read(&path)?;
+        let mut edited = original.clone();
+        edited[90000] = b'b';
+        fs::write(&path, &edited)?;
+        tm.push_user_message("openai-responses", "next", &[]);
+        assert!(tm.save_append(true).is_err());
+        assert_eq!(tm.saved_len, 1);
+        assert_eq!(fs::read(&path)?, edited);
+        assert_eq!(fs::read(&backup)?, original);
+        assert!(matches!(
+            tm.load_if_edited(),
+            TranscriptEditOutcome::Adopted { tail_items: 1, .. }
+        ));
+        assert_eq!(tm.items.len(), 2);
         Ok(())
     }
 

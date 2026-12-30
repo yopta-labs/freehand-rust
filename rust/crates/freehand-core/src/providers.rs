@@ -9,6 +9,7 @@ use crate::cloud_providers::{
 use crate::config::SessionConfig;
 use crate::request::RequestBody;
 use crate::steering::Steering;
+use crate::timings;
 use crate::ws_responses::{send_openai_responses_ws, should_use_ws_responses, WsConnectAttempt};
 use crate::VERSION;
 use anyhow::Result;
@@ -42,6 +43,21 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub direct_cost_usd: Option<f64>,
+}
+
+impl TokenUsage {
+    // WS steering chains can have several response boundaries. Bill all reported tokens, use only
+    // the final input as context, and never present a partial cache counter as a complete hit rate.
+    pub(crate) fn add_response(&mut self, response: &Value) -> u64 {
+        let usage = &response["usage"];
+        let input = usage["input_tokens"].as_u64();
+        let cached = usage["input_tokens_details"]["cached_tokens"].as_u64();
+        timings::cache_reported(input.zip(cached).is_some_and(|(total, hits)| hits <= total));
+        self.input_tokens += input.unwrap_or(0);
+        self.cached_tokens += cached.unwrap_or(0);
+        self.output_tokens += usage["output_tokens"].as_u64().unwrap_or(0);
+        input.unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +184,7 @@ pub(crate) async fn send_model_request(
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, ProviderError> {
     let idle = stream_idle_timeout(cfg);
+    timings::dispatch();
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
         r = tokio::time::timeout(idle, request.send()) =>
@@ -189,6 +206,7 @@ pub(crate) async fn send_model_request(
                  }
              })?,
     };
+    timings::headers();
     if resp.status().is_success() {
         return Ok(resp);
     }
@@ -388,6 +406,7 @@ pub async fn call_provider_with_options(
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        timings::begin(ws);
         let req_trace_n = trace
             .as_mut()
             .and_then(|tr| tr.record_encoded(&body, turn).ok());
@@ -410,6 +429,7 @@ pub async fn call_provider_with_options(
                                 &message,
                             );
                         }
+                        timings::finish(None);
                         ws = false;
                         *ws_disabled = true;
                         on_transport_fallback(&message, &detail);
@@ -475,6 +495,7 @@ pub async fn call_provider_with_options(
                                 &detail,
                             );
                         }
+                        timings::finish(None);
                         body.reframe(|obj| {
                             obj.remove("stream_options");
                         });
@@ -484,6 +505,7 @@ pub async fn call_provider_with_options(
                 }
             }
         };
+        timings::finish(res.as_ref().ok().map(|out| &out.usage));
         let latency_s = call_started.elapsed().as_secs_f64();
         match res {
             Ok(out) => {
@@ -918,14 +940,19 @@ pub(crate) async fn parse_openai_responses_sse_response(
                 .or(event_name.as_deref())
                 .unwrap_or("");
             match ev_type {
+                "response.function_call_arguments.delta" => {
+                    timings::delta(ev["delta"].as_str().unwrap_or_default());
+                }
                 "response.output_text.delta" => {
                     if let Some(d) = ev.get("delta").and_then(|d| d.as_str()) {
+                        timings::delta(d);
                         assistant_text.push_str(d);
                         let _ = delta_tx.send(StreamDelta::Text(d.to_string()));
                     }
                 }
                 "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                     if let Some(d) = ev.get("delta").and_then(|d| d.as_str()) {
+                        timings::delta(d);
                         reasoning_text.push_str(d);
                         let _ = delta_tx.send(StreamDelta::Reasoning(d.to_string()));
                     }
@@ -950,18 +977,8 @@ pub(crate) async fn parse_openai_responses_sse_response(
                                 }
                             }
                         }
-                        if let Some(u) = resp_obj.get("usage") {
-                            usage.input_tokens =
-                                u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            usage.cached_tokens = u
-                                .get("input_tokens_details")
-                                .and_then(|d| d.get("cached_tokens"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            usage.output_tokens =
-                                u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        }
                     }
+                    usage.add_response(&ev["response"]);
                     break 'stream;
                 }
                 "response.failed" | "error" => {
@@ -1149,12 +1166,15 @@ pub(crate) async fn parse_openai_chat_sse_response(
                     .or_else(|| u.get("input_tokens"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(usage.input_tokens);
-                usage.cached_tokens = u
+                let cached = u
                     .get("prompt_tokens_details")
                     .and_then(|d| d.get("cached_tokens"))
                     .or_else(|| u.get("prompt_cache_hit_tokens"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(usage.cached_tokens);
+                    .and_then(|v| v.as_u64());
+                if let Some(n) = cached {
+                    timings::cache_reported(true);
+                    usage.cached_tokens = n;
+                }
                 usage.output_tokens = u
                     .get("completion_tokens")
                     .or_else(|| u.get("output_tokens"))
@@ -1189,12 +1209,18 @@ pub(crate) async fn parse_openai_chat_sse_response(
                 .and_then(|v| v.as_str())
             {
                 if !r.is_empty() {
+                    if choice.get("delta").is_some() {
+                        timings::delta(r);
+                    }
                     reasoning_text.push_str(r);
                     let _ = delta_tx.send(StreamDelta::Reasoning(r.to_string()));
                 }
             }
             if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
                 if !c.is_empty() {
+                    if choice.get("delta").is_some() {
+                        timings::delta(c);
+                    }
                     assistant_text.push_str(c);
                     let _ = delta_tx.send(StreamDelta::Text(c.to_string()));
                 }
@@ -1216,6 +1242,9 @@ pub(crate) async fn parse_openai_chat_sse_response(
                             entry.name.push_str(n);
                         }
                         if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                            if choice.get("delta").is_some() {
+                                timings::delta(a);
+                            }
                             entry.arguments.push_str(a);
                         }
                     }
@@ -1382,7 +1411,7 @@ struct AnthBlock {
 }
 
 #[derive(Default)]
-struct AnthStreamAccumulator {
+pub(crate) struct AnthStreamAccumulator {
     finished: bool,
     blocks: BTreeMap<usize, AnthBlock>,
     assistant_text: String,
@@ -1394,7 +1423,7 @@ struct AnthStreamAccumulator {
 }
 
 impl AnthStreamAccumulator {
-    fn feed_event(
+    pub(crate) fn feed_event(
         &mut self,
         ev: &Value,
         delta_tx: &mpsc::UnboundedSender<StreamDelta>,
@@ -1404,10 +1433,9 @@ impl AnthStreamAccumulator {
             "message_start" => {
                 if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
                     self.raw_in = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    self.cache_read = u
-                        .get("cache_read_input_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
+                    let cached = u.get("cache_read_input_tokens").and_then(|v| v.as_u64());
+                    timings::cache_reported(cached.is_some());
+                    self.cache_read = cached.unwrap_or(0);
                     self.cache_create = u
                         .get("cache_creation_input_tokens")
                         .and_then(|v| v.as_u64())
@@ -1464,6 +1492,7 @@ impl AnthStreamAccumulator {
                         "text_delta" => {
                             if let Some(t) = d.get("text").and_then(|v| v.as_str()) {
                                 blk.text.push_str(t);
+                                timings::delta(t);
                                 self.assistant_text.push_str(t);
                                 let _ = delta_tx.send(StreamDelta::Text(t.to_string()));
                             }
@@ -1471,6 +1500,7 @@ impl AnthStreamAccumulator {
                         "thinking_delta" => {
                             if let Some(t) = d.get("thinking").and_then(|v| v.as_str()) {
                                 blk.thinking.push_str(t);
+                                timings::delta(t);
                                 self.reasoning_text.push_str(t);
                                 let _ = delta_tx.send(StreamDelta::Reasoning(t.to_string()));
                             }
@@ -1482,6 +1512,7 @@ impl AnthStreamAccumulator {
                         }
                         "input_json_delta" => {
                             if let Some(p) = d.get("partial_json").and_then(|v| v.as_str()) {
+                                timings::delta(p);
                                 blk.input_json.push_str(p);
                             }
                         }
@@ -1518,7 +1549,7 @@ impl AnthStreamAccumulator {
         Ok(())
     }
 
-    fn finish(self) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    pub(crate) fn finish(self) -> std::result::Result<ProviderTurnOutput, ProviderError> {
         if !self.finished {
             return Err(ProviderError::Transport(
                 "stream ended before message_stop".into(),
@@ -1595,23 +1626,6 @@ impl AnthStreamAccumulator {
             usage,
         })
     }
-}
-
-pub(crate) fn parse_anthropic_sse_bytes(
-    raw_sse: &[u8],
-    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
-) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let mut sse = SseLineParser::default();
-    let mut acc = AnthStreamAccumulator::default();
-    for (_ev_name, data) in sse.feed(raw_sse) {
-        if data.is_empty() {
-            continue;
-        }
-        if let Ok(ev) = serde_json::from_str::<Value>(&data) {
-            acc.feed_event(&ev, delta_tx)?;
-        }
-    }
-    acc.finish()
 }
 
 pub(crate) async fn parse_anthropic_sse_response(
@@ -1954,31 +1968,53 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn anthropic_requires_an_explicit_tool_name_and_unique_ids() {
+    #[tokio::test]
+    async fn steered_cache_rate_requires_all_usage_reports() {
+        timings::scoped(async {
+            for (last, expected) in [
+                (json!({}), None),
+                (json!({"usage":{"input_tokens":2}}), None),
+                (json!({"usage":{"input_tokens":2,"input_tokens_details":{"cached_tokens":3}}}), None),
+                (json!({"usage":{"input_tokens":2,"input_tokens_details":{"cached_tokens":0}}}), Some(6)),
+            ] {
+                timings::begin(true);
+                let mut usage = TokenUsage::default();
+                usage.add_response(&json!({"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":6}}}));
+                let context = usage.add_response(&last);
+                assert_eq!(usage.input_tokens, 10 + context);
+                timings::finish(Some(&usage));
+                assert_eq!(timings::take().requests[0].cached_tokens, expected);
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_requires_an_explicit_tool_name_and_unique_ids() {
         let (tx, _) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
         let call = json!({"type":"tool_use", "id":"tool_1", "name":"bash"});
         for block in [
             json!({"type":"tool_use","id":"tool_2"}),
             json!({"type":"tool_use","name":"bash"}),
             call.clone(),
         ] {
-            let mut sse = String::new();
+            let mut body = String::new();
             for (index, item) in [call.clone(), block].into_iter().enumerate() {
                 let event =
                     json!({"type":"content_block_start", "index":index,"content_block":item});
-                sse.push_str(&format!("data: {event}\n\n"));
+                body.push_str(&format!("data: {event}\n\n"));
             }
-            sse.push_str("data: {\"type\":\"message_stop\"}\n\n");
+            body.push_str("data: {\"type\":\"message_stop\"}\n\n");
             assert!(matches!(
-                parse_anthropic_sse_bytes(sse.as_bytes(), &tx),
+                parse_anthropic_sse_response(sse(&body), IDLE, &tx, &cancel).await,
                 Err(ProviderError::InvalidResponse(_))
             ));
         }
         let valid = json!({"type":"content_block_start", "index":0,"content_block":call});
-        let sse = format!("data: {valid}\n\ndata: {{\"type\":\"message_stop\"}}\n\n");
+        let body = format!("data: {valid}\n\ndata: {{\"type\":\"message_stop\"}}\n\n");
         assert_eq!(
-            parse_anthropic_sse_bytes(sse.as_bytes(), &tx)
+            parse_anthropic_sse_response(sse(&body), IDLE, &tx, &cancel)
+                .await
                 .unwrap()
                 .tool_calls
                 .len(),
@@ -2011,7 +2047,6 @@ mod tests {
             parse_anthropic_sse_response(sse(&body), IDLE, &tx, &cancel).await,
             Err(ProviderError::Transport(_))
         ));
-        assert!(parse_anthropic_sse_bytes(body.as_bytes(), &tx).is_err());
     }
 
     #[tokio::test]

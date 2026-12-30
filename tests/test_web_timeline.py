@@ -384,6 +384,10 @@ def test_large_history_page_is_reused_without_skipping_or_splitting_turns(page):
     assert page.eval("requests === 1 && log.querySelector('.earlier').previews.length === 41")
     assert page.eval("loadThrough(0)")
     assert page.eval("requests === 2 && !log.querySelector('.earlier')")
+    assert page.eval("[...log.querySelectorAll(TURN_ROWS)].map(n=>Number(n.dataset.n))") == list(range(75))
+    assert page.eval("log.querySelectorAll('.virtual-turn').length > 20")
+    page.eval("openFind(); $('findtext').value='queued'; findMatches()")
+    page.wait_for("finder.ranges.length === 32")
     assert page.eval("[...log.querySelectorAll('.you:not(.queued)')].map(n=>Number(n.dataset.n))") == list(range(75))
     assert page.eval("log.querySelectorAll('.you.queued').length === 32 && view.sent.length === 107")
 

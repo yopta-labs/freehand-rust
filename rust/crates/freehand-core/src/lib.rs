@@ -20,6 +20,7 @@ pub mod session;
 pub mod snapshots;
 pub mod stats_gc;
 pub mod steering;
+pub mod timings;
 pub mod transcript;
 pub mod ws_responses;
 
@@ -808,6 +809,17 @@ mod tests {
         }
     }
 
+    fn recorded_requests(agent: &Agent) -> Vec<crate::timings::RequestTiming> {
+        let journal = fs::read_to_string(agent.session.dir.join("log/journal.jsonl")).unwrap();
+        let end = journal
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["kind"] == "turn_end")
+            .unwrap();
+        serde_json::from_value(end["timings"]["requests"].clone()).unwrap()
+    }
+
     #[tokio::test]
     async fn test_ws_responses_live_steer_and_https_fallback() {
         let _guard = env_lock().lock().await;
@@ -931,6 +943,14 @@ mod tests {
             })
             .count();
         assert_eq!(steered, 1);
+        let requests = recorded_requests(&agent);
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(request.ws && request.ok);
+        assert_eq!(request.input_tokens, 25);
+        assert_eq!(request.cached_tokens, None);
+        assert!(request.headers_us.unwrap() <= request.ttft_us.unwrap());
+        assert!(request.ttft_us.unwrap() <= request.provider_us);
         assert_eq!(agent.session.meta.input_tokens, 25);
         assert_eq!(agent.session.meta.last_context_tokens, 15);
         let saved = SessionHandle::load_dir(&agent.session.dir).unwrap();
@@ -1005,6 +1025,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res2.final_reply, "Fallback HTTP worked");
+        let requests = recorded_requests(&agent2);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].ws && !requests[0].ok && requests[0].ttft_us.is_none());
+        assert!(!requests[1].ws && requests[1].ok && requests[1].ttft_us.is_some());
         let trace = crate::calltrace::TraceReader::open_at(&crate::calltrace::trace_dir_for_path(
             &agent2.session.dir,
         ))
@@ -1533,6 +1557,11 @@ for raw in sys.stdin:
 
         assert_eq!(res.status, "replied");
         assert_eq!(res.final_reply, "Copilot recovered after overflow!");
+        let requests = recorded_requests(&agent);
+        assert_eq!(requests.len(), 3);
+        assert!(!requests[0].ok && !requests[0].compaction);
+        assert!(requests[1].ok && requests[1].compaction);
+        assert!(requests[2].ok && !requests[2].compaction);
         assert_eq!(saw_copilot_headers.load(Ordering::SeqCst), 1);
 
         std::env::remove_var("FREEHAND_GITHUB_API_BASE");

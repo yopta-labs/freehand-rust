@@ -866,6 +866,7 @@ impl SessionController {
                 status,
                 summary,
                 elapsed_s,
+                timings,
             } => {
                 let sess_dir = {
                     let mut g = self.inner.lock().unwrap();
@@ -905,6 +906,7 @@ impl SessionController {
                     "status": status,
                     "summary": summary,
                     "elapsed_s": elapsed_s,
+                    "timings": timings,
                     "state": st,
                 }));
             }
@@ -1999,6 +2001,7 @@ fn parse_journal(
                     "retry_id": v.get("retry_id"),
                     "status": v.get("status").and_then(|s| s.as_str()).unwrap_or("replied"),
                     "summary": v.get("summary").and_then(|s| s.as_str()).unwrap_or(""),
+                    "timings": v.get("timings"),
                     "elapsed_s": v.get("elapsed_s").and_then(|f| f.as_f64()).unwrap_or(0.0),
                     "at": at,
                 }));

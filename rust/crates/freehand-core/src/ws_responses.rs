@@ -189,6 +189,7 @@ pub(crate) async fn send_openai_responses_ws(
         }
     }
 
+    crate::timings::dispatch();
     let connect_fut = tokio_tungstenite::connect_async_with_config(req, None, false);
     let ws_res = tokio::select! {
         r = tokio::time::timeout(Duration::from_secs(15), connect_fut) => r,
@@ -235,6 +236,7 @@ pub(crate) async fn send_openai_responses_ws(
         Ok(Ok(pair)) => pair,
     };
 
+    crate::timings::headers();
     let create_text = match String::from_utf8(payload.contiguous()) {
         Ok(s) => s,
         Err(e) => return WsConnectAttempt::Fatal(ProviderError::Transport(e.to_string())),
@@ -379,14 +381,19 @@ pub(crate) async fn send_openai_responses_ws(
                                 current_items_by_idx.clear();
                                 streaming = true;
                             }
+                            "response.function_call_arguments.delta" => {
+                                crate::timings::delta(ev["delta"].as_str().unwrap_or_default());
+                            }
                             "response.output_text.delta" => {
                                 if let Some(d) = ev.get("delta").and_then(|d| d.as_str()) {
+                                    crate::timings::delta(d);
                                     assistant_text.push_str(d);
                                     let _ = delta_tx.send(StreamDelta::Text(d.to_string()));
                                 }
                             }
                             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                                 if let Some(d) = ev.get("delta").and_then(|d| d.as_str()) {
+                                    crate::timings::delta(d);
                                     reasoning_text.push_str(d);
                                     let _ = delta_tx.send(StreamDelta::Reasoning(d.to_string()));
                                 }
@@ -421,23 +428,8 @@ pub(crate) async fn send_openai_responses_ws(
                                             }
                                         }
                                     }
-                                    // A continuation reuses the same prefix. Counting it twice can
-                                    // trigger compaction even though the context still fits.
-                                    context_input_tokens = resp_obj.pointer("/usage/input_tokens")
-                                        .and_then(Value::as_u64).unwrap_or(0);
-                                    if let Some(u) = resp_obj.get("usage") {
-                                        total_usage.input_tokens += context_input_tokens;
-                                        total_usage.cached_tokens += u
-                                            .get("input_tokens_details")
-                                            .and_then(|d| d.get("cached_tokens"))
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0);
-                                        total_usage.output_tokens += u
-                                            .get("output_tokens")
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0);
-                                    }
                                 }
+                                context_input_tokens = total_usage.add_response(response);
                                 chained_output_items.extend(
                                     std::mem::take(&mut current_items_by_idx).into_values(),
                                 );
