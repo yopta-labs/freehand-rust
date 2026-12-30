@@ -1165,11 +1165,13 @@ pub(crate) async fn parse_openai_chat_sse_response(
         } else {
             pc.id
         };
-        let name = if pc.name.is_empty() {
-            "bash".into()
-        } else {
-            pc.name
-        };
+        // An orphaned arguments delta is not authorization to invoke the shell.
+        if pc.name.trim().is_empty() {
+            return Err(ProviderError::InvalidResponse(
+                "missing chat tool name".into(),
+            ));
+        }
+        let name = pc.name;
         let args = if pc.arguments.is_empty() {
             "{}".into()
         } else {
@@ -1362,7 +1364,7 @@ impl AnthStreamAccumulator {
                             name: cb
                                 .get("name")
                                 .and_then(|t| t.as_str())
-                                .unwrap_or("bash")
+                                .unwrap_or_default()
                                 .to_string(),
                             input_json: String::new(),
                         },
@@ -1438,6 +1440,7 @@ impl AnthStreamAccumulator {
         }
         let mut content_arr = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut call_ids = std::collections::HashSet::new();
         for blk in self.blocks.into_values() {
             match blk.kind.as_str() {
                 "thinking" => {
@@ -1448,6 +1451,14 @@ impl AnthStreamAccumulator {
                     }));
                 }
                 "tool_use" => {
+                    if blk.name.trim().is_empty()
+                        || blk.id.trim().is_empty()
+                        || !call_ids.insert(blk.id.clone())
+                    {
+                        return Err(ProviderError::InvalidResponse(
+                            "missing tool name or invalid tool_use ID".into(),
+                        ));
+                    }
                     let args_str = if blk.input_json.trim().is_empty() {
                         "{}".to_string()
                     } else {
@@ -1845,6 +1856,47 @@ mod tests {
         let out = chat_tool_stream(vec![c.clone(), c]).await.unwrap();
         assert_eq!(out.tool_calls.len(), 2);
         assert_ne!(out.tool_calls[0].call_id, out.tool_calls[1].call_id);
+    }
+
+    #[tokio::test]
+    async fn unnamed_chat_calls_do_not_default_to_bash() {
+        let tool = json!({"index":0,"id":"a","function":{"arguments":r#"{"command":"pwd"}"#}});
+        assert!(matches!(
+            chat_tool_stream(vec![tool]).await,
+            Err(ProviderError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn anthropic_requires_an_explicit_tool_name_and_unique_ids() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let call = json!({"type":"tool_use", "id":"tool_1", "name":"bash"});
+        for block in [
+            json!({"type":"tool_use","id":"tool_2"}),
+            json!({"type":"tool_use","name":"bash"}),
+            call.clone(),
+        ] {
+            let mut sse = String::new();
+            for (index, item) in [call.clone(), block].into_iter().enumerate() {
+                let event =
+                    json!({"type":"content_block_start", "index":index,"content_block":item});
+                sse.push_str(&format!("data: {event}\n\n"));
+            }
+            sse.push_str("data: {\"type\":\"message_stop\"}\n\n");
+            assert!(matches!(
+                parse_anthropic_sse_bytes(sse.as_bytes(), &tx),
+                Err(ProviderError::InvalidResponse(_))
+            ));
+        }
+        let valid = json!({"type":"content_block_start", "index":0,"content_block":call});
+        let sse = format!("data: {valid}\n\ndata: {{\"type\":\"message_stop\"}}\n\n");
+        assert_eq!(
+            parse_anthropic_sse_bytes(sse.as_bytes(), &tx)
+                .unwrap()
+                .tool_calls
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
