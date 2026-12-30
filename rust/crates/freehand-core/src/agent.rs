@@ -12,7 +12,7 @@ use crate::prompt::{build_context_block, render_runtime_prompt};
 use crate::providers::{
     call_provider_with_options, ProviderError, StreamDelta, TokenUsage, ToolCallRequest,
 };
-use crate::session::{SessionHandle, TokenTotals};
+use crate::session::{SessionHandle, SessionLocks, TokenTotals};
 use crate::snapshots::{ChangedFileInfo, SnapshotLimit, SnapshotManager};
 use crate::steering::{Steer, Steering};
 use crate::timings::{self, TurnTimings};
@@ -131,7 +131,7 @@ pub struct Agent {
     ws_disabled: bool,
     pub queue_id: Option<String>,
     // Keep ownership between the server's admission check and the worker starting the retry.
-    retry_lock: Option<[fs::File; 2]>,
+    retry_lock: Option<SessionLocks>,
 }
 
 impl Agent {

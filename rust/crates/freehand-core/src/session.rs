@@ -1031,7 +1031,19 @@ pub(crate) fn resolve_unique_dir(root: &Path, prefix: &str) -> Result<PathBuf> {
     found.ok_or_else(|| anyhow!("no session found matching '{prefix}'"))
 }
 
-pub(crate) fn lock_session(dir: &Path) -> Result<[fs::File; 2]> {
+pub(crate) struct SessionFileLock(fs::File);
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the file open until exec. Release our lock at the end of
+        // the operation, not when the last inherited descriptor happens to close.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) type SessionLocks = [SessionFileLock; 2];
+
+pub(crate) fn lock_session(dir: &Path) -> Result<SessionLocks> {
     if !fs::symlink_metadata(dir)?.is_dir() {
         bail!("Session directory has moved.");
     }
@@ -1043,7 +1055,7 @@ pub(crate) fn lock_session(dir: &Path) -> Result<[fs::File; 2]> {
                 && fs::symlink_metadata(&state)?.is_dir() => {}
         Err(e) => return Err(e.into()),
     }
-    let acquire = |name: &str| -> Result<fs::File> {
+    let acquire = |name: &str| -> Result<SessionFileLock> {
         let mut options = OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
@@ -1054,7 +1066,7 @@ pub(crate) fn lock_session(dir: &Path) -> Result<[fs::File; 2]> {
         let file = options.open(state.join(name))?;
         file.try_lock()
             .context("This session is busy in another Freehand process.")?;
-        Ok(file)
+        Ok(SessionFileLock(file))
     };
     Ok([acquire("session.lock")?, acquire("checkpoint.lock")?])
 }
@@ -1180,4 +1192,20 @@ fn file_mtime_f64(path: &Path) -> f64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn session_locks_are_released_even_with_inherited_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let locks = lock_session(dir.path()).unwrap();
+    // Like fork before exec, dup keeps the same open file description alive.
+    let inherited = locks.each_ref().map(|lock| lock.0.try_clone().unwrap());
+    assert!(lock_session(dir.path()).is_err());
+    drop(locks);
+    let next = lock_session(dir.path()).unwrap();
+    drop(inherited);
+    assert!(lock_session(dir.path()).is_err());
+    drop(next);
+    assert!(lock_session(dir.path()).is_ok());
 }
