@@ -1597,6 +1597,7 @@ fn parse_journal(
                 }
             }
             "tool" => {
+                pending_py_tool = None;
                 add_output(
                     json!({
                         "type": "tool",

@@ -1205,6 +1205,31 @@ mod tests {
 
         assert_eq!(res.status, "replied");
         assert_eq!(res.turns_used, 3);
+        let mut calls = Vec::new();
+        crate::session::read_jsonl(&agent.session.dir.join("log/journal.jsonl"), |v: Value| {
+            if v.get("call_id").is_some() {
+                calls.push((v["kind"].clone(), v["call_id"].clone()));
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            json!(calls),
+            json!([
+                ["tool_call", "c_bad"],
+                ["tool", "c_bad"],
+                ["tool_call", "c_good"],
+                ["tool", "c_good"]
+            ])
+        );
+        assert_eq!(
+            agent
+                .session
+                .read_journal_history()
+                .iter()
+                .filter(|v| v["type"] == "tool")
+                .count(),
+            2
+        );
         let mut totals = Vec::new();
         while let Ok(event) = ev_rx.try_recv() {
             if let AgentEvent::Usage(u) = event {

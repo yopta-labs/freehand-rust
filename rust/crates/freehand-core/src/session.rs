@@ -505,8 +505,40 @@ impl SessionHandle {
     }
 
     pub fn append_journal(&self, kind: &str, turn: u64, payload: Value) {
-        let j_path = self.dir.join("log").join("journal.jsonl");
-        let _ = fs::create_dir_all(self.dir.join("log"));
+        let _ = self.write_journal(kind, turn, payload, false);
+    }
+
+    pub(crate) fn checkpoint_event(&self, kind: &str, payload: Value) -> Result<()> {
+        self.write_journal(kind, self.meta.turn, payload, true)
+            .context(
+                "Could not save an execution checkpoint. Check session storage before continuing.",
+            )
+    }
+
+    fn write_journal(&self, kind: &str, turn: u64, payload: Value, durable: bool) -> Result<()> {
+        let log = self.dir.join("log");
+        fs::create_dir_all(&log)?;
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(log.join("journal.jsonl"))?;
+        // A crash mid-write must not consume the next checkpoint as part of a torn record.
+        use std::io::{Read, Seek, SeekFrom};
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                file.write_all(b"\n")?;
+            }
+        }
         let mut obj = match payload {
             Value::Object(m) => m,
             _ => Map::new(),
@@ -514,12 +546,13 @@ impl SessionHandle {
         obj.insert("ts".into(), json!(now_unix()));
         obj.insert("turn".into(), json!(turn));
         obj.insert("kind".into(), json!(kind));
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(j_path) {
-            if let Ok(mut line) = serde_json::to_vec(&Value::Object(obj)) {
-                line.push(b'\n');
-                let _ = f.write_all(&line);
-            }
+        let mut line = serde_json::to_vec(&obj)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        if durable {
+            file.sync_data()?;
         }
+        Ok(())
     }
 
     pub fn read_journal_history(&self) -> Vec<Value> {
@@ -586,6 +619,7 @@ impl SessionHandle {
                     }
                 }
                 "tool" => {
+                    pending_py_tool = None;
                     events.push(json!({
                         "type": "tool",
                         "name": v.get("name").and_then(|s| s.as_str()).unwrap_or("bash"),

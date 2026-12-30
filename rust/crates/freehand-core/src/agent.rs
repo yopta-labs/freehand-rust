@@ -575,7 +575,7 @@ impl Agent {
             self.session.meta.turn += 1;
             step_turns += 1;
             self.apply_usage(&turn_out.usage, cred.is_chatgpt_plan);
-            let _ = self.session.save_meta();
+            self.session.save_meta()?;
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
 
             // A successful chained response already contains this user item in its transcript.
@@ -625,6 +625,13 @@ impl Agent {
                 let args_val: Value = serde_json::from_str(&tc.arguments)
                     .unwrap_or_else(|_| json!({ "raw": tc.arguments }));
 
+                // Persist intent before hooks or the shell can produce any side effects.
+                self.session.checkpoint_event(
+                    "tool_call",
+                    json!({
+                        "call_id":tc.call_id, "name":tc.name, "args":args_val,
+                    }),
+                )?;
                 emit(AgentEvent::ToolStart {
                     call_id: tc.call_id.clone(),
                     name: tc.name.clone(),
@@ -724,9 +731,8 @@ impl Agent {
                     &output_for_model,
                 );
 
-                self.session.append_journal(
+                self.session.checkpoint_event(
                     "tool",
-                    self.session.meta.turn,
                     json!({
                         "call_id": tc.call_id,
                         "name": tc.name,
@@ -735,7 +741,7 @@ impl Agent {
                         "status": status_label,
                         "output": output_for_model,
                     }),
-                );
+                )?;
 
                 emit(AgentEvent::ToolEnd {
                     call_id: tc.call_id.clone(),

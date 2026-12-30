@@ -353,6 +353,11 @@ impl TranscriptManager {
                 let Ok(entry) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                if entry["kind"] == "tool_call" && entry["turn"] == turn {
+                    if let Some(id) = entry["call_id"].as_str() {
+                        outputs.remove(id);
+                    }
+                }
                 if entry["kind"] == "tool" && entry["turn"] == turn {
                     if let (Some(id), Some(text)) =
                         (entry["call_id"].as_str(), entry["output"].as_str())
@@ -1064,6 +1069,8 @@ mod recovery_tests {
             concat!(
                 "{\"kind\":\"tool\",\"turn\":3,\"call_id\":\"a\",\"output\":\"committed\"}\n",
                 "{\"kind\":\"tool\",\"turn\":2,\"call_id\":\"b\",\"output\":\"wrong\"}\n",
+                "{\"kind\":\"tool\",\"turn\":3,\"call_id\":\"b\",\"output\":\"stale\"}\n",
+                "{\"kind\":\"tool_call\",\"turn\":3,\"call_id\":\"b\"}\n",
                 "{\"kind\":\"to"
             ),
         )?;
