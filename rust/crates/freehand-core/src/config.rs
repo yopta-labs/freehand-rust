@@ -906,8 +906,18 @@ pub fn lookup_pricing(cfg: &SessionConfig, input_tokens: u64) -> Option<TokenPri
                 .or_else(|| doc["models"].get(&m))
                 .and_then(|v| v.get("pricing"))
         };
-        if let Some(rates) = entry.and_then(|v| serde_json::from_value(v.clone()).ok()) {
-            return Some(rates);
+        if let Some(base) = entry {
+            let rates = base["tiers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tier| Some((tier["above"].as_u64()?, tier)))
+                .filter(|(above, _)| input_tokens > *above)
+                .max_by_key(|(above, _)| *above)
+                .map_or(base, |(_, tier)| tier);
+            if let Ok(price) = serde_json::from_value(rates.clone()) {
+                return Some(price);
+            }
         }
     }
     let per_million = |inp: f64, cached: f64, write: f64, out: f64| TokenPricing {

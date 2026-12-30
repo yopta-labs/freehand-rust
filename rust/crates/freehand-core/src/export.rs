@@ -311,6 +311,7 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
                 }
             }
             "tool" => {
+                pending_py_tool = None;
                 let args = ev.get("args");
                 let cmd = args
                     .and_then(|a| a.get("command").and_then(|c| c.as_str()))
@@ -339,8 +340,12 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
                 });
             }
             "tool_call" => {
-                let raw_args = ev.get("args").and_then(|s| s.as_str()).unwrap_or("{}");
-                let parsed: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+                let raw_args = ev["args"].as_str().unwrap_or("{}");
+                let parsed = if ev["args"].is_object() {
+                    ev["args"].clone()
+                } else {
+                    serde_json::from_str(raw_args).unwrap_or(Value::Null)
+                };
                 let cmd = parsed
                     .get("command")
                     .and_then(|c| c.as_str())

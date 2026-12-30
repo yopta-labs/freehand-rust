@@ -938,6 +938,38 @@ fn parse_effort_levels(options: Option<&Value>) -> Option<String> {
     Some(ordered.join(" "))
 }
 
+fn catalog_rates(cost: &Value) -> Option<Value> {
+    let input = cost["input"].as_f64()?;
+    let output = cost["output"].as_f64()?;
+    let read = cost["cache_read"].as_f64().unwrap_or(0.0);
+    let write = cost["cache_write"].as_f64().unwrap_or(input);
+    if [input, output, read, write].iter().any(|v| *v < 0.) {
+        return None;
+    }
+    Some(
+        json!({"input":input/1e6,"output":output/1e6,"cached_input":read/1e6,"cache_write":write/1e6}),
+    )
+}
+
+fn catalog_price(cost: &Value) -> Option<Value> {
+    let mut base = catalog_rates(cost)?;
+    let mut tiers = Vec::new();
+    for tier in cost["tiers"].as_array().into_iter().flatten() {
+        if tier["tier"]["type"] != "context" {
+            continue;
+        }
+        if let (Some(size), Some(mut rates)) = (tier["tier"]["size"].as_u64(), catalog_rates(tier))
+        {
+            rates["above"] = json!(size);
+            tiers.push(rates);
+        }
+    }
+    if !tiers.is_empty() {
+        base["tiers"] = Value::Array(tiers);
+    }
+    Some(base)
+}
+
 const CATALOG_TTL: f64 = 86400.;
 const CATALOG_RETRY: f64 = 3600.;
 
@@ -1117,36 +1149,8 @@ pub fn sync_models_catalog_from_value(catalog: &Value) -> Result<usize> {
                     extra.insert("display_name".into(), json!(disp.trim()));
                 }
             }
-            if let Some(cost) = info.get("cost").and_then(|c| c.as_object()) {
-                if let (Some(inp), Some(out)) = (
-                    cost.get("input").and_then(|v| v.as_f64()),
-                    cost.get("output").and_then(|v| v.as_f64()),
-                ) {
-                    let inp_tok = inp / 1_000_000.0;
-                    let out_tok = out / 1_000_000.0;
-                    let cr_tok = cost
-                        .get("cache_read")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0)
-                        / 1_000_000.0;
-                    let cw_tok = cost
-                        .get("cache_write")
-                        .and_then(|v| v.as_f64())
-                        .map(|w| w / 1_000_000.0)
-                        .unwrap_or(inp_tok);
-                    if [inp_tok, out_tok, cr_tok, cw_tok].iter().any(|v| *v < 0.0) {
-                        continue;
-                    }
-                    extra.insert(
-                        "pricing".into(),
-                        json!({
-                            "input": inp_tok,
-                            "cached_input": cr_tok,
-                            "cache_write": cw_tok,
-                            "output": out_tok,
-                        }),
-                    );
-                }
+            if let Some(price) = catalog_price(&info["cost"]) {
+                extra.insert("pricing".into(), price);
             }
             services.entry(service_key.clone()).or_default().insert(
                 slug.clone(),

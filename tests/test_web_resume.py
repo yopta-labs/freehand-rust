@@ -76,3 +76,66 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
             assert not page.exceptions
         finally:
             server.shutdown()
+
+
+def test_killed_during_tool_keeps_previous_result_and_never_reruns_unknown_command(page):
+    import time
+
+    seen = []
+    work = Path(page.project)
+
+    def call(key, command):
+        return dict(type='function_call', call_id=key, name='bash', arguments=json.dumps(dict(command=command)))
+
+    class Responses(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['input'])
+            if len(seen) == 1:
+                output = [call('saved', 'printf x >> ran; printf result-one'),
+                          call('uncertain', 'printf y >> ran; for i in {1..120}; do '
+                               'test -f release && break; sleep 0.1; done')]
+            else:
+                output = [dict(type='message', role='assistant', content=[dict(type='output_text', text='Complete')])]
+            event = dict(type='response.completed', response=dict(output=output))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            sid = page.create_session()
+            folder = page.home / 'sessions' / sid
+            cfg = folder / 'config.json'
+            data = json.loads(cfg.read_text())
+            data.update(api_base=f'http://127.0.0.1:{server.server_port}/v1', mid_turn_steering=False)
+            cfg.write_text(json.dumps(data))
+            page.eval(f'openSession("{sid}")')
+            page.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
+            page.eval("setInput('run once'); send()")
+            deadline = time.monotonic() + 10
+            while not (work / 'ran').exists() or (work / 'ran').read_bytes() != b'xy':
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            page.restart()
+            (work / 'release').touch()
+            records = [json.loads(row) for row in (folder / 'log/journal.jsonl').read_text().splitlines()]
+            assert [(e['kind'], e['call_id']) for e in records if 'call_id' in e] == [
+                ('tool_call', 'saved'), ('tool', 'saved'), ('tool_call', 'uncertain')]
+            page.eval(f'openSession("{sid}")')
+            page.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
+            assert len(seen) == 1
+            page.eval("setInput('inspect results'); send()")
+            page.wait_for("!view.state.busy && log.innerText.includes('Complete')")
+            assert len(seen) == 2
+            results = [v for v in seen[1] if v.get('type') == 'function_call_output']
+            assert [v['call_id'] for v in results] == ['saved', 'uncertain']
+            assert 'result-one' in results[0]['output'] and 'unknown' in results[1]['output']
+            assert (work / 'ran').read_bytes() == b'xy'
+        finally:
+            (work / 'release').touch()
+            server.shutdown()

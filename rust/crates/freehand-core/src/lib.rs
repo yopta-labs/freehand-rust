@@ -1292,7 +1292,7 @@ mod tests {
         assert!(html.contains("<!doctype html>"));
         assert!(html.contains("prefers-color-scheme: dark"));
         assert!(html.contains("details class=\"tool thinking\""));
-        assert!(html.contains("details class=\"tool bad\""));
+        assert_eq!(html.matches("details class=\"tool bad\"").count(), 1);
         assert!(html.contains("data:image/png;base64,"));
         assert!(html.contains("<strong>safely</strong>"));
 
@@ -1545,14 +1545,16 @@ for raw in sys.stdin:
         fs::write(&config, json!({"model_catalog_url":url}).to_string()).unwrap();
         let server = tokio::spawn(async move {
             for body in [json!({"openai":{"api":"https://api.openai.com/v1","models":{"gpt-6-test":{
-                    "cost":{"input":7,"output":10},"limit":{"context":100000}}}},
+                    "cost":{"input":7,"output":10,"tiers":[
+                        {"tier":{"type":"context","size":100},"input":14,"output":20}]},"limit":{"context":100000}}}},
                 "alt":{"api":"https://other.invalid","models":{"gpt-6-test":{"cost":{"input":9,"output":10}}}}
             }).to_string(),"invalid".into()] {
                 let (mut socket,_)=listener.accept().await.unwrap();
                 let headers=read_full_http_request(&mut socket).await.to_lowercase();
                 assert!(headers.starts_with("get /catalog "));
                 assert!(!headers.contains("authorization") && !headers.contains("session_id"));
-                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",body.len(),body);
+                socket.write_all(reply.as_bytes()).await.unwrap();
             }
         });
         assert_eq!(refresh_catalog_if_due().await.unwrap(), 1);
@@ -1564,6 +1566,10 @@ for raw in sys.stdin:
             crate::config::lookup_pricing(cfg, 100).unwrap().input
         };
         assert_eq!(price(&cfg), 7e-6);
+        assert_eq!(
+            crate::config::lookup_pricing(&cfg, 101).unwrap().input,
+            14e-6
+        );
         cfg.api_base = "https://other.invalid/v1".into();
         assert_eq!(price(&cfg), 9e-6);
         cfg.pricing_per_token = Some(Default::default());
