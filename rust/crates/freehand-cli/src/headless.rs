@@ -161,6 +161,9 @@ pub async fn run_headless(
                         "type": "compaction",
                         "note": note,
                     })),
+                    AgentEvent::SnapshotWarning { detail } => Some(json!({
+                        "type": "snapshot_warning", "detail": detail,
+                    })),
                     AgentEvent::TransportFallback { message, detail } => Some(json!({
                         "type": "transport_fallback",
                         "message": message,
@@ -210,6 +213,9 @@ pub async fn run_headless(
                     }
                     AgentEvent::Compaction { note } => {
                         eprintln!("\x1b[33m✂ {note}\x1b[0m");
+                    }
+                    AgentEvent::SnapshotWarning { detail } => {
+                        eprintln!("\x1b[33mFile Undo unavailable for this turn. {detail}\x1b[0m");
                     }
                     AgentEvent::TransportFallback { message, detail } => {
                         eprintln!("\x1b[33m[fallback] {message} ({detail})\x1b[0m");

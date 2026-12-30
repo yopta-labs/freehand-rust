@@ -184,7 +184,7 @@
     + "#side .name,.project-text,.tab-name,.voice-device,[translate=no],.wb-error";
   const roots = ".web-ref,.code-tools,#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,"
     + "#log .welcome,#log details.work > summary,#log .turn > summary,#log .step.asked > summary,"
-    + "#log .retry-status,"
+    + "#log .retry-status,#log .snapshot-warning,"
     + "#log .note.queued,#log .receipt .again,"
     + "#log .transport-warning,#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   const pending = new Set();

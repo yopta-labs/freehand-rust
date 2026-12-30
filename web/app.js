@@ -2009,6 +2009,13 @@ function showEvent(ev) {
       endGroup();
       if (ev.summary.trim()) add(sayNode(ev.summary, "say finish"));
       break;
+    case "snapshot_warning": {
+      const note = el("div", "note snapshot-warning");
+      note.setAttribute("role", "status");
+      note.append(el("span", "", "File Undo unavailable for this turn."), el("div", "snapshot-detail", ev.detail));
+      add(note);
+      break;
+    }
     case "changes":
       closeBlocks();
       endGroup();

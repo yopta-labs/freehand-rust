@@ -659,6 +659,11 @@ impl TuiApp {
                     "Transport fallback: {message} ({detail})"
                 )));
             }
+            AgentEvent::SnapshotWarning { detail } => {
+                self.entries.push(ChatEntry::Notice(format!(
+                    "File Undo unavailable for this turn. {detail}"
+                )));
+            }
             AgentEvent::Changes { files, .. } => {
                 if !files.is_empty() {
                     let summary: Vec<String> = files

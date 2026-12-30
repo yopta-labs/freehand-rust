@@ -800,6 +800,9 @@ impl SessionController {
                 }
                 self.emit(ev);
             }
+            AgentEvent::SnapshotWarning { detail } => {
+                self.emit(json!({"type":"snapshot_warning", "detail":detail}));
+            }
             AgentEvent::Changes { files, commit, to } => {
                 {
                     let g = self.inner.lock().unwrap();
@@ -1944,6 +1947,9 @@ fn parse_journal(
                     "at": at,
                 }));
             }
+            "snapshot_warning" => events.push(json!({
+                "type": "snapshot_warning", "detail": v["detail"], "at": at,
+            })),
             "changes" => {
                 events.push(json!({
                     "type": "changes",

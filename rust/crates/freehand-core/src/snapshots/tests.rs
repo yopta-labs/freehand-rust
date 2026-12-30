@@ -520,3 +520,53 @@ async fn gc_never_follows_linked_session_metadata_or_manages_a_projects_dot_git(
     assert!(pinned(&s, &cp.commit));
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_start_cannot_silently_substitute_a_previous_turn() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let file = s.workdir.join("notes");
+    let old = s.checkpoint("initial")?.unwrap();
+    fs::write(&file, "keep")?;
+    s.finish_checkpoint()?;
+    // Reproduce a writer failing to get the Git index without allocating another 100 MiB.
+    let lock = s.shadow_git.as_ref().unwrap().join("index.lock");
+    fs::write(&lock, "locked")?;
+    fs::write(s.workdir.join("new"), "turn two")?;
+    assert!(s.checkpoint("cannot capture").is_err());
+    fs::remove_file(lock)?;
+    assert!(s.diff_commits(None, None)?.files.is_empty());
+    assert!(s.undo(true).is_err());
+    assert!(s.revert_specific_files(&["notes".into()]).is_err());
+    s.checkpoint("third")?;
+    fs::write(&file, "third")?;
+    s.finish_checkpoint()?;
+    assert!(s.rewind_code_to(&old.commit, true).is_err());
+    s.undo(false)?;
+    assert_eq!(fs::read_to_string(file)?, "keep");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_import_does_not_consume_restore_budget_or_enter_the_index() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let note = s.workdir.join("notes");
+    fs::write(&note, "before")?;
+    let start = s.checkpoint("edit")?.unwrap();
+    fs::write(&note, "agent")?;
+    s.finish_checkpoint()?;
+    for i in 0..11 {
+        sized(&s.workdir.join(format!("local-{i}")), 10 * MIB)?;
+    }
+    fs::write(&note, "later")?;
+    assert!(s.rewind_preview_commit(&start.commit)?[0].conflict);
+    s.undo(true)?;
+    assert_eq!(fs::read_to_string(&note)?, "before");
+    s.put_back()?;
+    assert_eq!(fs::read_to_string(&note)?, "later");
+    let tracked = s.run_git(s.shadow_git.as_ref().unwrap(), &["ls-files", "--cached"])?;
+    assert_eq!(tracked, b"notes\n");
+    assert_eq!(fs::metadata(s.workdir.join("local-0"))?.len(), 10 * MIB);
+    Ok(())
+}

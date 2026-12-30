@@ -19,6 +19,14 @@ use capture::project_git;
 const MIB: u64 = 1024 * 1024;
 const MAX_TURN_BYTES: u64 = 100 * MIB;
 const MIN_FREE_BYTES: u64 = 512 * MIB;
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SnapshotLimit {
+    #[error("Not enough disk space for file history (512 MiB reserve).")]
+    Disk,
+    #[error("Changes exceed the 100 MiB file snapshot budget for this turn.")]
+    Budget,
+}
+
 const ALWAYS_LEFT_OUT: &[&str] = &[
     "node_modules/",
     ".venv/",
@@ -47,6 +55,8 @@ pub struct SnapshotEntry {
     pub ignored: Vec<String>,
     #[serde(default)]
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gap_after: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,12 +281,23 @@ impl SnapshotManager {
         let mut entries = self.try_entries()?;
         let shadow = self.ensure_repo()?;
         let short_label: String = label.chars().take(200).collect();
-        let before = self.capture(&shadow, "before turn", MAX_TURN_BYTES)?;
+        let before = match self.capture(&shadow, "before turn", MAX_TURN_BYTES) {
+            Ok(capture) => capture,
+            Err(err) => {
+                // A failed start must not make /undo silently select the previous successful turn.
+                if let Some(last) = entries.last_mut() {
+                    last.gap_after = true;
+                    self.save_entries(&entries)?;
+                }
+                return Err(err);
+            }
+        };
         let now = now_f64();
         let entry = SnapshotEntry {
             ignored: before.ignored,
             commit: before.commit,
             bytes: before.bytes,
+            gap_after: false,
             label: short_label,
             time: now,
             owner: self.session_id.clone(),
@@ -343,6 +364,9 @@ impl SnapshotManager {
         let Some(last) = entries.last() else {
             return Ok(DiffReport::default());
         };
+        if from_commit.is_none() && last.gap_after {
+            return Ok(DiffReport::default());
+        }
         let from = from_commit.unwrap_or(&last.commit);
         let Some(to) = to_commit.or(last.end.as_deref()) else {
             return Ok(DiffReport::default());
@@ -478,6 +502,9 @@ impl SnapshotManager {
         let (entry, _) = std::str::from_utf8(&raw)?
             .split_once('\t')
             .context("missing tree entry")?;
+        if entry.starts_with("160000 ") {
+            return Err(nested_repository(rel));
+        }
         if !entry.contains(" blob ") {
             bail!("Refusing to replace a directory or nested Git repository: {rel}");
         }
@@ -701,7 +728,7 @@ impl SnapshotManager {
 
         if !conflicts.is_empty() {
             backup.restored_commit = Some(
-                self.capture(&shadow, "after forced restore", MAX_TURN_BYTES)?
+                self.capture_restore(&shadow, "after forced restore", &conflicts)?
                     .commit,
             );
             write_atomic_0600(&backup_path, &serde_json::to_vec_pretty(&backup)?)?;
@@ -755,7 +782,7 @@ impl SnapshotManager {
             .restored_commit
             .as_deref()
             .context("Incomplete restore. Review your files before restoring.")?;
-        let current = self.capture(&shadow, "before put back", MAX_TURN_BYTES)?;
+        let current = self.capture_restore(&shadow, "before put back", &backup.paths)?;
         let now = current.commit;
         for rel in &backup.paths {
             validate_safe_rel_path(&self.workdir, rel)?;
@@ -871,6 +898,9 @@ impl SnapshotManager {
         if slice.is_empty() {
             return Ok((String::new(), Vec::new()));
         }
+        if slice.iter().any(|entry| entry.gap_after) {
+            bail!("A later turn has no file snapshot. Nothing was restored.");
+        }
         if slice
             .iter()
             .any(|entry| entry.end.as_deref().is_none_or(str::is_empty))
@@ -889,7 +919,8 @@ impl SnapshotManager {
             }
         }
 
-        let current = self.capture(shadow, "before safe restore", MAX_TURN_BYTES)?;
+        let owned_paths: Vec<_> = owned_paths.into_iter().collect();
+        let current = self.capture_restore(shadow, "before safe restore", &owned_paths)?;
         let now_commit = current.commit;
         let first_commit = &slice[0].commit;
         let mut steps = Vec::new();
@@ -1132,6 +1163,12 @@ fn omitted(names: &[String], rel: &str) -> bool {
         .any(|name| name == rel || (name.ends_with('/') && rel.starts_with(name)))
 }
 
+fn nested_repository(rel: &str) -> anyhow::Error {
+    anyhow!("Cannot restore files: nested Git repository at {rel}. The checkpoint does not contain its files or \
+        history. No files were changed; checkpoints were kept. Restore other files individually or use Git \
+        for this repository.")
+}
+
 fn validate_safe_rel_path(workdir: &Path, rel: &str) -> Result<()> {
     let p = Path::new(rel);
     if p.is_absolute() {
@@ -1159,10 +1196,11 @@ fn validate_safe_rel_path(workdir: &Path, rel: &str) -> Result<()> {
             }
             Ok(meta) if meta.is_dir() => {
                 match fs::symlink_metadata(current.join(".git")) {
-                    Ok(_) => bail!(
-                        "Cannot restore files: nested Git repository at {}.",
-                        current.display()
-                    ),
+                    Ok(_) => {
+                        return Err(nested_repository(
+                            &current.strip_prefix(workdir)?.to_string_lossy(),
+                        ))
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }

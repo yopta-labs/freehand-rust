@@ -11,6 +11,12 @@ pub(super) struct Capture {
     pub bytes: u64,
 }
 
+struct Scan {
+    ignored: BTreeSet<String>,
+    remove: BTreeSet<String>,
+    changed: BTreeSet<String>,
+}
+
 pub fn disk_free_bytes(path: &Path) -> std::io::Result<u64> {
     #[cfg(unix)]
     {
@@ -59,7 +65,7 @@ pub fn disk_free_bytes(path: &Path) -> std::io::Result<u64> {
 
 fn check_space(available: u64, additional: u64) -> Result<()> {
     if available < MIN_FREE_BYTES + additional {
-        bail!("Not enough disk space for file history (512 MiB reserve).");
+        bail!(SnapshotLimit::Disk);
     }
     Ok(())
 }
@@ -180,10 +186,7 @@ impl SnapshotManager {
         Ok(upgrade || empty)
     }
 
-    pub(super) fn capture(&self, shadow: &Path, msg: &str, budget: u64) -> Result<Capture> {
-        let available = disk_free_bytes(shadow)?;
-        check_space(available, 0)?;
-        let upgrade = self.prepare_index(shadow)?;
+    fn scan(&self, shadow: &Path, upgrade: bool) -> Result<Scan> {
         let private = fs::canonicalize(freehand_home())?;
         let private = private.strip_prefix(&self.workdir).ok();
         let mut scope = vec!["--"];
@@ -237,6 +240,46 @@ impl SnapshotManager {
                     changed.insert(path);
                 }
             }
+        }
+        Ok(Scan {
+            ignored,
+            remove,
+            changed,
+        })
+    }
+
+    pub(super) fn capture(&self, shadow: &Path, msg: &str, budget: u64) -> Result<Capture> {
+        self.capture_paths(shadow, msg, budget, None)
+    }
+
+    pub(super) fn capture_restore(
+        &self,
+        shadow: &Path,
+        msg: &str,
+        paths: &[String],
+    ) -> Result<Capture> {
+        let selected = paths.iter().map(String::as_str).collect();
+        self.capture_paths(shadow, msg, MAX_TURN_BYTES, Some(&selected))
+    }
+
+    fn capture_paths(
+        &self,
+        shadow: &Path,
+        msg: &str,
+        budget: u64,
+        paths: Option<&BTreeSet<&str>>,
+    ) -> Result<Capture> {
+        let available = disk_free_bytes(shadow)?;
+        check_space(available, 0)?;
+        let upgrade = self.prepare_index(shadow)?;
+        let Scan {
+            mut ignored,
+            mut remove,
+            mut changed,
+        } = self.scan(shadow, upgrade)?;
+        // A restore only consults files in its plan. Leave unrelated user imports dirty for the next turn.
+        if let Some(paths) = paths.filter(|_| !upgrade) {
+            changed.retain(|name| paths.contains(name.trim_end_matches('/')));
         }
         let scratch = tempfile::Builder::new()
             .prefix("stage-")
@@ -297,7 +340,7 @@ impl SnapshotManager {
                 continue;
             }
             if meta.len() > budget - bytes {
-                bail!("Changes exceed the 100 MiB file snapshot budget for this turn.");
+                bail!(SnapshotLimit::Budget);
             }
             check_space(available, 2 * (bytes + meta.len()))?;
             let target = scratch.path().join(blobs.len().to_string());

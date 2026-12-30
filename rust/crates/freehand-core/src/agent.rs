@@ -13,7 +13,7 @@ use crate::providers::{
     call_provider_with_options, ProviderError, StreamDelta, TokenUsage, ToolCallRequest,
 };
 use crate::session::{SessionHandle, TokenTotals};
-use crate::snapshots::{ChangedFileInfo, SnapshotManager};
+use crate::snapshots::{ChangedFileInfo, SnapshotLimit, SnapshotManager};
 use crate::steering::{Steer, Steering};
 use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
 use anyhow::Result;
@@ -73,6 +73,9 @@ pub enum AgentEvent {
     },
     TransportFallback {
         message: String,
+        detail: String,
+    },
+    SnapshotWarning {
         detail: String,
     },
     Changes {
@@ -259,6 +262,20 @@ impl Agent {
             .await
     }
 
+    fn snapshot_warning(&self, err: &anyhow::Error, emit: &impl Fn(AgentEvent)) {
+        // Git errors may contain arbitrary paths and command arguments, not safe journal text.
+        let detail = err
+            .downcast_ref::<SnapshotLimit>()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "Could not save the file snapshot.".to_owned());
+        self.session.append_journal(
+            "snapshot_warning",
+            self.session.meta.turn,
+            json!({"detail":detail}),
+        );
+        emit(AgentEvent::SnapshotWarning { detail });
+    }
+
     /// Executes one full interactive or headless user turn (potentially many ReAct model+bash iterations)
     /// until the model replies without calling `bash`, hits `max_turns`, errors, or is interrupted.
     pub async fn run_turn(
@@ -300,20 +317,23 @@ impl Agent {
         }
 
         // 2. Take shadow-git pre-turn snapshot and push user message
-        let mut checkpoint_commit = None;
+        // A retry starts a new file boundary. Edits made offline belong to the user.
+        let label = if resuming {
+            Some("Try again")
+        } else {
+            user_input.as_ref().map(|input| input.text.as_str())
+        };
+        let checkpoint = label.map_or(Ok(None), |text| self.snapshots.checkpoint(text));
+        let checkpoint_commit = checkpoint
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|cp| cp.commit.clone());
         if resuming {
-            // File edits made while offline are not changes made by the resumed agent.
-            if let Ok(Some(cp)) = self.snapshots.checkpoint("Try again") {
-                checkpoint_commit = Some(cp.commit);
-            }
             self.session
                 .append_journal("turn_resume", self.session.meta.turn, json!({}));
         }
         if let Some(input) = user_input {
-            if let Ok(Some(cp)) = self.snapshots.checkpoint(&input.text) {
-                checkpoint_commit = Some(cp.commit);
-            }
-
             // Auto-title session from first user message if untitled
             if self.session.record.title.trim().is_empty() && !input.text.trim().is_empty() {
                 let title = derive_title(&input.text);
@@ -372,6 +392,9 @@ impl Agent {
             });
         }
 
+        if let Err(err) = checkpoint {
+            self.snapshot_warning(&err, &emit);
+        }
         self.session.meta.extra.remove("failed_request");
         self.session.meta.status = "running".into();
         self.session.save_meta()?;
@@ -803,19 +826,23 @@ impl Agent {
 
         // Finalize shadow-git turn snapshot & emit file changes summary
         if checkpoint_commit.is_some() {
-            if let Ok(Some((start_sha, end_sha))) = self.snapshots.finish_checkpoint() {
-                if let Ok(diff) = self
-                    .snapshots
-                    .diff_commits(Some(&start_sha), Some(&end_sha))
-                {
-                    if !diff.files.is_empty() {
-                        emit(AgentEvent::Changes {
-                            files: diff.files,
-                            commit: Some(start_sha),
-                            to: Some(end_sha),
-                        });
+            match self.snapshots.finish_checkpoint() {
+                Ok(Some((start_sha, end_sha))) => {
+                    if let Ok(diff) = self
+                        .snapshots
+                        .diff_commits(Some(&start_sha), Some(&end_sha))
+                    {
+                        if !diff.files.is_empty() {
+                            emit(AgentEvent::Changes {
+                                files: diff.files,
+                                commit: Some(start_sha),
+                                to: Some(end_sha),
+                            });
+                        }
                     }
                 }
+                Ok(None) => self.snapshot_warning(&anyhow::anyhow!("Missing checkpoint"), &emit),
+                Err(err) => self.snapshot_warning(&err, &emit),
             }
         }
 

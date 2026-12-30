@@ -485,9 +485,9 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .retry-title .link { margin-left: auto; }
 .retry-count, .retry-countdown { font-variant-numeric: tabular-nums; }
 .retry-countdown { color: var(--muted); font-size: 13px; }
-.diagnostic { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto;
+.diagnostic, .snapshot-detail { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto;
               font-size: 13px; margin-top: 6px; color: var(--muted); }
-.transport-warning { border-left: 3px solid var(--amber); padding-left: 14px; }
+.transport-warning, .snapshot-warning { border-left: 3px solid var(--amber); padding-left: 14px; }
 .turn[open] { border-bottom: 1px solid var(--hair); padding-bottom: 10px; margin-bottom: 16px; }
 .turn > .body { max-height: min(320px, 50vh); overflow: auto; overscroll-behavior: contain;
                 scrollbar-width: thin; padding-right: 10px; }

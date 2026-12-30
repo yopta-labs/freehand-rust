@@ -863,6 +863,12 @@ export default {
       + "области, на которые нет ссылок.",
   "No project matches": "Подходящих проектов нет",
   "No projects yet": "Проектов пока нет",
+  "File Undo unavailable for this turn.": "Для этого хода откат файлов недоступен.",
+  "Could not save the file snapshot.": "Не удалось сохранить снимок файлов.",
+  "Not enough disk space for file history (512 MiB reserve).":
+    "Недостаточно места для истории файлов. На диске должно остаться не менее 512 МиБ.",
+  "Changes exceed the 100 MiB file snapshot budget for this turn.":
+    "Объём изменений превышает лимит снимка в 100 МиБ на ход.",
   "No saved file checkpoint for this message.": "Для этого сообщения нет сохранённой контрольной точки файлов.",
   "No session yet": "Сессия ещё не начата",
   "No sessions yet": "Сессий пока нет",
