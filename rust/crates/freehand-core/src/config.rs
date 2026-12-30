@@ -687,14 +687,38 @@ pub fn icons_json() -> &'static Value {
     })
 }
 
+pub fn model_cache() -> Option<std::sync::Arc<Value>> {
+    // Avoid parsing a multi-megabyte catalog for every status change or streaming event.
+    use std::sync::{Arc, Mutex};
+    struct Cached {
+        path: PathBuf,
+        modified: std::time::SystemTime,
+        data: Arc<Value>,
+    }
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let path = freehand_home().join("models.json");
+    let mut slot = CACHE.lock().ok()?;
+    let modified = fs::metadata(&path).ok()?.modified().ok()?;
+    if let Some(hit) = &*slot {
+        if path == hit.path && modified == hit.modified {
+            return Some(hit.data.clone());
+        }
+    }
+    let data: Arc<Value> = Arc::new(serde_json::from_slice(&fs::read(&path).ok()?).ok()?);
+    *slot = Some(Cached {
+        path,
+        modified,
+        data: data.clone(),
+    });
+    Some(data)
+}
+
 pub fn lookup_model_metadata(model: &str) -> ModelMetadata {
     let root = metadata_json();
     let clean = model.split('/').next_back().unwrap_or(model);
 
     // Prefer synced ~/.freehand/models.json overrides if present
-    let synced_cache: Option<Value> = fs::read_to_string(freehand_home().join("models.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let synced_cache = model_cache();
     let synced_entry = synced_cache
         .as_ref()
         .and_then(|c| c.get("models"))
@@ -863,6 +887,29 @@ pub fn lookup_pricing(cfg: &SessionConfig, input_tokens: u64) -> Option<TokenPri
         .next_back()
         .unwrap_or(&cfg.model)
         .to_lowercase();
+    if let Some(doc) = model_cache() {
+        let base = cfg
+            .extra
+            .get("gateway")
+            .and_then(|v| v["api_base"].as_str())
+            .unwrap_or(&cfg.api_base);
+        let host = url::Url::parse(base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        // A gateway can charge different rates for the very same model slug.
+        let entry = if let Some(services) = doc.get("services") {
+            host.and_then(|h| services.get(h))
+                .and_then(|v| v.get(&cfg.model))
+        } else {
+            doc["models"]
+                .get(&cfg.model)
+                .or_else(|| doc["models"].get(&m))
+                .and_then(|v| v.get("pricing"))
+        };
+        if let Some(rates) = entry.and_then(|v| serde_json::from_value(v.clone()).ok()) {
+            return Some(rates);
+        }
+    }
     let per_million = |inp: f64, cached: f64, write: f64, out: f64| TokenPricing {
         input: inp / 1_000_000.0,
         cached_input: cached / 1_000_000.0,
@@ -901,21 +948,6 @@ pub fn lookup_pricing(cfg: &SessionConfig, input_tokens: u64) -> Option<TokenPri
     } else if m.contains("deepseek") {
         Some(per_million(0.55, 0.14, 0.0, 2.19))
     } else {
-        // Check ~/.freehand/models.json if synced
-        let models_file = freehand_home().join("models.json");
-        if let Ok(raw) = fs::read_to_string(models_file) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(p) = v
-                    .get("models")
-                    .and_then(|mm| mm.get(&cfg.model).or_else(|| mm.get(&m)))
-                    .and_then(|entry| entry.get("pricing"))
-                {
-                    if let Ok(tp) = serde_json::from_value::<TokenPricing>(p.clone()) {
-                        return Some(tp);
-                    }
-                }
-            }
-        }
         None
     }
 }

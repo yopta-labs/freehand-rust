@@ -100,11 +100,16 @@ pub async fn start_web_server(opts: WebServerOptions) -> Result<RunningWebServer
 
     let router = build_router(Arc::clone(&state));
     let server_task = tokio::spawn(async move {
-        axum::serve(listener, router)
+        #[cfg(not(test))]
+        let refresh = tokio::spawn(freehand_core::stats_gc::catalog_refresh_loop());
+        let result = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
-            .await?;
+            .await;
+        #[cfg(not(test))]
+        refresh.abort();
+        result?;
         Ok(())
     });
 

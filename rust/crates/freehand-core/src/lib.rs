@@ -1529,6 +1529,60 @@ for raw in sys.stdin:
     }
 
     #[tokio::test]
+    async fn automatic_catalog_refresh_is_throttled_private_and_service_specific() {
+        use crate::stats_gc::refresh_catalog_if_due;
+        let _guard = env_lock().lock().await;
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", home.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/catalog", listener.local_addr().unwrap());
+        let config = home.path().join("config.json");
+        let cache = home.path().join("models.json");
+        fs::write(&config, r#"{"model_catalog_url":null}"#).unwrap();
+        assert_eq!(refresh_catalog_if_due().await.unwrap(), 0);
+        assert!(!cache.exists());
+        fs::write(&config, json!({"model_catalog_url":url}).to_string()).unwrap();
+        let server = tokio::spawn(async move {
+            for body in [json!({"openai":{"api":"https://api.openai.com/v1","models":{"gpt-6-test":{
+                    "cost":{"input":7,"output":10},"limit":{"context":100000}}}},
+                "alt":{"api":"https://other.invalid","models":{"gpt-6-test":{"cost":{"input":9,"output":10}}}}
+            }).to_string(),"invalid".into()] {
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let headers=read_full_http_request(&mut socket).await.to_lowercase();
+                assert!(headers.starts_with("get /catalog "));
+                assert!(!headers.contains("authorization") && !headers.contains("session_id"));
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        assert_eq!(refresh_catalog_if_due().await.unwrap(), 1);
+        let mut cfg = crate::config::SessionConfig {
+            model: "gpt-6-test".into(),
+            ..Default::default()
+        };
+        let price = |cfg: &crate::config::SessionConfig| {
+            crate::config::lookup_pricing(cfg, 100).unwrap().input
+        };
+        assert_eq!(price(&cfg), 7e-6);
+        cfg.api_base = "https://other.invalid/v1".into();
+        assert_eq!(price(&cfg), 9e-6);
+        cfg.pricing_per_token = Some(Default::default());
+        assert_eq!(price(&cfg), 0.0);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        doc["catalog_tried"] = json!(0);
+        fs::write(&cache, doc.to_string()).unwrap();
+        assert_eq!(refresh_catalog_if_due().await.unwrap(), 0);
+        doc["catalog_synced"] = json!(0);
+        fs::write(&cache, doc.to_string()).unwrap();
+        assert!(refresh_catalog_if_due().await.is_err());
+        server.await.unwrap();
+        assert_eq!(refresh_catalog_if_due().await.unwrap(), 0);
+        assert_eq!(
+            crate::config::lookup_model_metadata("gpt-6-test").context_window,
+            Some(100000)
+        );
+    }
+
+    #[tokio::test]
     async fn test_stats_gc_and_models_catalog_sync() {
         let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();

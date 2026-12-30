@@ -858,6 +858,9 @@ fn merge_discovered_models_into_disk_cache(entries: &[ModelUpdate]) {
     if entries.is_empty() {
         return;
     }
+    let Ok(_guard) = freehand_core::stats_gc::lock_models_cache() else {
+        return;
+    };
     let cache_path = freehand_home().join("models.json");
     let mut doc: Value = fs::read_to_string(&cache_path)
         .ok()
@@ -902,14 +905,27 @@ fn merge_discovered_models_into_disk_cache(entries: &[ModelUpdate]) {
     }
 }
 
-fn cached_openai_models_from_disk() -> Vec<String> {
-    let cache_path = freehand_home().join("models.json");
-    let Ok(raw) = fs::read_to_string(cache_path) else {
+fn cached_models_from_disk(service: &str) -> Vec<String> {
+    let Some(doc) = freehand_core::config::model_cache() else {
         return Vec::new();
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+    if let Some(services) = doc.get("services") {
+        return services[service]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .filter(|slug| {
+                doc["models"][*slug]["visibility"]
+                    .as_str()
+                    .unwrap_or("list")
+                    == "list"
+            })
+            .cloned()
+            .collect();
+    }
+    if service != "api.openai.com" {
         return Vec::new();
-    };
+    }
     let Some(models_map) = doc.get("models").and_then(|m| m.as_object()) else {
         return Vec::new();
     };
@@ -1124,16 +1140,9 @@ pub async fn discover_models_for_config(
     }
 
     let mut fallback = Vec::new();
-    let is_official_openai = cfg.provider == "openai-responses"
-        && cfg
-            .api_base
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case("https://api.openai.com/v1");
-    if is_official_openai {
-        for m in cached_openai_models_from_disk() {
-            if !fallback.contains(&m) {
-                fallback.push(m);
-            }
+    if let Ok(url) = reqwest::Url::parse(&cfg.api_base) {
+        if let Some(host) = url.host_str() {
+            fallback = cached_models_from_disk(host);
         }
     }
     for m in curated_fn(&cfg.provider, &cfg.model) {

@@ -48,7 +48,7 @@ def open_page(tmp_path, browser):
     project.mkdir()
     config = {
         "provider": "openai-responses", "api_base": "http://127.0.0.1:1/v1", "model": "gpt-4.1",
-        "auth": "none", "next_question": False, "projects": {str(project): "trusted"},
+        "auth": "none", "next_question": False, "model_catalog_url": None, "projects": {str(project): "trusted"},
     }
     (home / "config.json").write_text(json.dumps(config), encoding="utf-8")
     env = {

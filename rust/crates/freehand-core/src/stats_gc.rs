@@ -938,43 +938,98 @@ fn parse_effort_levels(options: Option<&Value>) -> Option<String> {
     Some(ordered.join(" "))
 }
 
+const CATALOG_TTL: f64 = 86400.;
+const CATALOG_RETRY: f64 = 3600.;
+
+// Model discovery and the price feed both merge into the same local file, sometimes from different processes.
+pub fn lock_models_cache() -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(freehand_home().join("models.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn catalog_url(cfg: &UserConfig) -> &str {
+    cfg.extra
+        .get("model_catalog_url")
+        .map_or(DEFAULT_MODELS_CATALOG_URL, |v| {
+            v.as_str().unwrap_or("").trim()
+        })
+}
+
+fn claim_refresh(now: f64) -> Result<bool> {
+    let _guard = lock_models_cache()?;
+    let path = freehand_home().join("models.json");
+    let mut cache: Value = crate::session::read_optional_json(&path)?.unwrap_or_else(|| json!({}));
+    anyhow::ensure!(cache.is_object(), "Invalid model cache");
+    for (field, ttl) in [
+        ("catalog_synced", CATALOG_TTL),
+        ("catalog_tried", CATALOG_RETRY),
+    ] {
+        if cache[field]
+            .as_f64()
+            .is_some_and(|ts| (0.0..ttl).contains(&(now - ts)))
+        {
+            return Ok(false);
+        }
+    }
+    cache["catalog_tried"] = json!(now);
+    write_atomic_0600(&path, &serde_json::to_vec(&cache)?)?;
+    Ok(true)
+}
+
+pub async fn refresh_catalog_if_due() -> Result<usize> {
+    let cfg = UserConfig::try_load()?;
+    let url = catalog_url(&cfg);
+    if url.is_empty() || !claim_refresh(now_unix())? {
+        return Ok(0);
+    }
+    sync_models_catalog(Some(url)).await
+}
+
+/// The public feed never receives a model request, user credentials or account identifiers.
+pub async fn catalog_refresh_loop() {
+    loop {
+        let _ = refresh_catalog_if_due().await;
+        tokio::time::sleep(std::time::Duration::from_secs(CATALOG_RETRY as u64)).await;
+    }
+}
+
 /// Fetches the model catalog JSON from `catalog_url` (default `https://models.dev/api.json`)
 /// and writes capabilities (`context_window`, `max_output_tokens`, `input_modalities`, `reasoning`),
 /// per-service `efforts`, and per-token `pricing` to `~/.freehand/models.json` (`0600`).
 /// Returns the number of synced model entries.
 pub async fn sync_models_catalog(catalog_url: Option<&str>) -> Result<usize> {
-    let user_cfg = UserConfig::load();
-    let resolved_url = match catalog_url {
-        Some(u) => u.trim().to_string(),
-        None => user_cfg
-            .extra
-            .get("model_catalog_url")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| DEFAULT_MODELS_CATALOG_URL.to_string()),
-    };
+    let user_cfg = UserConfig::try_load()?;
+    let resolved_url = catalog_url
+        .map(str::trim)
+        .unwrap_or_else(|| self::catalog_url(&user_cfg));
     if resolved_url.is_empty() {
         return Ok(0);
     }
 
     let client = http_client()?;
-    let resp = client
-        .get(&resolved_url)
+    let mut resp = client
+        .get(resolved_url)
+        .timeout(std::time::Duration::from_secs(30))
         .header("Accept", "application/json")
         .send()
-        .await
-        .with_context(|| format!("failed fetching model catalog from {resolved_url}"))?;
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "model catalog {} returned HTTP {}",
-            resolved_url,
-            resp.status()
+        .await?
+        .error_for_status()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            data.len() + chunk.len() <= 32 * 1024 * 1024,
+            "Model catalog too large"
         );
+        data.extend_from_slice(&chunk);
     }
-    let catalog: Value = resp
-        .json()
-        .await
-        .context("invalid JSON in model catalog response")?;
+    let catalog: Value =
+        serde_json::from_slice(&data).context("invalid JSON in model catalog response")?;
     sync_models_catalog_from_value(&catalog)
 }
 
@@ -994,6 +1049,7 @@ pub fn sync_models_catalog_from_value(catalog: &Value) -> Result<usize> {
 
     let mut groups: BTreeMap<String, Vec<RawCap>> = BTreeMap::new();
     let mut efforts_by_service: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut services = BTreeMap::<String, Map<String, Value>>::new();
     let mut pricing_and_names: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
 
     for (prov_name, prov_val) in root_map {
@@ -1078,6 +1134,9 @@ pub fn sync_models_catalog_from_value(catalog: &Value) -> Result<usize> {
                         .and_then(|v| v.as_f64())
                         .map(|w| w / 1_000_000.0)
                         .unwrap_or(inp_tok);
+                    if [inp_tok, out_tok, cr_tok, cw_tok].iter().any(|v| *v < 0.0) {
+                        continue;
+                    }
                     extra.insert(
                         "pricing".into(),
                         json!({
@@ -1089,6 +1148,10 @@ pub fn sync_models_catalog_from_value(catalog: &Value) -> Result<usize> {
                     );
                 }
             }
+            services.entry(service_key.clone()).or_default().insert(
+                slug.clone(),
+                extra.get("pricing").cloned().unwrap_or(Value::Null),
+            );
             if !extra.is_empty() {
                 let bare = slug.rsplit('/').next().unwrap_or(slug).to_string();
                 for key in [slug.clone(), bare] {
@@ -1157,6 +1220,7 @@ pub fn sync_models_catalog_from_value(catalog: &Value) -> Result<usize> {
         return Ok(0);
     }
 
+    let _guard = lock_models_cache()?;
     let models_path = freehand_home().join("models.json");
     let existing_cache: Value = fs::read_to_string(&models_path)
         .ok()
@@ -1193,12 +1257,12 @@ pub fn sync_models_catalog_from_value(catalog: &Value) -> Result<usize> {
     };
 
     let now = now_unix();
-    let doc = json!({
-        "fetched": now,
-        "catalog_synced": now,
-        "models": known_models,
-        "efforts": efforts_val,
-    });
+    let mut doc = existing_cache;
+    anyhow::ensure!(doc.is_object(), "Invalid model cache");
+    doc["catalog_synced"] = json!(now);
+    doc["models"] = Value::Object(known_models);
+    doc["services"] = serde_json::to_value(services)?;
+    doc["efforts"] = efforts_val;
     write_atomic_0600(&models_path, &serde_json::to_vec_pretty(&doc)?)?;
     Ok(updated_count)
 }

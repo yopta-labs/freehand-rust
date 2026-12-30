@@ -471,6 +471,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    tokio::spawn(freehand_core::stats_gc::catalog_refresh_loop());
     tui::run_interactive_tui(session, cli.first_message, picker).await?;
     Ok(())
 }
