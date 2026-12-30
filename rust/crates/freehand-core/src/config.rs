@@ -885,7 +885,7 @@ pub fn lookup_pricing(cfg: &SessionConfig, input_tokens: u64) -> Option<TokenPri
         return Some(custom.clone());
     }
     let m = cfg
-        .model
+        .catalog_name(&cfg.model)
         .split('/')
         .next_back()
         .unwrap_or(&cfg.model)

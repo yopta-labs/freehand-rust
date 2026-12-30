@@ -85,6 +85,8 @@ pub const ADVANCED_KEYS: &[&str] = &[
     "gateway",
     "request_extra",
     "bash_timeout_s",
+    "max_cost_usd",
+    "max_turns",
     "retry_budget_s",
     "shell_environment_policy",
     "request_max_retries",
@@ -177,35 +179,6 @@ pub fn repair_config(confirm: bool) -> Result<Value, WorkbenchApiError> {
 // =========================================================================
 // Multi-Connection CRUD
 // =========================================================================
-
-fn flat_connection_config(cfg: &UserConfig) -> Map<String, Value> {
-    let mut m = Map::new();
-    let provider = cfg
-        .provider
-        .clone()
-        .unwrap_or_else(|| "openai-responses".into());
-    m.insert("provider".into(), Value::String(provider));
-    if let Some(ref model) = cfg.model {
-        m.insert("model".into(), Value::String(model.clone()));
-    }
-    if let Some(ref base) = cfg.api_base {
-        m.insert("api_base".into(), Value::String(base.clone()));
-    }
-    if let Some(ref env) = cfg.api_key_env {
-        m.insert("api_key_env".into(), Value::String(env.clone()));
-    }
-    if let Some(ref eff) = cfg.reasoning_effort {
-        m.insert("reasoning_effort".into(), Value::String(eff.clone()));
-    }
-    for k in CONNECTION_KEYS {
-        if !m.contains_key(*k) {
-            if let Some(v) = cfg.extra.get(*k) {
-                m.insert((*k).to_string(), v.clone());
-            }
-        }
-    }
-    m
-}
 
 fn apply_connection_config_to_user(cfg: &mut UserConfig, conn_cfg: &Map<String, Value>) {
     let provider = conn_cfg
@@ -565,7 +538,67 @@ fn clean_models_list(val: Option<&Value>) -> Result<Vec<String>, WorkbenchApiErr
     Ok(clean)
 }
 
+fn signin_service(cfg: &Map<String, Value>) -> Option<&'static str> {
+    if cfg.contains_key("gateway") {
+        return None;
+    }
+    let profile = credential_profile(cfg);
+    if !profile
+        .api_base
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(default_api_base_for_provider(&profile.provider))
+    {
+        return None;
+    }
+    match (profile.provider.as_str(), profile.auth.as_str()) {
+        ("copilot", "auto")
+            if matches!(
+                profile.api_key_env.as_deref(),
+                None | Some("COPILOT_GITHUB_TOKEN")
+            ) =>
+        {
+            Some("copilot")
+        }
+        ("openai-responses", "chatgpt") => Some("chatgpt"),
+        _ => None,
+    }
+}
+
+pub async fn connections_with_signin() -> Value {
+    let mut result = connections_overview();
+    let Some(items) = result["items"].as_array_mut() else {
+        return result;
+    };
+    let mut github = None;
+    for item in items {
+        if item["credential"]["ready"] == true
+            || item["config"].as_object().and_then(signin_service) != Some("copilot")
+        {
+            continue;
+        }
+        let ready = match github {
+            Some(value) => value,
+            None => {
+                let ready =
+                    freehand_core::cloud_providers::resolve_copilot_raw_token(&AuthStore::load())
+                        .await
+                        .is_ok();
+                github = Some(ready);
+                ready
+            }
+        };
+        if ready {
+            item["credential"]["ready"] = json!(true);
+            item["credential"]["source"] = json!("sign-in");
+        }
+    }
+    result
+}
+
 pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
+    // Two windows can finish a shared browser sign-in at the same time.
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let operation = body
         .get("operation")
         .and_then(|v| v.as_str())
@@ -587,6 +620,28 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
         }
     }
 
+    if operation == "save" && given_cid.is_none() && body["reuse_signin"] == true {
+        if let Some(service) = body["config"].as_object().and_then(signin_service) {
+            if let Some((id, old)) = profiles
+                .iter()
+                .find(|(_, p)| p["config"].as_object().and_then(signin_service) == Some(service))
+            {
+                let id = id.clone();
+                if body["default"] == true {
+                    apply_connection_config_to_user(
+                        &mut user_cfg,
+                        old["config"].as_object().unwrap(),
+                    );
+                    user_cfg.active_connection = Some(id.clone());
+                    user_cfg.connections = profiles;
+                    user_cfg
+                        .save()
+                        .map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
+                }
+                return Ok(json!({"id":id,"ok":true,"check_required":false}));
+            }
+        }
+    }
     let mut check_required = false;
     let out_cid = match operation {
         "save" => {
@@ -614,6 +669,9 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
                     clean_cfg.insert(k.clone(), v.clone());
                 }
             }
+            freehand_core::model_settings::validate_model_settings(&clean_cfg)
+                .and_then(|_| freehand_core::runtime_settings::validate_limits(&clean_cfg))
+                .map_err(|e| WorkbenchApiError::bad_request(e.to_string()))?;
             if !clean_cfg.contains_key("provider") {
                 clean_cfg.insert("provider".into(), Value::String("openai-responses".into()));
             }
@@ -853,6 +911,21 @@ pub fn compute_models_scope(
         .and_then(|v| serde_json::to_string(v).ok())
         .unwrap_or_default();
 
+    // Gateway routing changes protocol and endpoint with the model, not the connection identity.
+    let (prov, base, env_key, auth_mode) = if gw_json.is_empty() {
+        (prov, base, env_key, auth_mode)
+    } else {
+        (
+            "gateway",
+            "",
+            "",
+            if auth_mode == "none" {
+                "none"
+            } else {
+                "api_key"
+            },
+        )
+    };
     let mut hasher = Sha256::new();
     hasher.update(format!("{cid}|{prov}|{base}|{env_key}|{auth_mode}|{gw_json}").as_bytes());
     hex::encode(hasher.finalize())
@@ -1607,10 +1680,16 @@ pub fn mutate_user_skill(body: &Value) -> Result<Value, WorkbenchApiError> {
 pub fn get_advanced_settings() -> Value {
     let cfg = UserConfig::load();
     let serialized = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
+    let (_, active) = cfg.effective_connection_config();
     let mut values = Map::new();
     if let Some(obj) = serialized.as_object() {
         for &k in ADVANCED_KEYS {
-            if let Some(v) = obj.get(k) {
+            let source = if CONNECTION_KEYS.contains(&k) {
+                &active
+            } else {
+                obj
+            };
+            if let Some(v) = source.get(k) {
                 if !v.is_null() {
                     values.insert(k.to_string(), v.clone());
                 }
@@ -1638,6 +1717,9 @@ pub fn save_advanced_settings(body: &Value) -> Result<Value, WorkbenchApiError> 
         .and_then(|v| v.as_object())
         .ok_or_else(|| WorkbenchApiError::bad_request("Missing values object."))?;
 
+    freehand_core::runtime_settings::validate_limits(values)
+        .and_then(|_| freehand_core::model_settings::validate_model_settings(values))
+        .map_err(|e| WorkbenchApiError::bad_request(e.to_string()))?;
     for (k, v) in values {
         if !ADVANCED_KEYS.contains(&k.as_str()) {
             return Err(WorkbenchApiError::bad_request(format!(
@@ -1669,7 +1751,8 @@ pub fn save_advanced_settings(body: &Value) -> Result<Value, WorkbenchApiError> 
         }
     }
 
-    let mut cfg = UserConfig::load();
+    let mut cfg =
+        UserConfig::try_load().map_err(|e| WorkbenchApiError::bad_request(e.to_string()))?;
     for (k, v) in values {
         match k.as_str() {
             "provider" => cfg.provider = v.as_str().map(|s| s.to_string()),
@@ -1692,10 +1775,18 @@ pub fn save_advanced_settings(body: &Value) -> Result<Value, WorkbenchApiError> 
         }
     }
 
-    if let Some(active_cid) = cfg.active_connection.clone() {
-        let flat = flat_connection_config(&cfg);
-        if let Some(Value::Object(ref mut prof)) = cfg.connections.get_mut(&active_cid) {
-            prof.insert("config".into(), Value::Object(flat));
+    if values.keys().any(|k| CONNECTION_KEYS.contains(&k.as_str())) {
+        // Profiles imported from older releases need not duplicate any fields at the top level.
+        let (id, mut effective) = cfg.effective_connection_config();
+        for (k, v) in values {
+            if v.is_null() && CONNECTION_KEYS.contains(&k.as_str()) {
+                effective.remove(k);
+            }
+        }
+        freehand_core::model_settings::validate_model_settings(&effective)
+            .map_err(|e| WorkbenchApiError::bad_request(e.to_string()))?;
+        if let Some(Value::Object(prof)) = cfg.connections.get_mut(&id) {
+            prof.insert("config".into(), Value::Object(effective));
         }
     }
 
@@ -2194,59 +2285,21 @@ pub fn list_directory_items(base_root: &Path, sub_path: &str) -> anyhow::Result<
 }
 
 pub fn search_project_files(cwd: &Path, query: &str) -> Vec<String> {
+    let mut hits = freehand_core::completion::collect_project_files(cwd, query);
     let q_lower = query.to_lowercase();
-    if let Ok(out) = StdCommand::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(cwd)
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut hits: Vec<String> = text
-                .split('\0')
-                .filter(|l| {
-                    !l.is_empty() && (q_lower.is_empty() || l.to_lowercase().contains(&q_lower))
-                })
-                .take(5000)
-                .map(|s| s.to_string())
-                .collect();
-            hits.sort_by_key(|p| {
-                let base = Path::new(p)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                (
-                    !base.contains(&q_lower),
-                    !base.starts_with(&q_lower),
-                    p.len(),
-                )
-            });
-            hits.truncate(30);
-            return hits;
-        }
-    }
-
-    let mut results = Vec::new();
-    if let Ok(entries) = fs::read_dir(cwd) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.')
-                && (q_lower.is_empty() || name.to_lowercase().contains(&q_lower))
-            {
-                results.push(name);
-                if results.len() >= 30 {
-                    break;
-                }
-            }
-        }
-    }
-    results
+    hits.sort_by_cached_key(|p| {
+        let base = Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        (
+            !base.contains(&q_lower),
+            !base.starts_with(&q_lower),
+            p.len(),
+        )
+    });
+    hits.truncate(30);
+    hits
 }
 
 // =========================================================================

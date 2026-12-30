@@ -10,7 +10,7 @@ use crate::security::{
 };
 use crate::workbench::{
     cleanup_workspace, compute_connection_credential, compute_models_scope, config_problem,
-    connection_models, connections_overview, create_new_worktree, discover_models_for_config,
+    connection_models, connections_with_signin, create_new_worktree, discover_models_for_config,
     disk_free_bytes, execute_git_action, get_advanced_settings, get_project_scripts,
     git_branch_for_dir, git_commit_patch_json, git_detailed_json, git_diff_file_json,
     git_summary_json, list_directory_items, list_user_skills, list_workspaces,
@@ -35,10 +35,7 @@ use freehand_core::config::{
     lookup_model_svg, UserConfig, DEFAULT_EFFORTS,
 };
 use freehand_core::export::{export_session_html, export_session_markdown};
-use freehand_core::mcp::{
-    add_mcp_server, get_mcp_server, list_mcp_servers, list_mcp_tools, remove_mcp_server,
-    McpServerConfig,
-};
+mod mcp;
 use freehand_core::oauth::{
     logout_chatgpt_oauth, start_chatgpt_oauth_flow, ChatGptOAuthOptions, OAuthFlowHandle,
     OAuthFlowStatus,
@@ -50,6 +47,7 @@ use freehand_core::session::{
 use freehand_core::snapshots::SnapshotManager;
 use freehand_core::transcript::TranscriptManager;
 use freehand_core::VERSION;
+use mcp::{handle_mcp, handle_mcp_tools};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -70,6 +68,8 @@ pub struct AppState {
     pub terminals: TerminalHub,
     pub html_previews: HtmlPreviewHub,
     pub(crate) plan_limits: crate::limits::PlanLimits,
+    pub(crate) mcp_logins: mcp::Logins,
+    pub(crate) signin_change: tokio::sync::Mutex<()>,
     pub oauth_flow: std::sync::Mutex<Option<OAuthFlowHandle>>,
     pub launch_cwd: PathBuf,
     pub started_at: f64,
@@ -131,6 +131,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/trust", post(handle_trust))
         .route("/api/sessions", post(handle_create_session))
         .route("/api/projects", post(handle_projects))
+        .route("/api/directories", post(handle_directories))
         .route("/api/settings", post(handle_post_settings))
         .route("/api/login", post(handle_login))
         .route("/api/provider", post(handle_provider))
@@ -351,6 +352,12 @@ async fn handle_state(
         Some(st.launch_cwd.clone())
     };
 
+    if let Some(dir) = resolved_cwd
+        .as_ref()
+        .filter(|dir| dir.is_dir() && user_cfg.is_project_trusted(dir) == Some(true))
+    {
+        SnapshotManager::warm_project(dir);
+    }
     let all_sessions = list_all_sessions();
     let mut pinned = Vec::new();
     let mut no_project_rows = Vec::new();
@@ -363,8 +370,9 @@ async fn handle_state(
             .or_insert_with(|| (Vec::new(), 0));
     }
 
+    let mut branches = HashMap::new();
     for s in &all_sessions {
-        let row = session_to_row(s, st.hub.busy_since(&s.id), &user_cfg);
+        let row = session_to_row(s, st.hub.busy_since(&s.id), &user_cfg, &mut branches);
         if s.record.pinned && !s.record.archived {
             pinned.push(row.clone());
         }
@@ -636,6 +644,7 @@ async fn handle_sidebar(
         _ => None,
     };
 
+    let mut branches = HashMap::new();
     let all_rows: Vec<Value> = list_all_sessions()
         .into_iter()
         .filter(|s| {
@@ -648,7 +657,7 @@ async fn handle_sidebar(
                 None => true,
             }
         })
-        .map(|s| session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg))
+        .map(|s| session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg, &mut branches))
         .collect();
 
     let total = all_rows.len();
@@ -688,6 +697,7 @@ async fn handle_archived(
     let no_proj = q.get("no_project").map(|v| v == "1").unwrap_or(false);
     let target_path = q.get("path").cloned();
     let user_cfg = UserConfig::load();
+    let mut branches = HashMap::new();
     let hits: Vec<Value> = list_all_sessions()
         .into_iter()
         .filter(|s| {
@@ -700,7 +710,7 @@ async fn handle_archived(
                     true
                 }
         })
-        .map(|s| session_to_row(&s, None, &user_cfg))
+        .map(|s| session_to_row(&s, None, &user_cfg, &mut branches))
         .collect();
     json_ok(json!({ "hits": hits }))
 }
@@ -727,7 +737,10 @@ async fn handle_commands(
         json!({"name": "export", "description": "Save this conversation as HTML or Markdown", "kind": "builtin"}),
         json!({"name": "status", "description": "Show session status and credentials", "kind": "builtin"}),
     ];
-    for sk in discover_skills(&cwd, true) {
+    for sk in discover_skills(
+        &cwd,
+        UserConfig::load().is_project_trusted(&cwd) == Some(true),
+    ) {
         cmds.push(json!({
             "name": sk.name,
             "description": sk.description,
@@ -766,6 +779,7 @@ fn build_signin_status_json(st: &AppState) -> Value {
     match handle.poll_status() {
         OAuthFlowStatus::Pending => json!({
             "url": handle.auth_url,
+            "request_id":handle.state,
             "error": null,
             "done": false,
             "code": null,
@@ -773,6 +787,7 @@ fn build_signin_status_json(st: &AppState) -> Value {
         }),
         OAuthFlowStatus::Completed(_) => json!({
             "url": handle.auth_url,
+            "request_id":handle.state,
             "error": null,
             "done": true,
             "code": null,
@@ -780,6 +795,7 @@ fn build_signin_status_json(st: &AppState) -> Value {
         }),
         OAuthFlowStatus::Failed { error } => json!({
             "url": handle.auth_url,
+            "request_id":handle.state,
             "error": error,
             "done": false,
             "code": null,
@@ -811,7 +827,7 @@ fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
         .map(|s| s.to_string())
         .or_else(|| user_cfg.api_base.clone());
     let creds = list_credential_statuses();
-    let skills: Vec<Value> = discover_skills(cwd, true)
+    let skills: Vec<Value> = discover_skills(cwd, user_cfg.is_project_trusted(cwd) == Some(true))
         .into_iter()
         .map(|s| {
             json!({
@@ -819,20 +835,11 @@ fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
                 "description": s.description,
                 "path": s.path.to_string_lossy(),
                 "model_invocation": s.model_invocation,
+                "source":s.source,
             })
         })
         .collect();
-    let mcp: Vec<Value> = list_mcp_servers()
-        .into_iter()
-        .map(|srv| {
-            json!({
-                "name": srv.name,
-                "target": srv.target,
-                "kind": if srv.transport == "http" { "url" } else { "command" },
-            })
-        })
-        .collect();
-
+    let mcp = mcp::server_cards();
     let conn_cred = compute_connection_credential(&conn_cfg);
 
     let home = freehand_home();
@@ -861,6 +868,7 @@ fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
             "next_question": user_cfg.next_question.unwrap_or(false),
         },
         "mcp": mcp,
+        "mcp_workers":cfg!(unix),
         "skills": skills,
         "instructions": instructions,
         "home": home.to_string_lossy(),
@@ -887,11 +895,12 @@ async fn handle_search(
     let mut hits = Vec::new();
     let user_cfg = UserConfig::load();
     if !term.is_empty() {
+        let mut branches = HashMap::new();
         for s in list_all_sessions() {
             if hits.len() >= 40 {
                 break;
             }
-            let mut row = session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg);
+            let mut row = session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg, &mut branches);
             let proj_str = row
                 .get("project")
                 .and_then(|p| p.as_str())
@@ -939,46 +948,11 @@ async fn handle_files(
         .get("cwd")
         .map(PathBuf::from)
         .unwrap_or_else(|| st.launch_cwd.clone());
-    let query = q.get("q").map(|s| s.as_str()).unwrap_or("");
-    let files = search_project_files(&cwd, query);
+    let query = q.get("q").cloned().unwrap_or_default();
+    let files = tokio::task::spawn_blocking(move || search_project_files(&cwd, &query))
+        .await
+        .unwrap_or_default();
     json_ok(json!({ "files": files }))
-}
-
-async fn handle_mcp_tools(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(name): AxumPath<String>,
-) -> Response {
-    let req_path = format!("/api/mcp/{name}/tools");
-    if let Err(resp) = st.security.verify_get_api(&headers, &req_path, None) {
-        return resp;
-    }
-    if get_mcp_server(&name).is_err() {
-        return api_error(StatusCode::NOT_FOUND, "not_found", "No such MCP server.");
-    }
-    match list_mcp_tools(&name, 30).await {
-        Ok(tools) => {
-            let formatted: Vec<Value> = tools
-                .into_iter()
-                .map(|t| {
-                    let desc: String = t
-                        .description
-                        .unwrap_or_default()
-                        .trim()
-                        .chars()
-                        .take(400)
-                        .collect();
-                    json!({
-                        "name": t.name,
-                        "description": desc,
-                        "inputSchema": t.input_schema,
-                    })
-                })
-                .collect();
-            json_ok(json!({ "tools": formatted }))
-        }
-        Err(e) => api_error(StatusCode::BAD_GATEWAY, "mcp_error", format!("{name}: {e}")),
-    }
 }
 
 async fn handle_get_session(
@@ -1217,7 +1191,7 @@ fn build_sse_handshake(ctrl: &Arc<SessionController>, after: Option<u64>) -> (Ve
         }
         Some(a) => {
             let oldest_in_ring = g.ring.front().map(|e| e.seq).unwrap_or(current_seq + 1);
-            if a == current_seq || (a + 1 >= oldest_in_ring && a < current_seq) {
+            if a == current_seq || (a < current_seq && a + 1 >= oldest_in_ring) {
                 let hello = json!({
                     "type": "hello",
                     "resumed": true,
@@ -1554,6 +1528,17 @@ async fn handle_file_info(
     json_ok(linked_file_info(&resolved))
 }
 
+fn preview_prefix(path: &Path, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    let cut = bytes.len() as u64 > limit;
+    bytes.truncate(limit as usize);
+    Ok((bytes, cut))
+}
+
 async fn handle_file_preview(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1595,9 +1580,9 @@ async fn handle_file_preview(
         return json_ok(info);
     }
     if is_html_file(&resolved) {
-        let raw = fs::read(&resolved).unwrap_or_default();
-        let cut = raw.len() > 2_000_000;
-        let slice = if cut { &raw[..2_000_000] } else { &raw[..] };
+        let Ok((slice, cut)) = preview_prefix(&resolved, 2_000_000) else {
+            return api_error(StatusCode::FORBIDDEN, "read_error", "Cannot read file");
+        };
         let preview_url = match st.html_previews.preview_url(&resolved).await {
             Ok(u) => u,
             Err(e) => {
@@ -1609,7 +1594,7 @@ async fn handle_file_preview(
             }
         };
         info["kind"] = json!("html");
-        info["text"] = json!(String::from_utf8_lossy(slice));
+        info["text"] = json!(String::from_utf8_lossy(&slice));
         info["cut"] = json!(cut);
         info["preview_url"] = json!(preview_url);
         return json_ok(info);
@@ -1624,11 +1609,11 @@ async fn handle_file_preview(
         }
     }
 
-    let raw = fs::read(&resolved).unwrap_or_default();
-    let cut = raw.len() > 256_000;
-    let slice = if cut { &raw[..256_000] } else { &raw[..] };
+    let Ok((slice, cut)) = preview_prefix(&resolved, 256_000) else {
+        return api_error(StatusCode::FORBIDDEN, "read_error", "Cannot read file");
+    };
     info["kind"] = json!("text");
-    info["text"] = json!(String::from_utf8_lossy(slice));
+    info["text"] = json!(String::from_utf8_lossy(&slice));
     info["cut"] = json!(cut);
     json_ok(info)
 }
@@ -1783,7 +1768,7 @@ async fn handle_workbench_get(
                 "config_error": prob,
             }))
         }
-        "connections" => json_ok(connections_overview()),
+        "connections" => json_ok(connections_with_signin().await),
         "trash" => json_ok(json!({ "items": load_trashed_sessions() })),
         "workspaces" => match list_workspaces() {
             Ok(data) => json_ok(data),
@@ -1792,11 +1777,18 @@ async fn handle_workbench_get(
         "usage" | "tasks" => {
             let user_cfg = UserConfig::load();
             let auth = AuthStore::load();
+            let mut branches = HashMap::new();
             let items: Vec<Value> = list_all_sessions()
                 .into_iter()
+                .filter(|s| {
+                    action != "tasks"
+                        || s.record.interactive
+                        || s.config.interactive
+                        || s.config.web
+                })
                 .map(|s| {
                     let since = st.hub.busy_since(&s.id);
-                    let mut row = session_to_row(&s, since, &user_cfg);
+                    let mut row = session_to_row(&s, since, &user_cfg, &mut branches);
                     row["cost"] = json!(s.meta.cost_usd);
                     row["cost_known"] = json!(s.meta.cost_known);
                     row["model"] = json!(s.config.model);
@@ -1809,6 +1801,17 @@ async fn handle_workbench_get(
                     row["status"] = json!(if since.is_some() { "running" } else { "idle" });
                     row["seen"] = json!(s.updated_ts());
                     row["summary"] = json!(s.record.title);
+                    if action == "tasks" && since.is_none() {
+                        if let Some(marker) = fs::read(s.dir.join(".state/workbench.json"))
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        {
+                            row["status"] = marker["outcome"].clone();
+                            if marker["summary"].as_str().is_some_and(|s| !s.is_empty()) {
+                                row["summary"] = marker["summary"].clone();
+                            }
+                        }
+                    }
                     row
                 })
                 .collect();
@@ -2336,6 +2339,44 @@ async fn handle_create_session(
     }
 }
 
+async fn handle_directories(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Some(cwd) = body["cwd"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "missing_project",
+            "Open a project to manage additional folders.",
+        );
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        use freehand_core::completion::{change_directory, directories};
+        match body["path"].as_str() {
+            Some(path) => change_directory(&cwd, path, body["remove"] == true),
+            None => Ok(directories(&cwd)),
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(dirs)) => json_ok(json!({"directories":dirs})),
+        Ok(Err(err)) => api_error(StatusCode::BAD_REQUEST, "bad_directory", err.to_string()),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "directory_error",
+            "Could not load folders.",
+        ),
+    }
+}
+
 async fn handle_projects(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2473,11 +2514,21 @@ async fn handle_login(
         .unwrap_or("openai");
 
     if svc == "chatgpt" && body.get("key").is_none() {
-        {
+        let _change = st.signin_change.lock().await;
+        if let Some(id) = body["cancel"].as_str() {
             let mut guard = st.oauth_flow.lock().unwrap();
-            if let Some(prev) = guard.take() {
-                prev.cancel();
+            if guard.as_ref().is_some_and(|h| {
+                h.state == id && matches!(h.poll_status(), OAuthFlowStatus::Pending)
+            }) {
+                if let Some(h) = guard.take() {
+                    h.cancel();
+                }
             }
+            return json_ok(json!({"cancelled":true}));
+        }
+        let signin = build_signin_status_json(&st);
+        if signin["done"] == false && signin["error"].is_null() {
+            return json_ok(json!({"signin":signin}));
         }
         let port = std::env::var("FREEHAND_OAUTH_PORT")
             .ok()
@@ -2492,17 +2543,8 @@ async fn handle_login(
         .await
         {
             Ok(handle) => {
-                let auth_url = handle.auth_url.clone();
                 *st.oauth_flow.lock().unwrap() = Some(handle);
-                json_ok(json!({
-                    "signin": {
-                        "url": auth_url,
-                        "done": false,
-                        "error": null,
-                        "code": null,
-                        "service": "chatgpt",
-                    }
-                }))
+                json_ok(json!({"signin":build_signin_status_json(&st)}))
             }
             Err(e) => json_ok(json!({
                 "signin": {
@@ -2516,6 +2558,14 @@ async fn handle_login(
         };
     }
 
+    if svc == "copilot" && body.get("key").is_none() {
+        let ready = freehand_core::cloud_providers::resolve_copilot_raw_token(&AuthStore::load())
+            .await
+            .is_ok();
+        let error = (!ready)
+            .then_some("Run gh auth login or configure COPILOT_GITHUB_TOKEN, then try again.");
+        return json_ok(json!({"signin":{"service":"copilot","done":ready,"error":error}}));
+    }
     if let Some(key) = body.get("key").and_then(|k| k.as_str()) {
         if let Err(e) = save_service_api_key(svc, key) {
             return api_error(StatusCode::CONFLICT, "refused", e.to_string());
@@ -2579,226 +2629,16 @@ async fn handle_logout(
     }
     if let Some(svc) = body.get("service").and_then(|s| s.as_str()) {
         if svc == "chatgpt" {
+            let _change = st.signin_change.lock().await;
             if let Some(h) = st.oauth_flow.lock().unwrap().take() {
                 h.cancel();
             }
-            let _ = logout_chatgpt_oauth(false).await;
+            if let Err(e) = logout_chatgpt_oauth(false).await {
+                return api_error(StatusCode::CONFLICT, "logout", e.to_string());
+            }
         } else {
             let _ = remove_service_credential(svc);
         }
-    }
-    json_ok(build_settings_json(&st, &st.launch_cwd))
-}
-
-fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut token_started = false;
-
-    for ch in input.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            token_started = true;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            if ch == '"' {
-                in_double = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                token_started = true;
-            }
-            '\'' => {
-                in_single = true;
-                token_started = true;
-            }
-            '"' => {
-                in_double = true;
-                token_started = true;
-            }
-            c if c.is_whitespace() => {
-                if token_started {
-                    words.push(std::mem::take(&mut cur));
-                    token_started = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                token_started = true;
-            }
-        }
-    }
-
-    if in_single || in_double || escaped {
-        return Err("Unclosed quote in command or environment line.".into());
-    }
-    if token_started {
-        words.push(cur);
-    }
-    Ok(words)
-}
-
-fn parse_mcp_spec_from_body(body: &Value) -> Result<McpServerConfig, String> {
-    let mut pairs: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(obj) = body.get("pairs").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            if let Some(vs) = v.as_str() {
-                pairs.insert(k.clone(), vs.to_string());
-            }
-        }
-    }
-    if let Some(pline) = body.get("pairs_line").and_then(|v| v.as_str()) {
-        for entry in split_shell_words(pline)? {
-            let Some((k, v)) = entry.split_once('=') else {
-                return Err("Use NAME=VALUE for each entry.".into());
-            };
-            if k.is_empty() {
-                return Err("Use NAME=VALUE for each entry.".into());
-            }
-            pairs.insert(k.to_string(), v.to_string());
-        }
-    }
-
-    if let Some(url) = body
-        .get("url")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("MCP server URL must start with http:// or https://".into());
-        }
-        let mut headers = pairs;
-        if let Some(h_obj) = body.get("headers").and_then(|v| v.as_object()) {
-            for (k, v) in h_obj {
-                if let Some(vs) = v.as_str() {
-                    headers.insert(k.clone(), vs.to_string());
-                }
-            }
-        }
-        return Ok(McpServerConfig {
-            url: Some(url.to_string()),
-            headers,
-            persistent: body
-                .get("persistent")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            ..Default::default()
-        });
-    }
-
-    let mut argv: Vec<String> = Vec::new();
-    if let Some(cmdline) = body
-        .get("command_line")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        argv = split_shell_words(cmdline)?;
-    } else if let Some(arr) = body.get("argv").and_then(|v| v.as_array()) {
-        for a in arr {
-            if let Some(s) = a.as_str() {
-                argv.push(s.to_string());
-            }
-        }
-    } else if let Some(cmd) = body
-        .get("command")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        argv.push(cmd.trim().to_string());
-        if let Some(args_arr) = body.get("args").and_then(|v| v.as_array()) {
-            for a in args_arr {
-                if let Some(s) = a.as_str() {
-                    argv.push(s.to_string());
-                }
-            }
-        }
-    }
-
-    if argv.is_empty() {
-        return Err("Give the command that starts the server, or its http(s) address.".into());
-    }
-
-    let mut env = pairs;
-    if let Some(env_obj) = body.get("env").and_then(|v| v.as_object()) {
-        for (k, v) in env_obj {
-            if let Some(vs) = v.as_str() {
-                env.insert(k.clone(), vs.to_string());
-            }
-        }
-    }
-    let cwd = body
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string());
-
-    Ok(McpServerConfig {
-        command: Some(argv.remove(0)),
-        args: argv,
-        env,
-        cwd,
-        persistent: body
-            .get("persistent")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        ..Default::default()
-    })
-}
-
-async fn handle_mcp(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if let Err(resp) = st.security.verify_post(&headers) {
-        return resp;
-    }
-    let Some(name) = body.get("name").and_then(|n| n.as_str()) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "missing_name",
-            "Missing MCP server name.",
-        );
-    };
-
-    if body
-        .get("remove")
-        .and_then(|r| r.as_bool())
-        .unwrap_or(false)
-    {
-        if let Err(e) = remove_mcp_server(name) {
-            return api_error(StatusCode::BAD_REQUEST, "bad_mcp", e.to_string());
-        }
-        return json_ok(build_settings_json(&st, &st.launch_cwd));
-    }
-
-    let spec = match parse_mcp_spec_from_body(&body) {
-        Ok(s) => s,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "bad_mcp", msg),
-    };
-    if let Err(e) = add_mcp_server(name, spec) {
-        return api_error(StatusCode::BAD_REQUEST, "bad_mcp", e.to_string());
     }
     json_ok(build_settings_json(&st, &st.launch_cwd))
 }
@@ -3961,7 +3801,12 @@ fn project_label<'a>(cfg: &'a UserConfig, path: &'a str) -> &'a str {
         .unwrap_or(path)
 }
 
-fn session_to_row(s: &SessionHandle, since: Option<f64>, cfg: &UserConfig) -> Value {
+fn session_to_row(
+    s: &SessionHandle,
+    since: Option<f64>,
+    cfg: &UserConfig,
+    branches: &mut HashMap<String, String>,
+) -> Value {
     let proj_name = s
         .record
         .project
@@ -3972,7 +3817,12 @@ fn session_to_row(s: &SessionHandle, since: Option<f64>, cfg: &UserConfig) -> Va
         .record
         .cwd
         .as_ref()
-        .map(|c| git_branch_for_dir(Path::new(c)))
+        .map(|c| {
+            branches
+                .entry(c.to_owned())
+                .or_insert_with(|| git_branch_for_dir(Path::new(c)))
+                .as_str()
+        })
         .unwrap_or_default();
     let updated = s.updated_ts();
     json!({
@@ -4112,8 +3962,33 @@ fn resolve_session_file(ctrl: &SessionController, raw_path: &str) -> PathBuf {
     if p.is_absolute() {
         return p;
     }
-    let wd = PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
-    wd.join(p)
+    let (project, session) = {
+        let g = ctrl.inner.lock().unwrap();
+        (
+            Path::new(&g.session.config.workdir).join(&p),
+            g.session.dir.clone(),
+        )
+    };
+    // Never use the session fallback to walk up into profile settings or another chat.
+    if !project.exists()
+        && p.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        if let Ok(candidate) = session.join(&p).canonicalize() {
+            if candidate.is_file()
+                && session
+                    .canonicalize()
+                    .is_ok_and(|root| candidate.starts_with(root))
+            {
+                return candidate;
+            }
+        }
+    }
+    project
 }
 
 fn linked_file_info(path: &Path) -> Value {

@@ -4,15 +4,18 @@ pub mod bash;
 pub mod calltrace;
 pub mod cloud_providers;
 pub mod compaction;
+pub mod completion;
 pub mod config;
 pub mod export;
 mod handoff;
 pub mod hooks;
 pub mod mcp;
+pub mod model_settings;
 pub mod oauth;
 pub mod prompt;
 pub mod providers;
 mod request;
+pub mod runtime_settings;
 pub mod session;
 pub mod snapshots;
 pub mod stats_gc;
@@ -488,6 +491,10 @@ mod tests {
         let cb_resp = reqwest::get(&cb_url).await.unwrap();
         assert_eq!(cb_resp.status().as_u16(), 200);
 
+        assert!(
+            AuthStore::load().active_account().is_some(),
+            "callback reported success before save"
+        );
         let login_out = handle.wait().await.unwrap();
         assert!(login_out.first_sign_in);
         assert_eq!(login_out.account.subject, "user_sub_42");
@@ -925,6 +932,9 @@ mod tests {
             .count();
         assert_eq!(steered, 1);
         assert_eq!(agent.session.meta.input_tokens, 25);
+        assert_eq!(agent.session.meta.last_context_tokens, 15);
+        let saved = SessionHandle::load_dir(&agent.session.dir).unwrap();
+        assert_eq!(saved.meta.last_context_tokens, 15);
         let trace = crate::calltrace::TraceReader::open_at(&crate::calltrace::trace_dir_for_path(
             &agent.session.dir,
         ))

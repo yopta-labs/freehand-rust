@@ -145,3 +145,67 @@ def test_connection_icon_keeps_custom_text_colour_and_auto_reset(page):
     page.wait_for('!view.overview.connection_icons.current')
     assert 'icon' not in _profile(page)
     assert not page.tab.locator('#model .connection-glyph').count()
+
+
+def test_pending_chatgpt_signin_can_be_cancelled_without_adding_a_connection(page):
+    page.eval("window.open = () => null; void openSettings('account', 'chatgpt')")
+    page.tab.get_by_role('button', name='Sign in with ChatGPT', exact=True).last.click(timeout=5500)
+    notice = page.tab.locator('.models-simple [role=status]').filter(has_text='Finish signing in')
+    notice.wait_for(timeout=5000)
+    assert page.eval('''api('/api/login', {service:'chatgpt'}).then(({signin}) =>
+        signin.url === document.querySelector('.models-simple [role=status] a').href)''')
+    notice.get_by_text('Cancel', exact=True).click()
+    notice.wait_for(state='detached', timeout=5000)
+    assert page.eval("api('/api/settings').then(d => d.signin.service === null)")
+    assert not json.loads((page.home / 'config.json').read_text()).get('connections')
+
+
+def test_duplicate_signin_completions_reuse_only_the_official_profile(page):
+    for provider, auth in [('copilot', 'auto'), ('openai-responses', 'chatgpt')]:
+        [first, second] = page.eval('''Promise.all([1,2].map(n => api('/api/workbench/connection', {
+            name: 'Profile ' + n, reuse_signin: true,
+            config: %s })))''' % json.dumps(dict(provider=provider, auth=auth)))
+        assert first['id'] == second['id'] and first['id'] != 'current'
+    assert len(json.loads((page.home / 'config.json').read_text())['connections']) == 3
+
+
+def test_new_conversations_use_general_limits_including_zero_and_fractional_budgets(page):
+    page.eval('void openSettings("defaults")')
+    panel = page.tab.locator('.settings-more .more-settings')
+    panel.locator('summary').click(timeout=5000)
+    panel.get_by_label('Retry wait budget').fill('0.25')
+    panel.get_by_label('Session cost limit').fill('0')
+    panel.get_by_label('Request retries').fill('0')
+    panel.get_by_label('Max model calls per task').fill('12')
+    panel.get_by_label('Command timeout').fill('37')
+    panel.get_by_label('Shell environment policy').fill('{"inherit":"core"}')
+    panel.get_by_role('button', name='Save', exact=True).click()
+    page.wait_for('api("/api/workbench/advanced").then(r=>r.values.retry_budget_s===0.25)')
+    page.tab.keyboard.press('Escape')
+    page.eval('setInput("test zero cost"); void send()')
+    page.wait_for('!!view.session && !view.sending && !view.state.busy')
+    sid = page.eval('view.session')
+    config = json.loads((page.home / 'sessions' / sid / 'config.json').read_text())
+    assert config['request_max_retries'] == config['max_cost_usd'] == 0
+    assert config['max_turns'] == 12 and config['bash_timeout_s'] == 37
+    assert config['shell_environment_policy'] == {'inherit': 'core'} and config['retry_budget_s'] == 0.25
+
+
+def test_general_limits_do_not_replace_a_named_connection_with_flat_defaults(page):
+    settings = page.home / 'config.json'
+    profile = {'provider': 'openai-chat', 'model': 'example', 'api_base': 'http://127.0.0.1:1234/v1',
+               'auth': 'none', 'stream_idle_timeout_ms': 7500, 'models': ['example', 'second'],
+               'model_options': {'example': {'request_extra': {'temperature': 0.25}}}}
+    settings.write_text(json.dumps({'active_connection': 'local', 'connections': {
+        'local': {'name': 'Local', 'config': profile}}}))
+    assert page.eval('api("/api/workbench/advanced").then(r=>r.values.stream_idle_timeout_ms)') == 7500
+    for value in [3200, None]:
+        body = {'values': {'max_cost_usd': 1, 'stream_idle_timeout_ms': value}}
+        page.eval(f'api("/api/workbench/advanced", {json.dumps(body)})')
+        if value is not None:
+            profile['stream_idle_timeout_ms'] = value
+        else:
+            profile.pop('stream_idle_timeout_ms')
+        saved = json.loads(settings.read_text())
+        assert saved['connections']['local']['config'] == profile
+        assert saved['max_cost_usd'] == 1

@@ -1,6 +1,6 @@
 use crate::config::{
     default_api_base_for_provider, default_model_for_provider, ensure_dir_0700, find_git_root,
-    freehand_home, lookup_model_metadata, write_atomic_0600, SessionConfig, UserConfig,
+    freehand_home, write_atomic_0600, SessionConfig, UserConfig,
 };
 use crate::prompt::compose_session_prompt_file;
 use anyhow::{anyhow, bail, Context, Result};
@@ -223,6 +223,7 @@ pub struct CreateSessionOpts {
 impl SessionHandle {
     pub fn create(opts: CreateSessionOpts) -> Result<Self> {
         let user_cfg = UserConfig::try_load()?;
+        crate::runtime_settings::validate_limits(&user_cfg.extra)?;
         let id = generate_session_id();
         let dir = sessions_root().join(&id);
         fs::create_dir(&dir)?;
@@ -284,12 +285,7 @@ impl SessionHandle {
             .unwrap_or_else(|| default_api_base_for_provider(&provider).to_string());
         let api_key_env = opts.api_key_env.or_else(|| conn_str("api_key_env"));
         let auth_mode = conn_str("auth").unwrap_or_else(|| "auto".to_string());
-        let effort = opts
-            .effort
-            .or_else(|| conn_str("reasoning_effort"))
-            .unwrap_or_else(|| "high".to_string());
-
-        let md = lookup_model_metadata(&model);
+        let effort = conn_str("reasoning_effort").unwrap_or_else(|| "high".to_string());
         let progress_updates = user_cfg.progress_updates.unwrap_or(opts.interactive);
 
         let mut extra = Map::new();
@@ -321,7 +317,19 @@ impl SessionHandle {
             }
         }
 
-        let config = SessionConfig {
+        for &key in crate::runtime_settings::SESSION_KEYS {
+            if let Some(value) = user_cfg.extra.get(key).filter(|v| !v.is_null()) {
+                extra.insert(key.into(), value.clone());
+            }
+        }
+        let limit = |name: &str, default| {
+            user_cfg
+                .extra
+                .get(name)
+                .and_then(Value::as_u64)
+                .unwrap_or(default)
+        };
+        let mut config = SessionConfig {
             provider,
             model,
             api_base,
@@ -329,17 +337,10 @@ impl SessionHandle {
             auth: auth_mode,
             workdir: workdir_path.to_string_lossy().to_string(),
             reasoning_effort: effort,
-            bash_timeout_s: 120,
-            tool_output_max_chars: 40_000,
-            context_window: eff_conn
-                .get("context_window")
-                .and_then(|v| v.as_u64())
-                .or(md.context_window)
-                .or(Some(272_000)),
-            max_output_tokens: eff_conn
-                .get("max_output_tokens")
-                .and_then(|v| v.as_u64())
-                .or(md.max_output_tokens),
+            bash_timeout_s: limit("bash_timeout_s", 120),
+            tool_output_max_chars: limit("tool_output_max_chars", 40_000) as usize,
+            context_window: None,
+            max_output_tokens: None,
             status_line: true,
             progress_updates,
             interactive: opts.interactive,
@@ -349,10 +350,14 @@ impl SessionHandle {
                 .get("pricing_per_token")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok()),
-            max_turns: 500,
+            max_turns: limit("max_turns", 500),
             extra,
         };
 
+        config.initialize_model(&eff_conn)?;
+        if let Some(effort) = opts.effort {
+            config.reasoning_effort = effort;
+        }
         let record = SessionRecord {
             id: id.clone(),
             cwd: record_cwd,
@@ -444,8 +449,33 @@ impl SessionHandle {
             }
         }
 
-        let mut meta: SessionMeta = read_optional_json(&dir.join(".state").join("meta.json"))?
-            .unwrap_or_else(|| SessionMeta::new(&id));
+        let meta_path = dir.join(".state").join("meta.json");
+        let mut meta = if config
+            .extra
+            .get("max_cost_usd")
+            .is_some_and(|v| !v.is_null())
+        {
+            // Old sessions can contain token totals without a bill. A missing ledger is
+            // not evidence that the conversation was free, even after an application restart.
+            let saved = read_optional_json::<Value>(&meta_path)?;
+            let has_cost = saved.as_ref().is_some_and(|v| v["cost_usd"].is_number());
+            let mut meta = saved
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_else(|| SessionMeta::new(&id));
+            if !has_cost
+                && (meta.turn > 0
+                    || meta.extra.contains_key("model_calls")
+                    || meta.input_tokens > 0
+                    || meta.output_tokens > 0
+                    || dir.join("transcript.json").try_exists()?)
+            {
+                meta.cost_known = false;
+            }
+            meta
+        } else {
+            read_optional_json(&meta_path)?.unwrap_or_else(|| SessionMeta::new(&id))
+        };
         if meta.session_id.is_empty() {
             meta.session_id = id.clone();
         }
@@ -494,7 +524,7 @@ impl SessionHandle {
             serde_json::to_value(&saved.config)? == serde_json::to_value(&self.config)?,
             "Session settings changed. Reload this chat before sending."
         );
-        if changed {
+        if changed || config.provider != self.config.provider {
             let mut tm = crate::transcript::TranscriptManager::load_or_init(&self.dir)?;
             tm.repair_tool_pairs(&self.config.provider, self.meta.turn)?;
             crate::handoff::for_connection(

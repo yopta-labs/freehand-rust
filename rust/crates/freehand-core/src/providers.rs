@@ -1,3 +1,5 @@
+mod effort;
+mod retry;
 use crate::auth::{cloud_endpoint, CloudEndpoint, ResolvedCredential};
 use crate::calltrace::CallTrace;
 use crate::cloud_providers::{
@@ -48,6 +50,8 @@ pub struct ProviderTurnOutput {
     pub assistant_text: String,
     pub reasoning_text: String,
     pub tool_calls: Vec<ToolCallRequest>,
+    /// Input of the final response only. Usage includes all responses in a live steer chain.
+    pub context_input_tokens: u64,
     pub usage: TokenUsage,
 }
 
@@ -64,12 +68,17 @@ pub enum ProviderError {
         status: u16,
         body: String,
         retryable: bool,
+        stream: bool,
         retry_after: Option<Duration>,
     },
     #[error("Invalid provider response: {0}")]
     InvalidResponse(String),
     #[error("transport error: {0}")]
     Transport(String),
+    #[error("connection error: {0}")]
+    Connection(String),
+    #[error("request error: {0}")]
+    Request(String),
 }
 
 impl ProviderError {
@@ -162,7 +171,23 @@ pub(crate) async fn send_model_request(
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
         r = tokio::time::timeout(idle, request.send()) =>
-            r.map_err(|_| ProviderError::idle_timeout())?.map_err(ProviderError::from_http)?,
+            r.map_err(|_| ProviderError::Request("timed out waiting for response headers".into()))?
+             .map_err(|e| {
+                 let connect = e.is_connect();
+                 let mut cause = std::error::Error::source(&e);
+                 let mut tls_error = false;
+                 while let Some(err) = cause {
+                     let message = err.to_string().to_ascii_lowercase();
+                     tls_error |= ["certificate", "tls", "ssl"].iter().any(|s| message.contains(s));
+                     cause = err.source();
+                 }
+                 let message = e.without_url().to_string();
+                 if connect && !tls_error {
+                     ProviderError::Connection(message)
+                 } else {
+                     ProviderError::Request(message)
+                 }
+             })?,
     };
     if resp.status().is_success() {
         return Ok(resp);
@@ -297,6 +322,11 @@ pub(crate) fn build_request(
             build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec)
         }
     };
+    if let Some(name) = cfg.deployment() {
+        body.reframe(|obj| {
+            obj.insert("model".into(), json!(name));
+        });
+    }
     // Trace the final provider-specific envelope, not an approximation built for diagnostics.
     match route {
         ResolvedRoute::Copilot if cfg.model == "auto" => body.reframe(|obj| {
@@ -340,8 +370,9 @@ pub async fn call_provider_with_options(
         .read_timeout(idle)
         .build()
         .map_err(ProviderError::from_http)?;
-    let max_retries = 4u32;
-    let mut attempt = 0u32;
+    crate::runtime_settings::validate_limits(&cfg.extra)
+        .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+    let mut retries = retry::Retries::default();
     let route = resolve_provider_route(cfg);
     if cancel.is_cancelled() {
         return Err(ProviderError::Cancelled);
@@ -485,27 +516,19 @@ pub async fn call_provider_with_options(
                     ProviderError::InvalidPrompt { status, body } => {
                         (false, Some(*status), body.clone())
                     }
-                    ProviderError::Transport(msg) => (true, None, msg.clone()),
+                    ProviderError::Transport(msg)
+                    | ProviderError::Connection(msg)
+                    | ProviderError::Request(msg) => (true, None, msg.clone()),
                     _ => (false, None, err.to_string()),
                 };
                 if let (Some(ref mut tr), Some(n)) = (&mut trace, req_trace_n) {
                     let _ = tr.record_response_err(n, latency_s, status, &detail);
                 }
-                if !retryable || attempt >= max_retries {
+                if !retryable {
                     return Err(err);
                 }
-                attempt += 1;
-                let wait = match &err {
-                    // Leave a long cooldown to explicit Try again rather than retrying early.
-                    ProviderError::Http {
-                        retry_after: Some(delay),
-                        ..
-                    } if *delay > Duration::from_secs(300) => return Err(err),
-                    ProviderError::Http {
-                        retry_after: Some(delay),
-                        ..
-                    } => *delay,
-                    _ => Duration::from_secs_f64((1.5_f64.powi(attempt as i32)).min(15.0)),
+                let Some((attempt, wait)) = retries.next(cfg, &err) else {
+                    return Err(err);
                 };
                 on_retry(attempt, status, wait.as_secs_f64(), &detail);
                 tokio::select! {
@@ -575,7 +598,11 @@ pub(crate) fn classify_stream_error(event: &Value) -> ProviderError {
             retry_after(val.as_str()?)
         })
         .or_else(|| body_delay(error));
-    classify_http_error(status, body).with_retry_after(delay)
+    let mut err = classify_http_error(status, body).with_retry_after(delay);
+    if let ProviderError::Http { stream, .. } = &mut err {
+        *stream = true;
+    }
+    err
 }
 
 // A policy rejection is terminal even when a proxy wraps it in a 5xx or points at `input`.
@@ -599,6 +626,7 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
             status,
             body,
             retryable: false,
+            stream: false,
             retry_after: None,
         };
     }
@@ -624,7 +652,15 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
         return ProviderError::TranscriptRejected { status, body };
     }
     let retryable = matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
-        && !lower.contains("insufficient_quota");
+        && ![
+            "insufficient_quota",
+            "billing_hard_limit_reached",
+            "invalid_api_key",
+            "authentication_error",
+            "insufficient_balance",
+        ]
+        .iter()
+        .any(|s| lower.contains(s));
     let retry_after = if retryable && body.contains("retry_after_ms") {
         serde_json::from_str::<Value>(&body)
             .ok()
@@ -636,6 +672,7 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
         status,
         body,
         retryable,
+        stream: false,
         retry_after,
     }
 }
@@ -721,6 +758,14 @@ pub(crate) fn build_openai_responses_payload(
             "effort": cfg.reasoning_effort,
             "summary": "auto"
         });
+    }
+    if let Some(tier) = cfg
+        .extra
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        payload["service_tier"] = json!(tier);
     }
     if !cred.is_chatgpt_plan {
         if let Some(max_out) = cfg.max_output_tokens {
@@ -824,6 +869,7 @@ pub(crate) fn finalize_openai_responses_items(
         assistant_text,
         reasoning_text,
         tool_calls,
+        context_input_tokens: usage.input_tokens,
         usage,
     })
 }
@@ -1003,9 +1049,7 @@ pub(crate) fn build_openai_chat_payload(
         });
         payload["tools"] = json!([chat_tool]);
     }
-    if let Some(max_out) = cfg.max_output_tokens {
-        payload["max_completion_tokens"] = json!(max_out);
-    }
+    effort::configure_chat(&mut payload, cfg);
     RequestBody::new(payload, "messages", messages)
 }
 
@@ -1242,6 +1286,7 @@ pub(crate) async fn parse_openai_chat_sse_response(
         assistant_text,
         reasoning_text,
         tool_calls,
+        context_input_tokens: usage.input_tokens,
         usage,
     })
 }
@@ -1297,7 +1342,18 @@ pub(crate) fn build_anthropic_payload(
         payload["tools"] = json!([anth_tool]);
     }
 
-    if cfg.reasoning_effort != "none"
+    let slug = cfg.model.to_ascii_lowercase().replace('.', "-");
+    let adaptive = slug.contains("claude-")
+        && !["claude-3", "-4-0", "-4-1", "-4-5"]
+            .iter()
+            .any(|p| slug.contains(p));
+    let off = matches!(cfg.reasoning_effort.as_str(), "none" | "off" | "");
+    if adaptive && off {
+        payload["thinking"] = json!({"type":"disabled"});
+    } else if adaptive {
+        payload["thinking"] = json!({"type":"adaptive"});
+        payload["output_config"] = json!({"effort":cfg.reasoning_effort});
+    } else if !off
         && (cfg.model.contains("3-7") || cfg.model.contains("4") || cfg.model.contains("5"))
     {
         let budget = match cfg.reasoning_effort.as_str() {
@@ -1535,6 +1591,7 @@ impl AnthStreamAccumulator {
             assistant_text: self.assistant_text,
             reasoning_text: self.reasoning_text,
             tool_calls,
+            context_input_tokens: usage.input_tokens,
             usage,
         })
     }

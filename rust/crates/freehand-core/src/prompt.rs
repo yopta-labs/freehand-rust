@@ -67,49 +67,77 @@ pub struct DiscoveredSkill {
     pub description: String,
     pub path: PathBuf,
     pub model_invocation: bool,
+    pub source: &'static str,
+}
+
+pub fn skill_directories(cwd: &Path, include_project: bool) -> Vec<(PathBuf, &'static str)> {
+    let profile = freehand_home();
+    let home = dirs::home_dir();
+    let mut roots = Vec::new();
+    if let Some(home) = home.as_ref().filter(|h| h.join(".freehand") == profile) {
+        roots.push((home.join(".agents/skills"), "shared"));
+    }
+    roots.push((profile.join("skills"), "freehand"));
+    if include_project {
+        let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+        let home = home.and_then(|h| fs::canonicalize(h).ok());
+        let mut bases = vec![
+            find_git_root(&canon).unwrap_or_else(|| canon.clone()),
+            canon,
+        ];
+        bases.dedup();
+        for base in bases {
+            // Trusting $HOME must not reintroduce a different profile's personal skills.
+            if Some(&base) == home.as_ref() {
+                continue;
+            }
+            for dir in [".agents/skills", ".freehand/skills"] {
+                roots.push((base.join(dir), "project"));
+            }
+        }
+    }
+    roots
 }
 
 pub fn discover_skills(cwd: &Path, include_project: bool) -> Vec<DiscoveredSkill> {
-    let mut roots = vec![freehand_home().join("skills")];
-    if include_project {
-        let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        if let Some(git_root) = find_git_root(&canon) {
-            roots.push(git_root.join(".agents").join("skills"));
-            roots.push(git_root.join(".freehand").join("skills"));
-        }
-        roots.push(canon.join(".agents").join("skills"));
-        roots.push(canon.join(".freehand").join("skills"));
-    }
-
-    let mut seen_paths = std::collections::HashSet::new();
-    let mut skills = Vec::new();
-    for root in roots {
+    use std::io::Read;
+    const HEADER_LIMIT: u64 = 64 * 1024;
+    let mut skills = std::collections::BTreeMap::new();
+    for (root, source) in skill_directories(cwd, include_project) {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let skill_md = entry.path().join("SKILL.md");
-            if !skill_md.is_file() {
+        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for folder in entries {
+            let path = folder.join("SKILL.md");
+            if !path.is_file() {
                 continue;
             }
-            let canon_md = fs::canonicalize(&skill_md).unwrap_or_else(|_| skill_md.clone());
-            if !seen_paths.insert(canon_md) {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&skill_md) else {
+            let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
-            let (name, desc, model_inv) = parse_skill_frontmatter(&text, &entry.path());
-            skills.push(DiscoveredSkill {
-                name,
-                description: desc,
-                path: skill_md,
-                model_invocation: model_inv,
-            });
+            let mut bytes = Vec::new();
+            if file.take(HEADER_LIMIT).read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let (name, description, model_invocation) =
+                parse_skill_frontmatter(text.trim_start_matches('\u{feff}'), &folder);
+            // Later roots take precedence both in slash completion and in the skills index.
+            skills.insert(
+                name.to_lowercase(),
+                DiscoveredSkill {
+                    name,
+                    description: description.chars().take(500).collect(),
+                    path,
+                    model_invocation,
+                    source,
+                },
+            );
         }
     }
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    skills
+    skills.into_values().collect()
 }
 
 fn parse_skill_frontmatter(text: &str, dir: &Path) -> (String, String, bool) {
@@ -125,7 +153,10 @@ fn parse_skill_frontmatter(text: &str, dir: &Path) -> (String, String, bool) {
         .strip_prefix("---\n")
         .or_else(|| text.strip_prefix("---\r\n"))
     {
+        // An incomplete header could still disable automatic invocation beyond the scan limit.
+        model_inv = false;
         if let Some(end) = rest.find("\n---") {
+            model_inv = true;
             let header = &rest[..end];
             for line in header.lines() {
                 if let Some((k, v)) = line.split_once(':') {

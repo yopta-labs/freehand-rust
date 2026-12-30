@@ -85,3 +85,27 @@ def test_million_token_history_budget(page):
     page.eval(f'clearSession(); openSession("{sid}")')
     assert page.eval("!log.querySelector('.virtual-turn') && view.sent.length === 32")
     assert page.eval("log.querySelector('.you').dataset.n === '224'")
+
+
+def test_activity_uses_saved_outcome_but_usage_includes_headless_sessions(page):
+    import json
+    ui = page.create_session()
+    headless = page.create_session()
+    root = page.home / 'sessions'
+    for filename in ['config.json', 'session.json']:
+        path = root / headless / filename
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'interactive': False, 'web': False}))
+    (root / ui / '.state/workbench.json').write_text(json.dumps({'outcome': 'error', 'summary': 'example failure'}))
+    tasks = page.eval('api("/api/workbench/tasks").then(r=>r.items)')
+    assert [(row['id'], row['status'], row['summary']) for row in tasks] == [(ui, 'error', 'example failure')]
+    assert set(page.eval('api("/api/workbench/usage").then(r=>r.items.map(s=>s.id))')) == {ui, headless}
+
+
+def test_preview_of_large_file_is_bounded(page):
+    from pathlib import Path
+    with (Path(page.project) / 'large.txt').open('wb') as f:
+        f.write(b'preview')
+        f.truncate(128 * 1024 * 1024)
+    page.open_session()
+    assert page.eval('''api(at('file-preview?path=large.txt')).then(r=>
+        [r.text.length,r.text.startsWith('preview'),r.cut,r.size])''') == [256000, True, True, 128 * 1024 * 1024]

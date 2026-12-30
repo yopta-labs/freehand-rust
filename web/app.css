@@ -1889,3 +1889,26 @@ dialog.settings .card.conn-sub .connection-icons input[type=color] { max-width: 
 .pop.models .connection-glyph, #model .connection-glyph { width: 20px; height: 20px; border-radius: 6px;
   flex: none; font-size: 12px; }
 :is(.pop.models, #model) .connection-glyph.pair { font-size: 10px; }
+
+dialog.settings .card.mcp-server { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 12px; }
+dialog.settings .mcp-server .what { overflow-wrap: anywhere; }
+.mcp-server :is(.mcp-info, .mcp-actions, .mcp-login, .tools) { grid-column: 1 / -1; min-width: 0; }
+.mcp-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.mcp-status, .mcp-login, .mcp-info { font-size: 12px; color: var(--muted); }
+.mcp-info { font-family: var(--mono); }
+.mcp-login:empty, dialog.settings .mcp-form [hidden], dialog.settings .mcp-actions [hidden] { display: none; }
+.mcp-login a { color: var(--accent); }
+.mcp-status::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  margin-right: 6px; background: currentColor; }
+.mcp-status:is([data-state="running"], [data-state="ready"], [data-state="signed_in"]) { color: var(--ok); }
+.mcp-status[data-state="failed"] { color: var(--red); }
+.mcp-status:is([data-state="pending"], [data-state="busy"]) { color: var(--amber); }
+.mcp-server .tools summary { cursor: pointer; color: var(--ink); }
+.mcp-server .tools pre { overflow: auto; max-height: 260px; }
+@media (max-width: 580px) {
+  dialog.settings .mcp-form .wb-field { flex-direction: column; align-items: stretch; gap: 6px; }
+  dialog.settings .mcp-form .wb-field input { width: 100%; }
+}
+dialog.settings .completion-folders .what b { overflow-wrap: anywhere; font: 12px/1.5 var(--mono); }
+dialog.settings .completion-folders + form { margin-top: 8px; }
+dialog.settings .completion-folders + form input { min-width: 0; flex: 1; }

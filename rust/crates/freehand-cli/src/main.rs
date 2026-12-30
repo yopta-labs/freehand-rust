@@ -17,12 +17,12 @@ use freehand_core::calltrace::{inspect_trace, trace_dir_for_path, verify_trace};
 use freehand_core::cloud_providers::{resolve_copilot_raw_token, resolve_google_vertex_token};
 use freehand_core::config::{
     default_api_base_for_provider, default_model_for_provider, find_service, freehand_home,
-    lookup_model_metadata, metadata_json, UserConfig, SERVICES,
+    metadata_json, UserConfig, SERVICES,
 };
 use freehand_core::export::{export_session_html, export_session_markdown};
 use freehand_core::mcp::{
-    add_mcp_server, call_mcp_tool, call_mcp_tool_with_config, list_mcp_servers, list_mcp_tools,
-    list_mcp_tools_with_config, remove_mcp_server, McpServerConfig, DEFAULT_MCP_TIMEOUT_S,
+    call_mcp_tool, call_mcp_tool_with_config, get_mcp_server, list_mcp_servers, list_mcp_tools,
+    list_mcp_tools_with_config, manage_worker, update_mcp_server, McpServerConfig,
 };
 use freehand_core::oauth::{
     host_id_path, logout_chatgpt_oauth, start_chatgpt_oauth_flow, ChatGptOAuthOptions,
@@ -217,7 +217,7 @@ enum Commands {
     },
     /// List discovered global and project `SKILL.md` skills
     Skills,
-    /// Manage configured MCP servers and invoke MCP tools (`list`, `add`, `remove`, `tools`, `call`)
+    /// Manage MCP servers, sign in, inspect processes, and invoke tools
     Mcp {
         #[command(subcommand)]
         action: Option<McpSubcommand>,
@@ -310,10 +310,33 @@ enum McpSubcommand {
         /// Mark stdio server persistent across calls
         #[arg(long)]
         persistent: bool,
+        /// Worker inactivity limit in seconds (default: 300)
+        #[arg(long, requires = "persistent")]
+        idle: Option<u64>,
+        /// Server request timeout in seconds (default: 120)
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Working directory for the server
+        #[arg(long)]
+        cwd: Option<String>,
         /// Stdio command and arguments (pass after `--`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
+    /// Sign in to a remote MCP server with OAuth
+    Login {
+        name: String,
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Forget the stored OAuth grant for a server
+    Logout { name: String },
+    /// Inspect a persistent server without starting it
+    Status { name: String },
+    /// Stop a persistent server for the current project
+    Stop { name: String },
+    /// Restart a persistent server for the current project
+    Restart { name: String },
     /// Remove a configured MCP server
     Remove { name: String },
     /// List tools advertised by an MCP server (or inspect one tool's schema)
@@ -325,7 +348,7 @@ enum McpSubcommand {
         #[arg(long)]
         json: bool,
         /// Request timeout in seconds
-        #[arg(long, default_value_t = DEFAULT_MCP_TIMEOUT_S)]
+        #[arg(long, default_value_t = 0)]
         timeout: u64,
     },
     /// Call a tool on an MCP server (`JSON_OR_-` defaults to `{}`; `-` reads stdin)
@@ -335,7 +358,7 @@ enum McpSubcommand {
         #[arg(default_value = "{}")]
         arguments: String,
         /// Request timeout in seconds
-        #[arg(long, default_value_t = DEFAULT_MCP_TIMEOUT_S)]
+        #[arg(long, default_value_t = 0)]
         timeout: u64,
     },
 }
@@ -353,10 +376,7 @@ impl ResumeOptions {
             session = session.fork()?;
         }
         if let Some(model) = &self.model {
-            session.config.model = model.clone();
-            if let Some(window) = lookup_model_metadata(model).context_window {
-                session.config.context_window = Some(window);
-            }
+            session.switch_model(model)?;
         }
         if let Some(effort) = &self.effort {
             session.config.reasoning_effort = effort.clone();
@@ -382,8 +402,16 @@ fn read_task(raw: &str, mut input: impl Read) -> Result<String> {
     Ok(task.to_owned())
 }
 
+fn main() -> Result<()> {
+    #[cfg(unix)]
+    if freehand_core::mcp::worker_entrypoint() {
+        return Ok(());
+    }
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
 
     let top_overrides = AcpSessionOverrides {
@@ -952,11 +980,10 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
             if skills.is_empty() {
                 println!("No SKILL.md skills found.");
                 println!("Searched directories:");
-                println!("  {}", freehand_home().join("skills").display());
-                if trusted {
-                    println!("  {}", cwd.join(".agents").join("skills").display());
-                    println!("  {}", cwd.join(".freehand").join("skills").display());
-                } else {
+                for (path, _) in freehand_core::prompt::skill_directories(&cwd, trusted) {
+                    println!("  {}", path.display());
+                }
+                if !trusted {
                     println!("  (Current folder is untrusted; project skills omitted.)");
                 }
                 return Ok(0);
@@ -1488,13 +1515,8 @@ async fn handle_mcp_subcommand(action: McpSubcommand) -> Result<i32> {
                 }
                 for (name, spec) in &binding.servers {
                     shadowed.insert(name.clone());
-                    let desc = if let Some(ref u) = spec.url {
-                        format!("[http · ACP session] {u}")
-                    } else {
-                        let cmd = spec.command.as_deref().unwrap_or("");
-                        format!("[stdio · ACP session] {cmd} {}", spec.args.join(" "))
-                    };
-                    println!("{name}  {}", desc.trim());
+                    let kind = if spec.url.is_some() { "http" } else { "stdio" };
+                    println!("{name}  [{kind} · ACP session] {}", spec.display_target());
                     printed_any = true;
                 }
             }
@@ -1503,7 +1525,7 @@ async fn handle_mcp_subcommand(action: McpSubcommand) -> Result<i32> {
                 if shadowed.contains(&s.name) {
                     continue;
                 }
-                let persist = if s.config.persistent {
+                let persist = if s.config.uses_worker() {
                     " (persistent)"
                 } else {
                     ""
@@ -1526,6 +1548,9 @@ async fn handle_mcp_subcommand(action: McpSubcommand) -> Result<i32> {
             headers,
             envs,
             persistent,
+            idle,
+            timeout,
+            cwd,
             argv,
         } => {
             let has_url = url
@@ -1541,7 +1566,13 @@ async fn handle_mcp_subcommand(action: McpSubcommand) -> Result<i32> {
             let header_map = parse_cli_kv_pairs(&headers, "--header")?;
             let env_map = parse_cli_kv_pairs(&envs, "--env")?;
 
-            let spec = if has_url {
+            if has_url && (persistent || cwd.is_some() || !envs.is_empty()) {
+                bail!("--persistent, --cwd and --env require stdio");
+            }
+            if has_cmd && !headers.is_empty() {
+                bail!("--header requires --url");
+            }
+            let mut spec = if has_url {
                 McpServerConfig {
                     url: url.map(|u| u.trim().to_string()),
                     headers: header_map,
@@ -1552,20 +1583,51 @@ async fn handle_mcp_subcommand(action: McpSubcommand) -> Result<i32> {
                     command: Some(argv[0].clone()),
                     args: argv[1..].to_vec(),
                     env: env_map,
+                    idle_s: idle,
+                    cwd,
                     persistent,
                     ..Default::default()
                 }
             };
 
-            add_mcp_server(&name, spec)?;
+            spec.timeout_s = timeout;
+            if persistent && !spec.uses_worker() {
+                eprintln!("Persistent stdio is unavailable on this platform; starting per call.");
+            }
+            update_mcp_server(&name, Some(spec), &std::env::current_dir()?).await?;
             println!(
                 "Added MCP server '{name}'. Run `freehand mcp tools {name}` to verify connectivity."
             );
             Ok(0)
         }
 
+        McpSubcommand::Login { name, no_open } => {
+            let spec = get_mcp_server(&name)?;
+            freehand_core::mcp::oauth::login(&name, &spec, None, !no_open).await?;
+            println!("Signed in to {name}");
+            Ok(0)
+        }
+        McpSubcommand::Logout { name } => {
+            freehand_core::mcp::oauth::logout(&name).await?;
+            println!("Signed out of {name}");
+            Ok(0)
+        }
+        McpSubcommand::Status { ref name }
+        | McpSubcommand::Restart { ref name }
+        | McpSubcommand::Stop { ref name } => {
+            let operation = match action {
+                McpSubcommand::Status { .. } => "status",
+                McpSubcommand::Restart { .. } => "restart",
+                _ => "stop",
+            };
+            println!(
+                "{}",
+                manage_worker(name, &get_mcp_server(name)?, operation).await?
+            );
+            Ok(0)
+        }
         McpSubcommand::Remove { name } => {
-            if remove_mcp_server(&name)? {
+            if update_mcp_server(&name, None, &std::env::current_dir()?).await? {
                 println!("Removed MCP server '{name}'.");
                 Ok(0)
             } else {
@@ -1654,8 +1716,7 @@ async fn handle_mcp_subcommand(action: McpSubcommand) -> Result<i32> {
                     let parsed: Value = if trimmed.is_empty() {
                         json!({})
                     } else {
-                        serde_json::from_str(trimmed)
-                            .with_context(|| format!("invalid JSON arguments: {trimmed}"))?
+                        serde_json::from_str(trimmed).context("invalid JSON arguments")?
                     };
                     if !parsed.is_object() {
                         bail!("MCP tool arguments must be a JSON object ({{...}})");
@@ -1682,11 +1743,11 @@ fn parse_cli_kv_pairs(items: &[String], flag_name: &str) -> Result<BTreeMap<Stri
     let mut map = BTreeMap::new();
     for item in items {
         let Some((k, v)) = item.split_once('=') else {
-            bail!("Invalid {flag_name} '{item}': expected NAME=VALUE");
+            bail!("Invalid {flag_name}: expected NAME=VALUE");
         };
         let key = k.trim();
         if key.is_empty() {
-            bail!("Invalid {flag_name} '{item}': variable/header name cannot be empty");
+            bail!("Invalid {flag_name}: variable/header name cannot be empty");
         }
         map.insert(key.to_string(), v.to_string());
     }

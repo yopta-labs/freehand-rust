@@ -138,6 +138,7 @@ pub async fn exchange_copilot_bearer_token(
         return Err(ProviderError::Http {
             status,
             body: format!("Copilot token exchange HTTP {status}: {text}"),
+            stream: false,
             retryable: status == 429 || status >= 500,
             retry_after,
         });
@@ -713,6 +714,7 @@ async fn parse_bedrock_eventstream_anthropic(
                     return Err(ProviderError::Http {
                         status: 500,
                         body: msg.to_string(),
+                        stream: true,
                         retryable: true,
                         retry_after: None,
                     });

@@ -60,6 +60,7 @@ pub struct SequencedEvent {
 }
 
 pub struct ControllerInner {
+    last_access: std::time::Instant,
     pub session: SessionHandle,
     pub busy: bool,
     pub stopping: bool,
@@ -141,12 +142,13 @@ impl SessionController {
         Ok(Arc::new(Self {
             id,
             inner: Mutex::new(ControllerInner {
+                last_access: std::time::Instant::now(),
                 session,
                 busy: false,
                 stopping: false,
                 since: now_unix(),
                 seq: 0,
-                ring: VecDeque::with_capacity(RING_BUFFER_MAX),
+                ring: VecDeque::new(),
                 queue,
                 outbox,
                 claimed: None,
@@ -932,22 +934,39 @@ impl SessionController {
             "command": command,
         }));
 
-        let (workdir, session_dir, provider) = {
+        let (workdir, session_dir, provider, policy, timeout) = {
             let g = self.inner.lock().unwrap();
             (
                 PathBuf::from(&g.session.config.workdir),
                 g.session.dir.clone(),
                 g.session.config.provider.clone(),
+                g.session
+                    .config
+                    .extra
+                    .get("shell_environment_policy")
+                    .cloned(),
+                g.session.config.bash_timeout_s,
             )
         };
 
-        let out = Command::new("bash")
-            .arg("-lc")
-            .arg(command)
-            .current_dir(&workdir)
-            .stdin(Stdio::null())
-            .output()
-            .await;
+        let mut cmd = Command::new("bash");
+        let out = match freehand_core::runtime_settings::configure_shell(
+            &mut cmd,
+            &session_dir,
+            policy.as_ref(),
+        ) {
+            Ok(()) => tokio::time::timeout(
+                std::time::Duration::from_secs(timeout.clamp(1, 86400)),
+                cmd.arg(command)
+                    .current_dir(&workdir)
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+            Err(err) => Err(std::io::Error::other(err.to_string())),
+        };
 
         let (rc, text) = match out {
             Ok(o) => {
@@ -1183,6 +1202,10 @@ fn doing_with_preserved_label(
 }
 
 pub fn is_next_question_enabled(cfg: &freehand_core::config::SessionConfig) -> bool {
+    // Suggestions run outside the session's metered agent loop.
+    if cfg.extra.get("max_cost_usd").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
     cfg.extra
         .get("next_question")
         .and_then(|v| v.as_bool())
@@ -2154,22 +2177,59 @@ pub struct ControllerHub {
     controllers: Mutex<HashMap<String, Arc<SessionController>>>,
 }
 
+const MAX_IDLE_CONTROLLERS: usize = 8;
+
 impl ControllerHub {
+    fn trim(map: &mut HashMap<String, Arc<SessionController>>, current: &str) {
+        if map.len() <= MAX_IDLE_CONTROLLERS {
+            return;
+        }
+        // An SSE receiver may outlive its Controller Arc. Never disconnect it, race a
+        // worker or lose a draft selection just to satisfy the idle cache limit.
+        let mut idle = Vec::new();
+        for (id, ctrl) in map.iter() {
+            if id == current
+                || Arc::strong_count(ctrl) != 1
+                || ctrl.broadcast_tx.receiver_count() > 0
+            {
+                continue;
+            }
+            let Ok(g) = ctrl.inner.try_lock() else {
+                continue;
+            };
+            if !g.busy
+                && !g.stopping
+                && g.queue.is_empty()
+                && g.live_steers.is_empty()
+                && g.claimed.is_none()
+                && g.pending.is_none()
+                && g.steering.is_none()
+            {
+                idle.push((g.last_access, id.clone()));
+            }
+        }
+        idle.sort_unstable();
+        let count = idle.len().saturating_sub(MAX_IDLE_CONTROLLERS - 1);
+        for (_, id) in idle.into_iter().take(count) {
+            map.remove(&id);
+        }
+    }
+
     pub fn get_or_load(&self, sid: &str) -> anyhow::Result<Arc<SessionController>> {
         let mut map = self.controllers.lock().unwrap();
-        if let Some(existing) = map.get(sid) {
-            return Ok(Arc::clone(existing));
+        if let Some(existing) = map.get(sid).cloned() {
+            if let Ok(mut g) = existing.inner.try_lock() {
+                g.last_access = std::time::Instant::now();
+            }
+            return Ok(existing);
         }
         let handle = SessionHandle::load_by_id_or_prefix(sid)?;
         if handle.id != sid {
             anyhow::bail!("Session not found");
         }
-        let real_id = handle.id.clone();
-        if let Some(existing) = map.get(&real_id) {
-            return Ok(Arc::clone(existing));
-        }
         let ctrl = SessionController::try_new(handle)?;
-        map.insert(real_id, Arc::clone(&ctrl));
+        map.insert(ctrl.id.clone(), Arc::clone(&ctrl));
+        Self::trim(&mut map, sid);
         Ok(ctrl)
     }
 
@@ -2178,6 +2238,7 @@ impl ControllerHub {
         let id = handle.id.clone();
         let ctrl = SessionController::try_new(handle)?;
         map.insert(id, Arc::clone(&ctrl));
+        Self::trim(&mut map, &ctrl.id);
         Ok(ctrl)
     }
 
@@ -2221,6 +2282,81 @@ impl ControllerHub {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn evict_only_idle_unsubscribed_sessions_without_pending_work() -> anyhow::Result<()> {
+        let _guard = crate::tests::env_lock().lock().await;
+        let dir = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", dir.path());
+        let hub = ControllerHub::default();
+        let make = || {
+            hub.insert(SessionHandle::create(
+                freehand_core::session::CreateSessionOpts {
+                    no_project: true,
+                    ..Default::default()
+                },
+            )?)
+        };
+        let subscribed = make()?;
+        let rx = subscribed.broadcast_tx.subscribe();
+        let busy = make()?;
+        busy.inner.lock().unwrap().busy = true;
+        let queued = make()?;
+        queued.inner.lock().unwrap().busy = true;
+        queued.send_or_queue("waiting".into(), "queue".into(), vec![]);
+        queued.inner.lock().unwrap().busy = false;
+        let protected = [&subscribed, &busy, &queued].map(Arc::downgrade);
+        drop((subscribed, busy, queued));
+        let first = make()?;
+        let first_id = first.id.clone();
+        let expired = Arc::downgrade(&first);
+        drop(first);
+        for _ in 0..MAX_IDLE_CONTROLLERS * 2 {
+            make()?;
+        }
+        assert!(expired.upgrade().is_none());
+        assert_eq!(hub.get_or_load(&first_id)?.id, first_id);
+        assert!(protected.iter().all(|w| w.upgrade().is_some()));
+        assert_eq!(
+            hub.controllers.lock().unwrap().len(),
+            MAX_IDLE_CONTROLLERS + 3
+        );
+        drop(rx);
+        make()?;
+        assert!(protected[0].upgrade().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "manual controller RSS benchmark"]
+    async fn benchmark_controller_cache() -> anyhow::Result<()> {
+        let _guard = crate::tests::env_lock().lock().await;
+        let dir = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", dir.path());
+        let hub = ControllerHub::default();
+        let root = freehand_core::session::sessions_root();
+        for n in 1..=1000 {
+            let path = root.join(format!("bench-{n:04}"));
+            fs::create_dir(&path)?;
+            fs::write(path.join("config.json"), "{}")?;
+        }
+        let start = std::time::Instant::now();
+        for n in 1..=1000 {
+            let ctrl = hub.get_or_load(&format!("bench-{n:04}"))?;
+            ctrl.emit(json!({"type":"state", "text":"demo"}));
+            if [1, 100, 500, 1000].contains(&n) {
+                let mem = fs::read_to_string("/proc/self/status").unwrap_or_default();
+                println!(
+                    "opened={n} retained={} {:?} {}",
+                    hub.controllers.lock().unwrap().len(),
+                    start.elapsed(),
+                    mem.lines()
+                        .find(|line| line.starts_with("VmRSS:"))
+                        .unwrap_or("")
+                );
+            }
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn stale_outbox_receipts_and_unconfirmed_steers_cannot_trigger_replay(
     ) -> anyhow::Result<()> {

@@ -243,3 +243,139 @@ async fn excessive_cooldown_does_not_authorize_an_early_retry() {
         Err(ProviderError::Http { status: 503, .. })
     ));
 }
+
+#[tokio::test]
+async fn steered_incomplete_is_only_a_boundary_for_an_acknowledged_websocket_continuation() {
+    use freehand_core::steering::{Delivery, Steering};
+    use freehand_core::ws_responses::{try_openai_responses_ws, WsConnectAttempt};
+
+    for case in [
+        "accepted",
+        "late_ack",
+        "no_final_usage",
+        "closed",
+        "unrelated",
+        "unconfirmed",
+        "other_reason",
+        "obsolete_tool",
+        "unfinished_tool",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = SessionConfig {
+            api_base: format!("ws://{}/v1", listener.local_addr().unwrap()),
+            auth: "none".into(),
+            ..Default::default()
+        };
+        let inbox = Steering::default();
+        inbox
+            .enqueue("edit".into(), "use violet".into(), vec![])
+            .unwrap();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let frame = |value: Value| Message::Text(value.to_string().into());
+            let _create = socket.next().await.unwrap().unwrap();
+            socket
+                .send(frame(
+                    json!({"type":"response.created","response":{"id":"a"}}),
+                ))
+                .await
+                .unwrap();
+            let steer = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&steer).unwrap()["previous_response_id"],
+                "a"
+            );
+            let ack = frame(json!({"type":"response.steer.accepted"}));
+            if !matches!(case, "late_ack" | "unconfirmed") {
+                socket.send(ack.clone()).await.unwrap();
+            }
+            let reason = if case == "other_reason" {
+                "max_output_tokens"
+            } else {
+                "steered"
+            };
+            let id = if case == "unrelated" { "wrong" } else { "a" };
+            let partial = if case == "obsolete_tool" {
+                json!([{"type":"function_call","name":"bash","call_id":"obsolete","status":"completed"}])
+            } else {
+                json!([])
+            };
+            let mut events = vec![frame(json!({"type":"response.incomplete","response":{
+                "status":"incomplete", "incomplete_details":{"reason":reason},"id":id,
+                "output":partial, "usage":{"input_tokens":15,"output_tokens":2}
+            }}))];
+            if case == "late_ack" {
+                events.push(ack);
+            }
+            if case != "closed" {
+                events.push(frame(
+                    json!({"type":"response.created","response":{"id":"b"}}),
+                ));
+                let output = if case == "unfinished_tool" {
+                    json!([{"type":"function_call","name":"bash","call_id":"invalid","status":"incomplete"}])
+                } else {
+                    json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"violet"}]}])
+                };
+                let mut end = json!({"status":"completed","id":"b","output":output});
+                if case != "no_final_usage" {
+                    end["usage"] = json!({"input_tokens":20,"output_tokens":3});
+                }
+                events.push(frame(json!({"type":"response.completed","response":end})));
+            }
+            for event in events {
+                if socket.send(event).await.is_err() {
+                    break;
+                }
+            }
+            let _ = socket.close(None).await;
+        };
+        let client = async {
+            let cred = ResolvedCredential {
+                token: String::new(),
+                source: CredentialSource::LocalUnauthenticated,
+                is_chatgpt_plan: false,
+            };
+            try_openai_responses_ws(
+                &cfg,
+                &cred,
+                "",
+                &[],
+                &Value::Null,
+                "session",
+                &mpsc::unbounded_channel().0,
+                Some(&inbox),
+                &CancellationToken::new(),
+            )
+            .await
+        };
+        let ((), result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        if matches!(case, "accepted" | "late_ack" | "no_final_usage") {
+            let WsConnectAttempt::Success(out) = result else {
+                panic!("failed to continue: {case}")
+            };
+            assert!(inbox.delivery("edit") == Some(Delivery::Applied));
+            assert_eq!(out.assistant_text, "violet");
+            assert_eq!(out.new_transcript_items.len(), 2);
+            assert_eq!(
+                out.new_transcript_items[0]["content"][0]["text"],
+                "use violet"
+            );
+            let totals = (out.usage.input_tokens, out.usage.output_tokens);
+            if case == "no_final_usage" {
+                assert_eq!(totals, (15, 2));
+                assert_eq!(out.context_input_tokens, 0);
+            } else {
+                assert_eq!(totals, (35, 5));
+                assert_eq!(out.context_input_tokens, 20);
+            }
+        } else {
+            assert!(matches!(result, WsConnectAttempt::Fatal(_)), "{case}");
+            assert!(inbox.delivery("edit") != Some(Delivery::Applied), "{case}");
+        }
+    }
+}

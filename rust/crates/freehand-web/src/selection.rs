@@ -52,6 +52,7 @@ fn profile_config(base: &SessionConfig, id: &str) -> Result<SessionConfig> {
     cfg.auth = source.auth;
     cfg.api_key_env = source.api_key_env;
     cfg.model = source.model;
+    cfg.initialize_model(profile)?;
     Ok(cfg)
 }
 
@@ -85,15 +86,19 @@ pub(crate) fn configure(current: &SessionConfig, key: &str, body: &Value) -> Res
             "value"
         })?;
         let md = lookup_model_metadata(model);
-        if cfg.model != model || cfg.context_window.is_none() {
-            cfg.context_window = md.context_window.or(Some(272_000));
-        }
-        if cfg.model != model || cfg.max_output_tokens.is_none() {
-            cfg.max_output_tokens = md.max_output_tokens;
-        }
-        cfg.model = model.into();
-        if !md.efforts.is_empty() && !md.efforts.contains(&cfg.reasoning_effort) {
-            cfg.reasoning_effort = md.efforts.last().unwrap().clone();
+        if cfg.model != model {
+            cfg.select_model(model)?;
+            if !md.efforts.is_empty()
+                && !md.efforts.contains(&cfg.reasoning_effort)
+                && cfg
+                    .extra
+                    .get("model_options")
+                    .and_then(|v| v.get(model))
+                    .and_then(|v| v.get("reasoning_effort"))
+                    .is_none()
+            {
+                cfg.reasoning_effort = md.efforts.last().unwrap().clone();
+            }
         }
     }
     Ok(cfg)

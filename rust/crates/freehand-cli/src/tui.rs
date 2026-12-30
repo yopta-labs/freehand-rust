@@ -10,10 +10,11 @@ use crossterm::terminal::{
 };
 use freehand_core::agent::{fmt_commas, Agent, AgentEvent, UserTurnInput};
 use freehand_core::auth::list_credential_statuses;
-use freehand_core::bash::{execute_bash, BashArgs};
-use freehand_core::config::{lookup_model_metadata, UserConfig};
+use freehand_core::bash::{execute_bash_with_policy, BashArgs};
+use freehand_core::completion::{change_directory, collect_project_files, directories};
+use freehand_core::config::UserConfig;
 use freehand_core::export::{export_session_html, export_session_markdown};
-use freehand_core::mcp::{list_mcp_servers, list_mcp_tools};
+use freehand_core::mcp::{get_mcp_server, list_mcp_servers, list_mcp_tools_with_config};
 use freehand_core::prompt::discover_skills;
 use freehand_core::session::{
     list_all_sessions, trash_session, CreateSessionOpts, MessageTurnIndex, SessionHandle,
@@ -45,9 +46,34 @@ use crate::usercommands::{
 use crate::ResumeOptions;
 
 pub const BUILTIN_TUI_COMMANDS: &[&str] = &[
-    "quit", "exit", "q", "help", "h", "undo", "diff", "model", "effort", "new", "clear", "fork",
-    "branch", "rename", "thinking", "context", "status", "resume", "vim", "compact", "export",
-    "copy", "mcp", "skills", "usage", "theme",
+    "quit",
+    "exit",
+    "q",
+    "help",
+    "h",
+    "undo",
+    "diff",
+    "model",
+    "effort",
+    "new",
+    "clear",
+    "fork",
+    "branch",
+    "rename",
+    "thinking",
+    "context",
+    "status",
+    "resume",
+    "vim",
+    "compact",
+    "export",
+    "copy",
+    "mcp",
+    "add-dir",
+    "remove-dir",
+    "skills",
+    "usage",
+    "theme",
 ];
 
 #[derive(Debug, Clone)]
@@ -441,7 +467,7 @@ impl TuiApp {
             .map(|t| t.elapsed() > Duration::from_secs(12))
             .unwrap_or(true);
         if self.project_files_workdir != wd || stale {
-            self.project_files = collect_project_files(Path::new(&wd));
+            self.project_files = collect_project_files(Path::new(&wd), "");
             self.project_files_workdir = wd;
             self.project_files_loaded_at = Some(Instant::now());
         }
@@ -1756,7 +1782,7 @@ async fn run_inline_shell(
     let output_root = private_dir
         .as_ref()
         .map_or(session.dir.as_path(), |dir| dir.path());
-    let outcome = execute_bash(
+    let outcome = execute_bash_with_policy(
         &args,
         Path::new(&session.config.workdir),
         output_root,
@@ -1765,6 +1791,7 @@ async fn run_inline_shell(
         session.config.tool_output_max_chars,
         None,
         cancel,
+        session.config.extra.get("shell_environment_policy"),
     )
     .await?;
     if outcome.interrupted {
@@ -1832,7 +1859,8 @@ fn handle_slash_command(
                  Conversation: /undo [force|put-back] · /diff · /compact · /context [edit] · /copy [code] · /export [PATH] · /fork · /thinking <titles|full|off>\n  \
                  Session:      /new (/clear) · /resume · /rename <title> · /status · /usage · /quit\n  \
                  Model/Setup:  /model <id> · /effort <none|low|medium|high|xhigh|max> · /mcp [server] · /skills · /theme [dark|light] · /vim [on|off]\n  \
-                 Keys/Shell:   Esc Esc (rewind modal) · @path + Tab (file autocomplete) · !cmd (shared shell) · !!cmd (local shell)",
+                 Files:        /add-dir [folder] · /remove-dir [folder] · @path + Tab\n  \
+                 Keys/Shell:   Esc Esc (rewind modal) · !cmd (shared shell) · !!cmd (local shell)",
             );
             if !custom.is_empty() {
                 msg.push_str("\n  Prompt commands & skills:");
@@ -1917,13 +1945,11 @@ fn handle_slash_command(
                     app.session.config.reasoning_effort
                 )));
             } else {
-                app.session.config.model = arg.to_string();
-                if let Some(cw) = lookup_model_metadata(arg).context_window {
-                    app.session.config.context_window = Some(cw);
-                }
-                let _ = app.session.save_config();
-                app.entries
-                    .push(ChatEntry::Notice(format!("Switched model to '{arg}'.")));
+                let notice = match app.session.switch_model(arg) {
+                    Ok(()) => format!("Switched model to '{arg}'."),
+                    Err(e) => e.to_string(),
+                };
+                app.entries.push(ChatEntry::Notice(notice));
             }
         }
         "effort" => {
@@ -2221,6 +2247,29 @@ fn handle_slash_command(
                 app.entries.push(ChatEntry::Notice(lines.join("\n")));
             }
         }
+        "add-dir" | "remove-dir" => {
+            let cwd = Path::new(&app.session.config.workdir);
+            let result = if arg.is_empty() {
+                Ok(directories(cwd))
+            } else {
+                change_directory(cwd, arg, cmd == "remove-dir")
+            };
+            app.project_files_loaded_at = None;
+            app.entries.push(match result {
+                Ok(paths) if paths.is_empty() => {
+                    ChatEntry::Notice("No additional folders. Use /add-dir <folder>.".into())
+                }
+                Ok(paths) => ChatEntry::Notice(format!(
+                    "Additional folders for @ completion (/{cmd} <folder>):\n{}",
+                    paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )),
+                Err(e) => ChatEntry::Error(e.to_string()),
+            });
+        }
         "mcp" => {
             let servers = list_mcp_servers();
             if servers.is_empty() {
@@ -2233,7 +2282,7 @@ fn handle_slash_command(
             if arg.is_empty() {
                 let mut lines = vec![format!("Configured MCP servers ({}):", servers.len())];
                 for s in &servers {
-                    let persist = if s.config.persistent {
+                    let persist = if s.config.uses_worker() {
                         " (persistent)"
                     } else {
                         ""
@@ -2250,8 +2299,14 @@ fn handle_slash_command(
                 app.entries.push(ChatEntry::Notice(format!(
                     "Querying tools from MCP server '{server_name}'…"
                 )));
+                let cwd = PathBuf::from(&app.session.config.workdir);
                 tokio::spawn(async move {
-                    match list_mcp_tools(&server_name, 30).await {
+                    let result = async {
+                        let spec = get_mcp_server(&server_name)?.in_directory(&cwd);
+                        list_mcp_tools_with_config(&server_name, &spec, 0).await
+                    }
+                    .await;
+                    match result {
                         Ok(tools) => {
                             let mut lines = vec![format!(
                                 "MCP server '{server_name}' ({} tool{}):",
@@ -2458,83 +2513,6 @@ fn extract_last_fenced_code_block(markdown: &str) -> Option<String> {
     }
 
     blocks.pop()
-}
-
-fn collect_project_files(workdir: &Path) -> Vec<String> {
-    if let Ok(out) = StdCommand::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .split('\0')
-                .map(str::to_owned)
-                .filter(|s| !s.is_empty())
-                .take(10_000)
-                .collect();
-            files.sort();
-            files.dedup();
-            return files;
-        }
-    }
-
-    let mut out = Vec::new();
-    walk_dir_files(workdir, workdir, 0, &mut out);
-    out.sort();
-    out
-}
-
-fn walk_dir_files(root: &Path, cur: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth > 7 || out.len() >= 5_000 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(cur) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= 5_000 {
-            break;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            ".git"
-                | "target"
-                | "node_modules"
-                | ".venv"
-                | "venv"
-                | "__pycache__"
-                | ".mypy_cache"
-                | ".pytest_cache"
-                | ".DS_Store"
-        ) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            walk_dir_files(root, &path, depth + 1, out);
-        } else if meta.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
 }
 
 pub fn fuzzy_match_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
@@ -3416,9 +3394,33 @@ mod tests {
         assert!(session.read_journal_history().is_empty());
     }
 
-    #[test]
-    fn git_autocomplete_preserves_utf8_and_respects_an_empty_ignored_tree() {
+    #[tokio::test]
+    async fn slash_directories_update_the_tui_without_sending_a_model_message() {
+        let _guard = test_env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
+        let mut app = TuiApp::new(session(tmp.path()));
+        let extra = tmp.path().join("side");
+        fs::create_dir(&extra).unwrap();
+        fs::write(extra.join("sibling.rs"), "").unwrap();
+        let (events, _) = mpsc::unbounded_channel();
+        let (done, _) = mpsc::unbounded_channel();
+        for (command, present) in [("/add-dir ../side", true), ("/remove-dir ../side", false)] {
+            assert!(
+                handle_slash_command(&mut app, command, events.clone(), done.clone()).is_none()
+            );
+            app.ensure_project_files();
+            assert_eq!(
+                app.project_files.iter().any(|f| f.ends_with("sibling.rs")),
+                present
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn git_autocomplete_preserves_utf8_and_respects_an_empty_ignored_tree() {
+        let _guard = test_env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("profile"));
         let project = tmp.path();
         let status = StdCommand::new("git")
             .args(["init", "-q"])
@@ -3428,9 +3430,12 @@ mod tests {
         assert!(status.success());
         fs::write(project.join(".git/info/exclude"), "*.txt\n").unwrap();
         fs::write(project.join("ignored.txt"), "").unwrap();
-        assert!(collect_project_files(project).is_empty());
+        assert!(collect_project_files(project, "").is_empty());
         fs::write(project.join("проекты с пробелами.md"), "").unwrap();
-        assert_eq!(collect_project_files(project), ["проекты с пробелами.md"]);
+        assert_eq!(
+            collect_project_files(project, ""),
+            ["проекты с пробелами.md"]
+        );
     }
 
     #[test]

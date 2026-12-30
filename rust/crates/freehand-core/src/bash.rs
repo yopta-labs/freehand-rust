@@ -128,6 +128,32 @@ pub async fn execute_bash(
     live_tx: Option<mpsc::UnboundedSender<String>>,
     cancel: CancellationToken,
 ) -> Result<BashOutcome> {
+    execute_bash_with_policy(
+        args,
+        workdir,
+        session_dir,
+        turn,
+        call_index,
+        max_chars,
+        live_tx,
+        cancel,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_bash_with_policy(
+    args: &BashArgs,
+    workdir: &Path,
+    session_dir: &Path,
+    turn: u64,
+    call_index: usize,
+    max_chars: usize,
+    live_tx: Option<mpsc::UnboundedSender<String>>,
+    cancel: CancellationToken,
+    policy: Option<&Value>,
+) -> Result<BashOutcome> {
     if cancel.is_cancelled() {
         anyhow::bail!("interrupted before bash execution");
     }
@@ -147,10 +173,9 @@ pub async fn execute_bash(
 
     let shell_bin = std::env::var("FREEHAND_BASH").unwrap_or_else(|_| "bash".to_string());
     let mut cmd = Command::new(&shell_bin);
-    cmd.arg("-lc")
-        .arg(&args.command)
+    crate::runtime_settings::configure_shell(&mut cmd, session_dir, policy)?;
+    cmd.arg(&args.command)
         .current_dir(workdir)
-        .env("FREEHAND_SESSION", session_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));

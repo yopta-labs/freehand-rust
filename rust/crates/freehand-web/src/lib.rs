@@ -90,6 +90,8 @@ pub async fn start_web_server(opts: WebServerOptions) -> Result<RunningWebServer
         workbench_state: WorkbenchStateStore::load(),
         terminals: TerminalHub::default(),
         html_previews: HtmlPreviewHub::default(),
+        mcp_logins: Default::default(),
+        signin_change: Default::default(),
         oauth_flow: Mutex::new(None),
         plan_limits: limits::PlanLimits::default(),
         launch_cwd,
@@ -1145,6 +1147,36 @@ mod tests {
             .unwrap();
         assert_eq!(settings_res["signin"]["url"], auth_url);
         assert_eq!(settings_res["signin"]["done"], false);
+
+        let login = || {
+            client
+                .post(format!("{base}/api/login"))
+                .bearer_auth(&srv.token)
+        };
+        let start = || async {
+            login()
+                .json(&json!({"service":"chatgpt"}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let (one, two) = tokio::join!(start(), start());
+        assert!(one["signin"]["url"] == auth_url && two["signin"]["url"] == auth_url);
+        for (request, changed) in [
+            ("unrelated", false),
+            (login_res["signin"]["request_id"].as_str().unwrap(), true),
+        ] {
+            login()
+                .json(&json!({"service":"chatgpt","cancel":request}))
+                .send()
+                .await
+                .unwrap();
+            let next = start().await;
+            assert_eq!(next["signin"]["url"] != auth_url, changed);
+        }
 
         // 4. MCP add / remove
         let mcp_added: Value = client

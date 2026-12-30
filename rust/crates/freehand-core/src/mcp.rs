@@ -9,10 +9,19 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+pub mod oauth;
+#[cfg(unix)]
+mod worker;
+#[cfg(unix)]
+pub use worker::worker_entrypoint;
+
+#[derive(Debug, thiserror::Error)]
+#[error("MCP error from '{0}': {1}")]
+struct RpcError(String, String);
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const DEFAULT_MCP_TIMEOUT_S: u64 = 120;
@@ -33,6 +42,94 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub persistent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<oauth::Options>,
+    #[serde(skip)]
+    pub credentials: CredentialMode,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub enum CredentialMode {
+    #[default]
+    Disabled,
+    Stored,
+    Interactive,
+}
+
+impl McpServerConfig {
+    // A server list can reach a transcript. Do not copy arguments, URL paths or queries there.
+    pub fn display_target(&self) -> String {
+        if let Some(raw) = &self.url {
+            return url::Url::parse(raw.trim())
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_default();
+        }
+        self.command.clone().unwrap_or_default()
+    }
+
+    pub fn has_authorization(&self) -> bool {
+        self.headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"))
+    }
+
+    pub fn invalidates_login(&self, next: Option<&Self>) -> bool {
+        self.url.is_some()
+            && next
+                .is_none_or(|s| s.url != self.url || s.oauth != self.oauth || s.has_authorization())
+    }
+
+    pub fn in_directory(mut self, cwd: &Path) -> Self {
+        if self.command.is_some() {
+            let dir = match self.cwd.as_deref().filter(|p| !p.trim().is_empty()) {
+                Some(path) => cwd.join(path.trim()),
+                None if self.persistent => {
+                    crate::config::find_git_root(cwd).unwrap_or_else(|| cwd.to_owned())
+                }
+                None => cwd.to_owned(),
+            };
+            self.cwd = Some(dir.to_string_lossy().into_owned());
+        }
+        self
+    }
+    pub fn uses_worker(&self) -> bool {
+        cfg!(unix) && self.persistent && self.url.is_none()
+    }
+    fn timeout(&self, secs: u64) -> u64 {
+        if secs == 0 {
+            self.timeout_s.unwrap_or(DEFAULT_MCP_TIMEOUT_S)
+        } else {
+            secs
+        }
+        .clamp(1, 86400)
+    }
+}
+
+pub async fn manage_worker(name: &str, spec: &McpServerConfig, action: &str) -> Result<Value> {
+    if !spec.uses_worker() {
+        bail!("Persistent stdio is not enabled or supported");
+    }
+    #[cfg(unix)]
+    {
+        use worker::{invoke, Operation};
+        match action {
+            "status" => return invoke(name, spec, Operation::Status, 2).await,
+            "stop" | "restart" => {
+                let stopped = invoke(name, spec, Operation::Stop, 5).await?;
+                if action == "stop" {
+                    return Ok(stopped);
+                }
+                invoke(name, spec, Operation::List, spec.timeout(0)).await?;
+                return invoke(name, spec, Operation::Status, 2).await;
+            }
+            _ => {}
+        }
+    }
+    bail!("Unknown MCP action {action} for {name}")
 }
 
 fn is_false(b: &bool) -> bool {
@@ -117,8 +214,7 @@ fn validate_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Adds or updates an MCP server definition in `~/.freehand/config.json`.
-pub fn add_mcp_server(name: &str, spec: McpServerConfig) -> Result<()> {
+fn validate_spec(name: &str, spec: &McpServerConfig) -> Result<()> {
     validate_server_name(name)?;
     let has_cmd = spec
         .command
@@ -136,20 +232,70 @@ pub fn add_mcp_server(name: &str, spec: McpServerConfig) -> Result<()> {
     if has_cmd && has_url {
         bail!("MCP server '{name}' cannot specify both 'command' and 'url'");
     }
-    let mut cfg = UserConfig::load();
-    cfg.mcp_servers
-        .insert(name.trim().to_string(), serde_json::to_value(&spec)?);
-    cfg.save()
+    if let Some(url) = &spec.url {
+        let parsed = url::Url::parse(url).context("Invalid MCP address")?;
+        if !matches!(parsed.scheme(), "https" | "http")
+            || !parsed.has_host()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            bail!("Use an HTTP(S) address without embedded credentials.");
+        }
+    }
+    if spec.persistent && has_url {
+        bail!("Persistent mode is for stdio servers only");
+    }
+    if [spec.idle_s, spec.timeout_s]
+        .into_iter()
+        .flatten()
+        .any(|n| !(1..=86400).contains(&n))
+    {
+        bail!("MCP timeouts must be 1–86400 seconds");
+    }
+    Ok(())
 }
 
-/// Removes an MCP server from `~/.freehand/config.json`. Returns `Ok(true)` if it existed.
-pub fn remove_mcp_server(name: &str) -> Result<bool> {
-    let mut cfg = UserConfig::load();
-    let existed = cfg.mcp_servers.remove(name.trim()).is_some();
-    if existed {
-        cfg.save()?;
+/// Apply the same cleanup rules to changes from the CLI and the settings panel. A broken
+/// replacement must not disconnect the active server. Other projects' workers expire on idle.
+pub async fn update_mcp_server(
+    name: &str,
+    next: Option<McpServerConfig>,
+    cwd: &Path,
+) -> Result<bool> {
+    let name = name.trim();
+    if let Some(spec) = &next {
+        validate_spec(name, spec)?;
     }
-    Ok(existed)
+    let lease = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(crate::config::freehand_home().join("mcp-servers.lock"))?;
+    lease.try_lock().context("MCP configuration busy")?;
+    let existing = UserConfig::try_load()?.mcp_servers.remove(name);
+    let value = next.as_ref().map(serde_json::to_value).transpose()?;
+    if value == existing {
+        return Ok(value.is_some());
+    }
+    if let Some(old) = existing.and_then(|v| serde_json::from_value::<McpServerConfig>(v).ok()) {
+        if old.uses_worker() {
+            manage_worker(name, &old.in_directory(cwd), "stop").await?;
+        } else if old.invalidates_login(next.as_ref()) {
+            oauth::logout(name).await?;
+        }
+    }
+    // Don't overwrite unrelated settings that changed while waiting for a worker.
+    let mut cfg = UserConfig::try_load()?;
+    match value {
+        Some(v) => {
+            cfg.mcp_servers.insert(name.to_owned(), v);
+        }
+        None => {
+            cfg.mcp_servers.remove(name);
+        }
+    }
+    cfg.save()?;
+    Ok(true)
 }
 
 /// Lists all valid configured MCP servers from `~/.freehand/config.json`.
@@ -165,7 +311,7 @@ pub fn list_mcp_servers() -> Vec<McpServerInfo> {
                 out.push(McpServerInfo {
                     name: name.clone(),
                     transport: "http".into(),
-                    target: url.trim().to_string(),
+                    target: spec.display_target(),
                     config: spec,
                 });
                 continue;
@@ -173,15 +319,10 @@ pub fn list_mcp_servers() -> Vec<McpServerInfo> {
         }
         if let Some(ref cmd) = spec.command {
             if !cmd.trim().is_empty() {
-                let target = if spec.args.is_empty() {
-                    cmd.trim().to_string()
-                } else {
-                    format!("{} {}", cmd.trim(), spec.args.join(" "))
-                };
                 out.push(McpServerInfo {
                     name: name.clone(),
                     transport: "stdio".into(),
-                    target,
+                    target: spec.display_target(),
                     config: spec,
                 });
             }
@@ -201,7 +342,10 @@ pub fn get_mcp_server(name: &str) -> Result<McpServerConfig> {
     if spec.command.is_none() && spec.url.is_none() {
         bail!("MCP server '{name}' has neither 'command' nor 'url'");
     }
-    Ok(spec)
+    Ok(McpServerConfig {
+        credentials: CredentialMode::Stored,
+        ..spec
+    })
 }
 
 // =========================================================================
@@ -212,7 +356,6 @@ struct StdioTransport {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout_lines: tokio::io::Lines<BufReader<ChildStdout>>,
-    diagnostics: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl StdioTransport {
@@ -224,10 +367,12 @@ impl StdioTransport {
             .ok_or_else(|| anyhow!("stdio MCP server missing 'command'"))?;
 
         let mut cmd = Command::new(cmd_str);
-        cmd.args(&spec.args)
+        cmd.kill_on_drop(true)
+            .args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            // Server diagnostics may contain credentials, never echo them into a transcript.
+            .stderr(Stdio::null());
 
         for (k, v) in &spec.env {
             cmd.env(k, expand_env_placeholders(v));
@@ -249,58 +394,16 @@ impl StdioTransport {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("failed opening MCP child stdout"))?;
-        let stderr = child.stderr.take();
-
-        let diagnostics: Arc<Mutex<VecDeque<String>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(40)));
-        if let Some(err_pipe) = stderr {
-            let diag_clone = Arc::clone(&diagnostics);
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(err_pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Ok(mut g) = diag_clone.lock() {
-                        if g.len() >= 40 {
-                            g.pop_front();
-                        }
-                        g.push_back(line);
-                    }
-                }
-            });
-        }
-
         Ok(Self {
             child,
             stdin: Some(stdin),
             stdout_lines: BufReader::new(stdout).lines(),
-            diagnostics,
         })
-    }
-
-    fn diag_suffix(&self) -> String {
-        let Ok(g) = self.diagnostics.lock() else {
-            return String::new();
-        };
-        if g.is_empty() {
-            return String::new();
-        }
-        let joined: Vec<&str> = g.iter().map(|s| s.as_str()).collect();
-        let tail = joined.join("\n");
-        if tail.trim().is_empty() {
-            String::new()
-        } else {
-            let start = tail.len().saturating_sub(2000);
-            let safe = tail
-                .char_indices()
-                .map(|(i, _)| i)
-                .find(|&i| i >= start)
-                .unwrap_or(0);
-            format!("; server stderr:\n{}", &tail[safe..])
-        }
     }
 
     async fn send(&mut self, msg: &Value) -> Result<()> {
         if self.stdin.is_none() {
-            bail!("MCP server stdin is closed{}", self.diag_suffix());
+            bail!("MCP server stdin is closed");
         }
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
@@ -311,7 +414,7 @@ impl StdioTransport {
             },
             None => unreachable!(),
         };
-        write_res.with_context(|| format!("MCP server stopped{}", self.diag_suffix()))?;
+        write_res.context("MCP server stopped")?;
         Ok(())
     }
 
@@ -321,14 +424,10 @@ impl StdioTransport {
             let line_res = tokio::time::timeout(dur, self.stdout_lines.next_line()).await;
             match line_res {
                 Err(_) => {
-                    bail!(
-                        "no answer from MCP server in {}s{}",
-                        timeout_s,
-                        self.diag_suffix()
-                    );
+                    bail!("no answer from MCP server in {timeout_s}s");
                 }
                 Ok(Err(e)) => {
-                    bail!("error reading MCP server output: {e}{}", self.diag_suffix());
+                    bail!("error reading MCP server output: {e}");
                 }
                 Ok(Ok(None)) => {
                     let status =
@@ -338,14 +437,8 @@ impl StdioTransport {
                             .and_then(|r| r.ok())
                             .and_then(|s| s.code());
                     match status {
-                        Some(code) => bail!(
-                            "MCP server stopped (exit status {code}){}",
-                            self.diag_suffix()
-                        ),
-                        None => bail!(
-                            "MCP server closed stdout before replying{}",
-                            self.diag_suffix()
-                        ),
+                        Some(code) => bail!("MCP server stopped (exit status {code})"),
+                        None => bail!("MCP server closed stdout before replying"),
                     }
                 }
                 Ok(Ok(Some(raw))) => {
@@ -355,14 +448,7 @@ impl StdioTransport {
                     }
                     match serde_json::from_str::<Value>(trimmed) {
                         Ok(v) if v.is_object() => return Ok(v),
-                        _ => {
-                            if let Ok(mut g) = self.diagnostics.lock() {
-                                if g.len() >= 40 {
-                                    g.pop_front();
-                                }
-                                g.push_back(trimmed.to_string());
-                            }
-                        }
+                        _ => continue,
                     }
                 }
             }
@@ -382,6 +468,7 @@ impl StdioTransport {
 }
 
 struct HttpTransport {
+    oauth: Option<oauth::Session>,
     client: reqwest::Client,
     url: String,
     headers: BTreeMap<String, String>,
@@ -391,7 +478,7 @@ struct HttpTransport {
 }
 
 impl HttpTransport {
-    fn new(spec: &McpServerConfig, timeout_s: u64) -> Result<Self> {
+    fn new(name: &str, spec: &McpServerConfig, timeout_s: u64) -> Result<Self> {
         let url = spec
             .url
             .as_deref()
@@ -410,7 +497,14 @@ impl HttpTransport {
             .user_agent(format!("freehand/{VERSION}"))
             .build()?;
 
+        let oauth = (spec.credentials != CredentialMode::Disabled && !spec.has_authorization())
+            .then(|| oauth::Session {
+                name: name.into(),
+                options: spec.oauth.clone().unwrap_or_default(),
+                automatic: spec.credentials == CredentialMode::Interactive,
+            });
         Ok(Self {
+            oauth,
             client,
             url,
             headers,
@@ -474,31 +568,57 @@ impl HttpTransport {
             req = req.header("MCP-Protocol-Version", ver);
         }
 
-        let resp = req
-            .json(msg)
-            .send()
-            .await
-            .with_context(|| format!("could not reach MCP server at {}", self.url))?;
-
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let loc = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("another address");
-            bail!(
-                "MCP server redirected (HTTP {status}) to {loc}; redirects are not followed to protect configured headers"
-            );
-        }
-        if !(200..300).contains(&status) {
-            let detail = resp.text().await.unwrap_or_default();
-            let short: String = detail.trim().chars().take(500).collect();
-            if short.is_empty() {
-                bail!("MCP server answered HTTP {status}");
-            } else {
-                bail!("MCP server answered HTTP {status}: {short}");
+        let mut token = match &self.oauth {
+            Some(session) => session.token(&self.url, None).await?,
+            None => None,
+        };
+        let mut retry = false;
+        let resp = loop {
+            let mut request = req.try_clone().context("MCP request unavailable")?;
+            if let Some(t) = &token {
+                request = request.bearer_auth(t);
             }
+            let response = request
+                .json(msg)
+                .send()
+                .await
+                .map_err(|_| anyhow!("Could not reach MCP server"))?;
+            if response.status() != 401 || retry {
+                break response;
+            }
+            let Some(session) = &self.oauth else {
+                break response;
+            };
+            let challenge = oauth::challenge(&response);
+            if let Some(stale) = token.as_deref() {
+                token = session.token(&self.url, Some(stale)).await?;
+            }
+            if token.is_none()
+                && session.automatic
+                && challenge.is_some()
+                && std::env::var("FREEHAND_MCP_AUTOLOGIN").as_deref() != Ok("0")
+            {
+                let spec = get_mcp_server(&session.name)?;
+                if spec.url.as_deref() != Some(&self.url) {
+                    bail!("MCP server changed");
+                }
+                oauth::login(&session.name, &spec, challenge.as_deref(), true).await?;
+                token = session.token(&self.url, None).await?;
+            }
+            if token.is_none() {
+                break response;
+            }
+            retry = true;
+        };
+        let status = resp.status().as_u16();
+        if resp.status().is_redirection() {
+            bail!("MCP server redirected (HTTP {status}); redirects are not followed to protect configured headers");
+        }
+        if status == 401 && self.oauth.is_some() {
+            bail!("MCP sign-in required (HTTP 401). Use freehand mcp login or Settings → MCP servers.");
+        }
+        if !resp.status().is_success() {
+            bail!("MCP server answered HTTP {status}");
         }
 
         if let Some(sid) = resp
@@ -571,7 +691,7 @@ impl HttpTransport {
 
 enum McpTransport {
     Stdio(Box<StdioTransport>),
-    Http(HttpTransport),
+    Http(Box<HttpTransport>),
 }
 
 /// Connected MCP JSON-RPC 2.0 client session supporting both `stdio` and Streamable `HTTP` servers.
@@ -595,7 +715,7 @@ impl McpClient {
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
         {
-            McpTransport::Http(HttpTransport::new(spec, eff_timeout)?)
+            McpTransport::Http(Box::new(HttpTransport::new(name, spec, eff_timeout)?))
         } else {
             McpTransport::Stdio(Box::new(StdioTransport::spawn(spec)?))
         };
@@ -711,7 +831,7 @@ impl McpClient {
                         .and_then(|m| m.as_str())
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| err.to_string());
-                    bail!("MCP error from '{}': {}", self.name, err_msg);
+                    return Err(RpcError(self.name.clone(), err_msg).into());
                 }
             }
 
@@ -803,6 +923,29 @@ impl McpClient {
     }
 }
 
+fn save_media(
+    bytes: &[u8],
+    dir: Option<&Path>,
+    kind: &str,
+    index: usize,
+    ext: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    if let Some(dir) = dir {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{kind}-{index}.{ext}"));
+        fs::write(&path, bytes)?;
+        return Ok(path);
+    }
+    // Persistent workers keep their PID. Reusing the PID and the index would silently
+    // overwrite the previous call's result, even if the caller still needs that file.
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("freehand-mcp-{kind}-"))
+        .suffix(&format!(".{ext}"))
+        .tempfile()?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    Ok(file.keep()?.1)
+}
+
 /// Converts an MCP `tools/call` result object (`content` blocks / `structuredContent`) into human/model-readable text.
 pub fn format_mcp_result_text(result: &Value, save_dir: Option<&Path>) -> String {
     let mut out: Vec<String> = Vec::new();
@@ -842,23 +985,16 @@ pub fn format_mcp_result_text(result: &Value, save_dir: Option<&Path>) -> String
                     } else {
                         "bin".to_string()
                     };
-                    let folder = match save_dir {
-                        Some(d) => d.to_path_buf(),
-                        None => std::env::temp_dir()
-                            .join(format!("freehand-mcp-{}", std::process::id())),
-                    };
-                    let _ = fs::create_dir_all(&folder);
-                    let file_path = folder.join(format!("{kind}-{}.{ext}", out.len() + 1));
                     match base64::engine::general_purpose::STANDARD.decode(b64) {
-                        Ok(bytes) => match fs::write(&file_path, bytes) {
-                            Ok(()) => out.push(format!(
-                                "[{kind} ({mime}) saved to {}]",
-                                file_path.display()
-                            )),
-                            Err(e) => {
-                                out.push(format!("[{kind} ({mime}) could not be saved: {e}]"))
+                        Ok(bytes) => {
+                            match save_media(&bytes, save_dir, kind, out.len() + 1, &ext) {
+                                Ok(path) => out
+                                    .push(format!("[{kind} ({mime}) saved to {}]", path.display())),
+                                Err(e) => {
+                                    out.push(format!("[{kind} ({mime}) could not be saved: {e}]"))
+                                }
                             }
-                        },
+                        }
                         Err(e) => out.push(format!("[{kind} ({mime}) invalid base64: {e}]")),
                     }
                 }
@@ -898,7 +1034,8 @@ pub fn format_mcp_result_text(result: &Value, save_dir: Option<&Path>) -> String
 
 /// Connects to configured MCP server `name`, lists all its tools, and shuts down cleanly.
 pub async fn list_mcp_tools(name: &str, timeout_s: u64) -> Result<Vec<McpToolInfo>> {
-    let spec = get_mcp_server(name)?;
+    let mut spec = get_mcp_server(name)?;
+    spec.credentials = CredentialMode::Interactive;
     list_mcp_tools_with_config(name, &spec, timeout_s).await
 }
 
@@ -907,6 +1044,13 @@ pub async fn list_mcp_tools_with_config(
     spec: &McpServerConfig,
     timeout_s: u64,
 ) -> Result<Vec<McpToolInfo>> {
+    let timeout_s = spec.timeout(timeout_s);
+    #[cfg(unix)]
+    if spec.uses_worker() {
+        return Ok(serde_json::from_value(
+            worker::invoke(name, spec, worker::Operation::List, timeout_s).await?,
+        )?);
+    }
     let mut client = McpClient::connect(name, spec, timeout_s).await?;
     let res = client.list_tools().await;
     client.close().await;
@@ -926,12 +1070,13 @@ pub async fn call_mcp_tool(
         json!({})
     } else {
         serde_json::from_str(trimmed)
-            .with_context(|| format!("invalid JSON arguments for MCP tool '{tool}': {trimmed}"))?
+            .with_context(|| format!("invalid JSON arguments for MCP tool '{tool}'"))?
     };
     if !parsed_args.is_object() {
         bail!("MCP tool arguments must be a JSON object ({{...}})");
     }
-    let spec = get_mcp_server(name)?;
+    let mut spec = get_mcp_server(name)?;
+    spec.credentials = CredentialMode::Interactive;
     call_mcp_tool_with_config(name, &spec, tool, parsed_args, timeout_s).await
 }
 
@@ -942,6 +1087,14 @@ pub async fn call_mcp_tool_with_config(
     arguments: Value,
     timeout_s: u64,
 ) -> Result<McpCallResult> {
+    let timeout_s = spec.timeout(timeout_s);
+    #[cfg(unix)]
+    if spec.uses_worker() {
+        let op = worker::Operation::Call(tool.to_owned(), arguments);
+        return Ok(serde_json::from_value(
+            worker::invoke(name, spec, op, timeout_s).await?,
+        )?);
+    }
     let mut client = McpClient::connect(name, spec, timeout_s).await?;
     let res = client.call_tool(tool, arguments).await;
     client.close().await;

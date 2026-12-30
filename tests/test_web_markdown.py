@@ -34,3 +34,34 @@ def test_markdown_partial_table_edges_and_safe_link_labels(page):
     assert page.eval("msg.querySelector('a strong').textContent") == 'More'
     assert page.eval("msg.querySelectorAll('a.web-link').length") == 2
     assert not page.eval('!!msg.querySelector("a a, [onerror], [href^=javascript], .md-preview img")')
+
+
+def test_preview_resolves_sibling_links_images_and_session_fallback(page):
+    from pathlib import Path
+    folder = Path(page.project) / 'docs'
+    folder.mkdir()
+    (folder / 'index.md').write_text('[Details](the%20notes.md#intro) ![Preview](demo.png)')
+    (folder / 'the notes.md').write_text('# Sibling document')
+    (folder.parent / 'the notes.md').write_text('# Wrong root')
+    page.open_session()
+    page.eval('previewFile(view.session, "docs/index.md")')
+    page.wait_for('!!document.querySelector(".preview-markdown .file-open")')
+    page.wait_for('!!document.querySelector(".preview-markdown [data-path]")')
+    assert page.eval('document.querySelector(".preview-markdown [data-path]").dataset.path').endswith('/docs/demo.png')
+    page.tab.locator('.preview-markdown .file-open').click(timeout=4000)
+    page.wait_for('document.querySelector(".preview-markdown h1")?.textContent === "Sibling document"')
+    sid = page.eval('view.session')
+    (page.home / 'sessions' / sid / 'report.md').write_text('session report')
+    assert page.eval('api(at("file-preview?path=report.md")).then(r=>r.text)') == 'session report'
+    (folder.parent / 'report.md').write_text('project report')
+    assert page.eval('api(at("file-preview?path=report.md")).then(r=>r.text)') == 'project report'
+
+
+def test_paste_preserves_link_addresses_without_loading_clipboard_html(page):
+    page.eval('''input.focus(); input.value = 'prefix: ';
+        const clip = new DataTransfer();clip.setData('text/plain','One and Two');
+        clip.setData('text/html','<a href="https://example.test/one"><b>One</b></a> and '
+            + '<a href="javascript:alert()">Two</a><img src="/not-loaded" onerror="window.loaded=true">');
+        input.dispatchEvent(new ClipboardEvent('paste',{cancelable:true,clipboardData:clip}))''')
+    assert page.eval('input.value') == 'prefix: One (https://example.test/one) and Two'
+    assert not page.eval('!!window.loaded')

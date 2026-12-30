@@ -113,7 +113,7 @@ fn copy_blob(source: &Path, meta: &fs::Metadata, dest: &Path) -> Result<Option<&
     Ok(Some(file_mode(meta)))
 }
 
-pub(super) fn project_git(dir: &Path) -> Command {
+pub(crate) fn project_git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
@@ -157,7 +157,7 @@ impl SnapshotManager {
             .collect())
     }
 
-    fn prepare_index(&self, shadow: &Path) -> Result<bool> {
+    pub(super) fn prepare_index(&self, shadow: &Path) -> Result<bool> {
         let upgrade = !shadow.join("bounded-index").try_exists()?;
         if upgrade {
             // Old releases appended a permanent /path for each untracked file over 1 MiB.
@@ -246,6 +246,65 @@ impl SnapshotManager {
             remove,
             changed,
         })
+    }
+
+    // hash-object -w normally skips objects found in the project's alternates, including
+    // dangling blobs left by git reset. Write frozen inputs without alternates first.
+    fn store_blobs<'a>(
+        &self,
+        shadow: &Path,
+        objects: &Path,
+        paths: impl ExactSizeIterator<Item = &'a PathBuf>,
+    ) -> Result<String> {
+        let count = paths.len();
+        let out = self
+            .git_cmd(shadow)
+            .env("GIT_OBJECT_DIRECTORY", objects)
+            .args(["hash-object", "-w", "--no-filters", "--"])
+            .args(paths)
+            .output()?;
+        let hashes = String::from_utf8(out.stdout)?;
+        if !out.status.success() || hashes.lines().count() != count {
+            bail!("Could not store snapshot file objects.");
+        }
+        for oid in hashes.lines() {
+            let rel = Path::new(&oid[..2]).join(&oid[2..]);
+            let dest = shadow.join("objects").join(&rel);
+            fs::create_dir_all(dest.parent().unwrap())?;
+            match fs::hard_link(objects.join(rel), dest) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(hashes)
+    }
+
+    // Read and verify the actual contents before *any* checkout or deletion. Pin even
+    // legacy borrowed blobs locally so a concurrent project GC cannot invalidate the plan.
+    pub(super) fn prepare_restore_blob(&self, shadow: &Path, entry: &str, rel: &str) -> Result<()> {
+        let oid = entry
+            .split_whitespace()
+            .last()
+            .context("missing object id")?;
+        let scratch = tempfile::Builder::new()
+            .prefix("stage-")
+            .tempdir_in(shadow)?;
+        let input = scratch.path().join("blob");
+        let out = self
+            .git_cmd(shadow)
+            .args(["cat-file", "blob", oid])
+            .stdout(fs::File::create(&input)?)
+            .output()?;
+        if !out.status.success()
+            || self
+                .store_blobs(shadow, scratch.path(), std::iter::once(&input))?
+                .trim()
+                != oid
+        {
+            bail!("Missing or damaged snapshot for {rel}. Nothing was restored.");
+        }
+        Ok(())
     }
 
     pub(super) fn capture(&self, shadow: &Path, msg: &str, budget: u64) -> Result<Capture> {
@@ -353,17 +412,11 @@ impl SnapshotManager {
             }
         }
         check_space(disk_free_bytes(shadow)?, bytes)?;
-        // Only stage the frozen inputs. A concurrent download must not slip in via `git add -A`.
+        let objects = scratch.path().join("objects");
+        fs::create_dir(&objects)?;
         for chunk in blobs.chunks(64) {
-            let out = self
-                .git_cmd(shadow)
-                .args(["hash-object", "-w", "--no-filters", "--"])
-                .args(chunk.iter().map(|(path, _, _)| path))
-                .output()?;
-            let hashes = std::str::from_utf8(&out.stdout)?;
-            if !out.status.success() || hashes.lines().count() != chunk.len() {
-                bail!("Could not store snapshot file objects.");
-            }
+            let hashes =
+                self.store_blobs(shadow, &objects, chunk.iter().map(|(path, _, _)| path))?;
             for ((_, mode, rel), oid) in chunk.iter().zip(hashes.lines()) {
                 updates.push_str(&format!("{mode} {oid}\t{rel}\0"));
             }

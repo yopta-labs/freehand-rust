@@ -2675,6 +2675,15 @@ function drawFilePreview() {
       const body = el("div", md && !tab.source ? "say preview-markdown" : "preview-source");
       if (md && !tab.source) {
         body.innerHTML = markdown(tab.data.text);
+        // Resolve only local links. Keep their encoded filenames intact until the server decodes them.
+        const parent = fullPath.slice(0, fullPath.lastIndexOf("/") + 1).replaceAll("%", "%25");
+        for (const item of body.querySelectorAll("[data-file], img.md-img[data-path]")) {
+          const key = item.hasAttribute("data-file") ? "file" : "path";
+          const raw = item.dataset[key];
+          if (raw && !/^(?:[a-z][a-z0-9+.-]*:|[\\/#?])/i.test(raw)) {
+            item.dataset[key] = parent + raw.split(/[?#]/, 1)[0];
+          }
+        }
         bindReplyImages(body);
       } else body.innerHTML = codeBlock(tab.data.text, tab.data.name.split(".").pop());
       panel.append(el("p", "lede", `Read only · ${fileSize(tab.data.size)}`), body);
@@ -4004,8 +4013,12 @@ function pickProject(anchor) {
 // ---- sessions -----------------------------------------------------------------------------------------------------
 let sessionLoad = 0;
 let sessionReady = null;
+const sentImageURLs = new Set();
 
 function stopListening() {
+  for (const url of sentImageURLs) URL.revokeObjectURL(url);
+  sentImageURLs.clear();
+  view.sentPics = null;
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
   clearTimeout(view.assetTimer);
   clearTimeout(changedTimer);
@@ -4933,10 +4946,16 @@ async function send(mode = "steer") {
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
-    const sentSession = view.session, sentState = view.state;
+    const sentSession = view.session, sentState = view.state, sentLoad = sessionLoad;
     body.models_scope = sentState?.busy && mode === "steer" ? sentState.models_scope : modelsScope();
     const { result } = await api(at("message"), body);
-    if (view.session !== sentSession) return;
+    // Ownership changes only on acknowledgement. Failed sends still need their draft previews.
+    for (const { url } of images) {
+      if (!url?.startsWith("blob:")) continue;
+      if (sentLoad !== sessionLoad) URL.revokeObjectURL(url);
+      else sentImageURLs.add(url);
+    }
+    if (sentLoad !== sessionLoad || view.session !== sentSession) return;
     if (result === "queued") {
       view.sentPics = null;
       // New services publish the authoritative queue over SSE, including to other tabs. Never add a
@@ -4982,6 +5001,25 @@ const runShell = async (text) => {
   }
 };
 
+const folderHelp = "Only file names are suggested. This does not grant trust or load instructions.";
+const completionCwd = () => view.cwd === null ? null : view.state?.cwd || view.cwd;
+const completionFolder = guard(async (remove, path) => {
+  const cwd = completionCwd();
+  if (!cwd) { toast("Open a project to manage additional folders."); return; }
+  if (!path && remove) {
+    const { directories } = await api("/api/directories", { cwd });
+    if (!directories.length) { toast("No additional folders."); return; }
+    path = await choose("Remove a folder from @ completion", folderHelp,
+      directories.map(value => ({ label: value, value })));
+  } else if (!path) {
+    path = desktop ? await desktop.pickFolder()
+      : await askText("Add a folder to @ completion", folderHelp, "", { action: "Add" });
+  }
+  if (!path) return;
+  await api("/api/directories", { cwd, path, remove });
+  toast(remove ? "Folder removed from @ completion" : "Folder added to @ completion");
+});
+
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
   ["/new", "start a new session in this folder", () => clearSession()],
@@ -5001,6 +5039,8 @@ const COMMANDS = [
   ["/archive", "archive this session (search still finds it)",
    () => (view.session ? flagSession(view.session, "archived", !view.state.archived)
      : toast("there is no session yet"))],
+  ["/add-dir", "Add a folder to @ completion", path => completionFolder(false, path)],
+  ["/remove-dir", "Remove a folder from @ completion", path => completionFolder(true, path)],
   ["/mcp", "MCP servers", () => openSettings("mcp")],
   ["/skills", "the skills a session here is told about", () => openSettings("skills")],
   ["/login", "sign in, or add an API key", () => openSettings("account")],
@@ -5013,7 +5053,7 @@ const COMMANDS = [
 function runCommand(text) {
   const name = text.split(/\s/)[0];
   const found = COMMANDS.find((c) => c[0] === name);
-  if (found) { found[2](); return "ran"; }
+  if (found) { found[2](text.slice(name.length).trim()); return "ran"; }
   if (view.commands.some((c) => `/${c.name}` === name.toLowerCase())) return "message";
   if (name.slice(1).includes("/") || name === "/") return "message";
   const near = [...COMMANDS.map((c) => c[0]), ...view.commands.map((c) => `/${c.name}`)]
@@ -5080,6 +5120,8 @@ async function suggest() {
   const workdir = view.state?.cwd || view.cwd;
   if (mention && workdir) {
     fileSuggestPending = true;
+    await new Promise(resolve => setTimeout(resolve, 65));
+    if (mine !== fileQuery) return;
     const { files } = await api(`/api/files?cwd=${encodeURIComponent(workdir)}&q=${encodeURIComponent(mention[2])}`)
       .catch(() => ({ files: [] }));
     if (mine !== fileQuery) return;
@@ -6322,7 +6364,8 @@ async function openSettings(tab = null, adding = null) {
   const progressSession = view.session;
   const communicationScopes = {progress_updates: progressSession ? "current" : "defaults",
     next_question: progressSession ? "current" : "defaults"};
-  const mcpDraft = { name: "", target: "", pairs: "" };
+  const newMcp = () => ({ name: "", target: "", pairs: "", cwd: "", idle: "", timeout: "", persistent: false });
+  let mcpDraft = newMcp();
   await openDialog((box, done) => {
     const alive = () => dialog.open && dialogResolve === done;
     const close = el("button", "icon settings-close");
@@ -6487,6 +6530,34 @@ async function openSettings(tab = null, adding = null) {
         editors.setAttribute("aria-label", "Open files in");
         editors.addEventListener("change", () => keep("freehand.editor", editors.value));
         pane.append(card("Open files in", "The editor that Open in editor uses", editors));
+        const cwd = completionCwd();
+        if (cwd) {
+          const folders = el("div", "completion-folders");
+          const form = el("form", "row settings-actions");
+          const path = el("input"), add = el("button", "btn", "Add folder");
+          path.placeholder = "../frontend";
+          path.setAttribute("aria-label", "Add a folder to @ completion");
+          form.append(path, add);
+          const update = async (target, remove = false) => {
+            const { directories } = await api("/api/directories", { cwd, path: target, remove });
+            folders.replaceChildren();
+            for (const dir of directories) {
+              const forget = el("button", "btn", "Remove");
+              forget.onclick = guard(() => update(dir, true));
+              const item = card(dir, "", forget);
+              item.querySelector(".what").translate = false;
+              folders.append(item);
+            }
+          };
+          form.onsubmit = guard(async event => {
+            event.preventDefault();
+            const target = path.value.trim() || (desktop && await desktop.pickFolder());
+            if (target) { await update(target); path.value = ""; }
+            else path.focus();
+          });
+          pane.append(el("h3", "", "Additional folders for @ completion"), el("p", "lede", folderHelp), folders, form);
+          update().catch(err => { folders.textContent = err.message; });
+        }
         pane.append(el("h3", "", "Notifications"));
         const blocked = "Notifications are blocked for this page: allow them in the browser's settings for this "
           + "site, then turn this on again.";
@@ -6515,86 +6586,208 @@ async function openSettings(tab = null, adding = null) {
       },
       mcp() {
         pane.append(el("h3", "", "Servers"));
+        const refresh = [];
+        const button = (label, run) => {
+          const node = el("button", "btn", label);
+          node.type = "button";
+          node.onclick = async () => {
+            node.disabled = true;
+            try { await run(); } catch (e) { toast(e.message); } finally { node.disabled = false; }
+          };
+          return node;
+        };
+        const project_cwd = view.state?.cwd || view.cwd;
+        const edit = (server) => {
+          mcpDraft = { ...newMcp(), name: server.name, editing: server, persistent: server.persistent,
+            cwd: server.server_cwd || "", idle: server.idle_s || "", timeout: server.timeout_s || "" };
+          confirming = null;
+          draw();
+          pane.querySelector('[name="target"]').focus();
+        };
         for (const server of data.mcp) {
-          const tools = el("div", "tools");
-          const check = el("button", "btn", "Check");
-          check.type = "button";
-          check.title = "Ask the server which tools it offers";
-          check.addEventListener("click", async () => {
+          const name = server.name, remote = server.kind === "url";
+          const tools = el("div", "tools"), status = el("span", "mcp-status"), controls = el("div", "mcp-actions");
+          const info = el("div", "mcp-info"), login = el("div", "mcp-login");
+          const line = card(name, server.target);
+          line.classList.add("mcp-server");
+          line.dataset.server = name;
+          line.querySelector(".what").translate = false;
+          line.append(status, info, controls, login, tools);
+          tools.setAttribute("role", "status");
+          const request = action => api("/api/mcp", { action, name, project_cwd });
+          const show = result => {
+            const labels = { running: "Running", busy: "Busy", stopped: "Stopped", signed_in: "Signed in",
+              pending: "Waiting for sign-in", failed: "Connection failed",
+              configured: "Configured", ready: "Connected" };
+            status.textContent = labels[result.state] || "Configured";
+            status.dataset.state = result.state;
+            const parts = [remote ? "HTTP" : "stdio"];
+            if (server.persistent) parts.push("Persistent");
+            if (result.pid) parts.push(`PID ${result.pid}`, `${result.uptime_s}s`);
+            if (result.rss_bytes) parts.push(`${(result.rss_bytes / 1048576).toFixed(1)} MiB`);
+            info.textContent = parts.join(" · ");
+            login.replaceChildren();
+            if (result.state === "pending") {
+              const link = el("a", "", "Open sign-in page");
+              link.href = result.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+              login.append(link);
+            } else if (result.message) login.textContent = result.message;
+            if (result.state === "signed_in" || result.state === "configured") {
+              server.signed_in = result.state === "signed_in";
+            }
+            sign.textContent = server.signed_in ? "Reconnect" : "Sign in";
+            sign.disabled = result.state === "pending";
+            logout.hidden = !server.signed_in && result.state !== "pending";
+          };
+          let inFlight = false;
+          const inspect = async () => {
+            if (inFlight || !line.isConnected || document.hidden) return;
+            inFlight = true;
+            try { show(await request("status")); } catch (err) { show({ state: "failed", message: err.message }); }
+            finally { inFlight = false; }
+          };
+          const check = button("Check", async () => {
             tools.textContent = "Asking…";
             try {
-              const found = await api(`/api/mcp/${encodeURIComponent(server.name)}/tools`);
-              const lines = found.tools.map((t) => `${t.name}: ${(t.description || "").split("\n")[0]}`);
-              tools.textContent = lines.length ? lines.join("\n") : "It answers, and offers no tools.";
-            } catch (err) {
-              tools.textContent = err.message;
+              const query = project_cwd ? `?cwd=${encodeURIComponent(project_cwd)}` : "";
+              const found = await api(`/api/mcp/${encodeURIComponent(name)}/tools${query}`);
+              tools.replaceChildren();
+              if (!found.tools.length) tools.textContent = "It answers, and offers no tools.";
+              for (const tool of found.tools) {
+                const item = el("details"), schema = el("pre", "", JSON.stringify(tool.inputSchema, null, 2));
+                item.translate = false;
+                item.append(el("summary", "", tool.name), el("div", "", tool.description), schema);
+                tools.append(item);
+              }
+              if (server.persistent) await inspect();
+              else show({ state: server.signed_in ? "signed_in" : "ready" });
+            } catch (err) { show({ state: "failed" }); tools.textContent = err.message; }
+          });
+          check.title = "Ask the server which tools it offers";
+          const sign = button("Sign in", async () => {
+            if (status.dataset.state === "pending") return;
+            const result = await request("login");
+            show(result);
+            window.open(result.url, "_blank", "noopener,noreferrer");
+          });
+          const logout = button("Sign out", async () => {
+            const result = await request("logout");
+            server.signed_in = false;
+            tools.replaceChildren();
+            show(result);
+          });
+          const remove = ask(`mcp:${name}`, `Remove ${name}?`, "Remove", async () => {
+            if (await post("/api/mcp", { name, project_cwd, remove: true })) {
+              if (mcpDraft.editing?.name === name) { mcpDraft = newMcp(); draw(); }
+              toast(`${name} removed`);
             }
           });
-          const remove = ask(`mcp:${server.name}`, `Remove ${server.name}?`, "Remove", async () => {
-            if (await post("/api/mcp", { name: server.name, remove: true })) toast(`${server.name} removed`);
-          });
-          const row = card(server.name, server.target, ...(confirming === `mcp:${server.name}` ? [] : [check]),
-                           ...remove);
-          row.querySelector(".what span")?.classList.add("mono");
-          pane.append(row, tools);
+          if (confirming !== `mcp:${name}`) {
+            controls.append(check);
+            if (remote && !server.manual_auth) controls.append(sign, logout);
+            if (server.persistent) for (const action of ["Restart", "Stop"]) {
+              controls.append(button(action, async () => {
+                show(await request(action.toLowerCase()));
+                tools.replaceChildren();
+              }));
+            }
+            controls.append(button("Edit", () => edit(server)));
+          }
+          controls.append(...remove);
+          pane.append(line);
+          show({ state: server.signed_in ? "signed_in" : "configured" });
+          if (server.persistent || (remote && !server.manual_auth)) {
+            void inspect();
+            refresh.push(() => {
+              if (server.persistent || status.dataset.state === "pending") void inspect();
+            });
+          }
         }
+        if (refresh.length) poll = setInterval(() => refresh.forEach(run => run()), 2000);
         if (!data.mcp.length) pane.append(el("div", "card empty", "No MCP servers yet."));
-        pane.append(el("h3", "", "Add a server"));
-        const form = el("form");
-        const field = (label, detail, placeholder, key) => {
+        const old = mcpDraft.editing;
+        pane.append(el("h3", "", old ? "Edit server" : "Add a server"));
+        const form = el("form", "mcp-form");
+        const field = (label, detail, placeholder, key, type = "text") => {
           const wrap = el("label", "wb-field"), node = el("input"), name = el("span", "", label);
           if (detail) name.append(el("small", "", detail));
-          node.type = "text";
-          node.placeholder = placeholder;
-          node.spellcheck = false;
-          node.value = mcpDraft[key];                 // kept while the pane is drawn again (a question, an error)
+          node.type = type; node.name = key; node.autocomplete = "off";
+          node.placeholder = placeholder; node.spellcheck = false;
+          if (type === "number") { node.min = 1; node.max = 86400; }
+          node.value = mcpDraft[key];
           node.addEventListener("input", () => { mcpDraft[key] = node.value; });
           wrap.append(name, node);
           form.append(wrap);
           return node;
         };
-        field("Name", "How the model refers to it", "files", "name");
-        field("Command or address", "What starts it, or its http(s) address", "npx -y some-mcp-server ~/notes",
-              "target");
-        field("Environment", "NAME=VALUE pairs (headers, for an address)", "TOKEN=${MY_TOKEN}", "pairs");
+        const name = field("Name", "How the model refers to it", "files", "name");
+        name.required = true; name.disabled = !!old;
+        const target = field("Command or address", old ? "Leave blank to keep the saved target and credentials."
+          : "What starts it, or its http(s) address", old?.target || "npx -y some-mcp-server ~/notes", "target");
+        target.required = !old;
+        field("Environment", old?.has_pairs ? "New values replace all saved pairs."
+          : "NAME=VALUE pairs (headers, for an address)", "TOKEN=${MY_TOKEN}", "pairs", "password");
+        if (old?.has_pairs) form.append(card("Clear saved pairs", "", toggle(mcpDraft.clear,
+          value => { mcpDraft.clear = value; }, "Clear saved pairs")));
+        field("Request timeout", "Seconds", "120", "timeout", "number");
+        const cwd = field("Working directory", "Optional", "", "cwd");
+        const persist = card("Keep server running", "Reuse the same process for this project.",
+          toggle(mcpDraft.persistent, value => { mcpDraft.persistent = value; sync(); }, "Keep server running"));
+        form.append(persist);
+        const idle = field("Stop after inactivity", "Seconds", "300", "idle", "number");
+        const remote = () => target.value.trim() ? /^https?:\/\//.test(target.value.trim()) : old?.kind === "url";
+        const sync = () => {
+          cwd.parentElement.hidden = !!remote();
+          persist.hidden = !!remote() || !data.mcp_workers;
+          idle.parentElement.hidden = idle.disabled = !!remote() || !mcpDraft.persistent;
+        };
+        target.addEventListener("input", sync);
+        sync();
         const add = async () => {
           const value = mcpDraft.target.trim(), named = mcpDraft.name.trim();
-          const ok = await post("/api/mcp", { name: named, pairs_line: mcpDraft.pairs,
-            ...(/^https?:\/\//.test(value) ? { url: value } : { command_line: value }) });
+          const ok = await post("/api/mcp", { name: named, project_cwd, pairs_line: mcpDraft.pairs,
+            clear_pairs: mcpDraft.clear, keep_target: !!old && !value,
+            persistent: !remote() && mcpDraft.persistent, server_cwd: mcpDraft.cwd.trim(),
+            idle_s: Number(mcpDraft.idle) || null, timeout_s: Number(mcpDraft.timeout) || null,
+            ...(remote() ? { url: value } : { command_line: value }) });
           if (ok) {
-            Object.assign(mcpDraft, { name: "", target: "", pairs: "" });
+            mcpDraft = newMcp();
             draw();
-            toast(`${named} added`);
+            toast(old ? "Saved" : `${named} added`);
           }
         };
         const row = el("div", "row settings-actions");
-        const taken = data.mcp.some((m) => m.name === mcpDraft.name.trim());
-        if (confirming === "mcp-replace" && taken) {
-          row.append(el("span", "ask note", `There is a server named ${mcpDraft.name.trim()} already. Replace it?`));
-          const no = el("button", "btn", "Cancel"), yes = el("button", "btn danger", "Replace");
-          no.type = yes.type = "button";
-          no.addEventListener("click", () => { confirming = null; draw(); });
-          yes.addEventListener("click", () => { confirming = null; add(); });
-          row.append(no, yes);
-          setTimeout(() => no.focus());
+        const taken = () => !old && data.mcp.some(m => m.name === mcpDraft.name.trim());
+        if (confirming === "mcp-replace" && taken()) {
+          row.append(el("span", "ask note", `There is a server named ${mcpDraft.name.trim()} already. Replace it?`),
+            button("Cancel", () => { confirming = null; draw(); }), button("Replace", () => {
+              confirming = null; return add();
+            }));
         } else {
-          row.append(el("button", "btn ink", "Add server"));
+          if (old) row.append(button("Cancel", () => { mcpDraft = newMcp(); draw(); }));
+          row.append(el("button", "btn ink", old ? "Save" : "Add server"));
         }
         form.append(row);
-        form.addEventListener("submit", (event) => {
+        form.addEventListener("submit", async event => {
           event.preventDefault();
-          if (data.mcp.some((m) => m.name === mcpDraft.name.trim())) { confirming = "mcp-replace"; draw(); return; }
-          add();
+          if (taken()) { confirming = "mcp-replace"; draw(); return; }
+          event.submitter?.setAttribute("disabled", "");
+          try { await add(); } finally { event.submitter?.removeAttribute("disabled"); }
         });
         pane.append(form);
       },
       skills() {
         // the person's own skills are listed (and edited) above, by the workbench; a project's come from its folder
-        const mine = pathKey(joinPath(data.home, "skills/"));
-        const project = data.skills.filter((skill) => !pathKey(skill.path).startsWith(mine));
-        if (project.length) {
-          pane.append(el("h3", "", "From this project"));
-          for (const skill of project) pane.append(card(skill.name, skill.description || short(skill.path)));
+        for (const [source, title] of [["shared", "Shared skills"], ["project", "From this project"]]) {
+          const skills = data.skills.filter(skill => skill.source === source);
+          if (!skills.length) continue;
+          pane.append(el("h3", "", title));
+          for (const skill of skills) {
+            const item = card(skill.name, skill.description || short(skill.path));
+            item.title = skill.path;
+            item.translate = false;
+            pane.append(item);
+          }
         }
         pane.append(el("h3", "", "Instructions for every conversation"));
         const where = data.instructions || joinPath(data.home, "AGENTS.md");
@@ -6632,6 +6825,7 @@ async function openSettings(tab = null, adding = null) {
 
     const draw = () => {
       if (dialogResolve !== done) return;
+      clearInterval(poll);
       pane.replaceChildren();
       pane.dataset.tab = tab;
       const [title, detail] = SETTINGS_HEADS[tab];
@@ -6995,9 +7189,40 @@ input.addEventListener("keydown", (event) => {
     revealLastLine();
   }
 });
+// Only annotate labels that match the plain clipboard text. An inert template keeps
+// images and scripts in untrusted clipboard markup from loading or running.
+function pastedLinks(clipboard) {
+  const plain = clipboard?.getData("text/plain"), html = clipboard?.getData("text/html");
+  if (!plain || !html || html.length > 1e6 || !/<a\s/i.test(html)) return null;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  let at = 0, out = "";
+  for (const anchor of template.content.querySelectorAll("a[href]")) {
+    const label = anchor.textContent.trim(), raw = anchor.getAttribute("href").trim();
+    if (!label || !/^https?:\/\//i.test(raw) || /[\r\n<>]/.test(raw)) continue;
+    let url;
+    try { url = new URL(raw); } catch { continue; }
+    if (url.username || url.password) continue;
+    const start = plain.indexOf(label, at);
+    if (start < 0) return null;
+    out += plain.slice(at, start) + label;
+    if (label !== raw && label !== url.href && !plain.includes(raw)) out += ` (${url.href})`;
+    at = start + label.length;
+  }
+  out += plain.slice(at);
+  return out === plain ? null : out;
+}
+
 input.addEventListener("paste", (event) => {
   const files = [...(event.clipboardData?.files || [])];
-  if (files.length) { event.preventDefault(); attach(files); }
+  if (files.length) { event.preventDefault(); attach(files); return; }
+  const rich = pastedLinks(event.clipboardData);
+  if (!rich || input.value.startsWith("!")) return;
+  event.preventDefault();
+  if (!document.execCommand("insertText", false, rich)) {
+    input.setRangeText(rich, input.selectionStart, input.selectionEnd, "end");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
 });
 input.addEventListener("blur", () => setTimeout(hidePopup, 150));
 $("attach").addEventListener("click", () => $("file").click());

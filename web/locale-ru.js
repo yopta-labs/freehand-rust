@@ -311,6 +311,9 @@ export default {
   "Collapse queued message": "Свернуть сообщение в очереди",
   "Comfortable": "Свободно",
   "Command or address": "Команда или адрес",
+  "Session cost limit": "Лимит стоимости диалога",
+  "Stops before the next request; optional": "Остановка перед следующим запросом; необязательно",
+  "Max model calls per task": "Лимит обращений к модели на задачу",
   "Command timeout": "Тайм-аут команды",
   "Commands and network": "Команды и сеть",
   ["Commands you run often in this project. Run starts one in a terminal of the conversation's "
@@ -1938,4 +1941,48 @@ export default {
   "This build is newer than the latest release.": "Эта сборка новее последней опубликованной версии.",
   "Could not check for updates. ": "Не удалось проверить обновления. ",
   "View release $1": "Открыть выпуск $1",
+  "Busy": "Занят",
+  "Waiting for sign-in": "Ожидание входа",
+  "Connection failed": "Ошибка подключения",
+  "Configured": "Настроен",
+  "Connected": "Подключён",
+  "Reconnect": "Войти заново",
+  "Edit server": "Изменить сервер",
+  "Leave blank to keep the saved target and credentials.":
+    "Оставьте поле пустым, чтобы сохранить адрес или команду и данные доступа.",
+  "New values replace all saved pairs.": "Новые значения заменят все сохранённые пары.",
+  "Clear saved pairs": "Удалить сохранённые пары",
+  "Request timeout": "Таймаут запроса",
+  "Seconds": "В секундах",
+  "Working directory": "Рабочая папка",
+  "Keep server running": "Оставлять сервер запущенным",
+  "Reuse the same process for this project.": "Повторно использовать процесс для этого проекта.",
+  "Stop after inactivity": "Останавливать при бездействии",
+  "Sign in to this MCP server or check its Authorization header.":
+    "Войдите на сервер MCP или проверьте заголовок Authorization.",
+  "MCP request timed out.": "Время ожидания ответа MCP истекло.",
+  "Check the MCP command and working directory.": "Проверьте команду запуска MCP и рабочую папку.",
+  "The MCP server is busy.": "Сервер MCP занят.",
+  "MCP redirects are not followed. Use the final address.":
+    "MCP не следует перенаправлениям. Укажите конечный адрес.",
+  "MCP connection failed. Check the server configuration.":
+    "Не удалось подключиться к MCP. Проверьте настройки сервера.",
+  "MCP timeouts must be 1–86400 seconds": "Задайте время ожидания MCP от 1 до 86400 секунд.",
+  "Sign-in cancelled or replaced.": "Вход отменён или заменён другим запросом.",
+  "Uses GitHub CLI (gh auth login) or an existing GitHub token.":
+    "Используется вход GitHub CLI (gh auth login) или сохранённый токен GitHub.",
+  "Run gh auth login or configure COPILOT_GITHUB_TOKEN, then try again.":
+    "Выполните gh auth login или задайте COPILOT_GITHUB_TOKEN и повторите попытку.",
+  "Shared skills": "Общие навыки",
+  "Additional folders for @ completion": "Дополнительные папки для поиска через @",
+  "Add folder": "Добавить папку",
+  "Add a folder to @ completion": "Добавить папку в поиск через @",
+  "Remove a folder from @ completion": "Убрать папку из поиска через @",
+  "Only file names are suggested. This does not grant trust or load instructions.":
+    "Только подсказки имён файлов. Доверие и инструкции из этих папок не добавляются.",
+  "Folder added to @ completion": "Папка добавлена в поиск через @",
+  "Folder removed from @ completion": "Папка убрана из поиска через @",
+  "That path is not a folder.": "Путь не указывает на папку.",
+  "That is already the project folder.": "Это уже папка проекта.",
+  "Choose a folder.": "Выберите папку.",
 };

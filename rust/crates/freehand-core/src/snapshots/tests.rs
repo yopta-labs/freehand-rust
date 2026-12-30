@@ -570,3 +570,92 @@ async fn unrelated_import_does_not_consume_restore_budget_or_enter_the_index() -
     assert_eq!(fs::metadata(s.workdir.join("local-0"))?.len(), 10 * MIB);
     Ok(())
 }
+
+#[tokio::test]
+async fn unstaged_blob_survives_project_prune_and_snapshot_gc() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let file = s.workdir.join("notes");
+    git(&s.workdir, &["init", "-q"])?;
+    fs::write(&file, "base")?;
+    git(&s.workdir, &["add", "notes"])?;
+    git(&s.workdir, &["commit", "-qm", "base"])?;
+    fs::write(&file, "not committed")?;
+    git(&s.workdir, &["add", "notes"])?;
+    git(&s.workdir, &["reset", "-q", "HEAD", "--", "notes"])?;
+    s.checkpoint("test")?;
+    fs::write(&file, "agent")?;
+    s.finish_checkpoint()?;
+    maintenance::maintain(s.shadow_git.as_ref().unwrap(), false, now_f64())?;
+    git(&s.workdir, &["prune", "--expire=now"])?;
+    s.undo(false)?;
+    assert_eq!(fs::read_to_string(&file)?, "not committed");
+    Ok(())
+}
+
+fn lose_blob(s: &SnapshotManager, commit: &str) -> Result<()> {
+    let repo = s.shadow_git.as_ref().unwrap();
+    let oid = String::from_utf8(s.run_git(repo, &["rev-parse", &format!("{commit}:z")])?)?;
+    fs::remove_file(repo.join("objects").join(&oid[..2]).join(oid[2..].trim()))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_last_blob_blocks_all_files_even_in_forced_undo_and_put_back() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    for put_back in [false, true] {
+        let (_tmp, s) = fixture()?;
+        let write = |v: &str| -> Result<()> {
+            for name in ["a", "z"] {
+                fs::write(s.workdir.join(name), format!("{name} {v}"))?;
+            }
+            Ok(())
+        };
+        write("start")?;
+        let base = s.checkpoint("test")?.unwrap();
+        write("agent")?;
+        s.finish_checkpoint()?;
+        if put_back {
+            write("manual")?;
+            s.undo(true)?;
+            let backup: OverwrittenBackup =
+                read_optional_json(&s.overwritten_backup_path())?.unwrap();
+            lose_blob(&s, &backup.before_commit)?;
+            assert!(s.put_back().is_err());
+            assert!(s.overwritten_backup_path().exists());
+        } else {
+            lose_blob(&s, &base.commit)?;
+            assert!(s.undo(true).is_err());
+            assert_eq!(s.load_entries().len(), 1);
+        }
+        for name in ["a", "z"] {
+            let expected = if put_back { "start" } else { "agent" };
+            assert_eq!(
+                fs::read_to_string(s.workdir.join(name))?,
+                format!("{name} {expected}")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn warming_index_never_freezes_the_baseline_before_the_turn() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let file = s.workdir.join("notes");
+    git(&s.workdir, &["init", "-q"])?;
+    fs::write(&file, "base")?;
+    git(&s.workdir, &["add", "notes"])?;
+    git(&s.workdir, &["commit", "-qm", "base"])?;
+    s.warm_index()?;
+    assert!(s.load_entries().is_empty());
+    assert!(s.shadow_git.as_ref().unwrap().join("index").is_file());
+    fs::write(&file, "later user edits")?;
+    s.checkpoint("test")?;
+    fs::write(&file, "agent")?;
+    s.finish_checkpoint()?;
+    s.undo(false)?;
+    assert_eq!(fs::read_to_string(file)?, "later user edits");
+    Ok(())
+}

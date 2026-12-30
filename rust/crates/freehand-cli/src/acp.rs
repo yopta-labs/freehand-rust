@@ -1,7 +1,7 @@
 use anyhow::Result;
 use base64::Engine;
 use freehand_core::agent::{Agent, AgentEvent, UserTurnInput};
-use freehand_core::config::{lookup_model_metadata, write_atomic_0600, UserConfig};
+use freehand_core::config::{write_atomic_0600, UserConfig};
 use freehand_core::mcp::McpServerConfig;
 use freehand_core::session::{sessions_root, CreateSessionOpts, SessionHandle};
 use freehand_core::transcript::TranscriptManager;
@@ -395,10 +395,10 @@ impl AcpServer {
                         "Cannot change model while a prompt is running.",
                     ));
                 }
-                entry.session.config.model = model_id.clone();
-                if let Some(cw) = lookup_model_metadata(&model_id).context_window {
-                    entry.session.config.context_window = Some(cw);
-                }
+                entry
+                    .session
+                    .switch_model(&model_id)
+                    .map_err(|_| RpcError::internal("Unable to switch models."))?;
                 if let Some(eff) = params
                     .get("reasoningEffort")
                     .or_else(|| params.get("effort"))
@@ -453,10 +453,10 @@ impl AcpServer {
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                 {
-                    entry.session.config.model = model_str.to_string();
-                    if let Some(cw) = lookup_model_metadata(model_str).context_window {
-                        entry.session.config.context_window = Some(cw);
-                    }
+                    entry
+                        .session
+                        .switch_model(model_str)
+                        .map_err(|_| RpcError::internal("Unable to switch models."))?;
                 }
                 entry
                     .session

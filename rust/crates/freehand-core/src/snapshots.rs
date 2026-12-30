@@ -14,7 +14,7 @@ pub(crate) mod maintenance;
 #[cfg(test)]
 mod tests;
 pub use capture::disk_free_bytes;
-use capture::project_git;
+pub(crate) use capture::project_git;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_TURN_BYTES: u64 = 100 * MIB;
@@ -156,6 +156,34 @@ impl SnapshotManager {
             shadow_git: Some(shadow),
             disabled_reason: None,
         }
+    }
+
+    /// Prepare only the private Git index. Never use a speculative scan as the user's undo point.
+    pub fn warm_project(workdir: &Path) {
+        let store = Self::new(workdir, &freehand_home().join("sessions"), "");
+        let Some(shadow) = store.shadow_git.as_ref() else {
+            return;
+        };
+        if shadow != &store_for_workdir(&store.workdir)
+            || shadow.exists()
+            || !workdir.join(".git").exists()
+        {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("snapshot-index".into())
+            .spawn(move || {
+                let _ = store.warm_index();
+            });
+    }
+
+    fn warm_index(&self) -> Result<()> {
+        let _guard = self.lock_store()?;
+        let shadow = self.ensure_repo()?;
+        if !shadow.join("index").try_exists()? && disk_free_bytes(&shadow)? > MIN_FREE_BYTES {
+            self.prepare_index(&shadow)?;
+        }
+        Ok(())
     }
 
     pub fn snapshots_json_path(&self) -> PathBuf {
@@ -678,6 +706,11 @@ impl SnapshotManager {
             );
         }
 
+        for step in &steps {
+            if let PlannedTarget::Commit { oid, .. } = &step.target {
+                self.prepare_restore_blob(&shadow, oid, &step.path)?;
+            }
+        }
         let backup_path = self.overwritten_backup_path();
         let mut backup = OverwrittenBackup {
             before_commit: now_commit.clone(),
@@ -784,6 +817,7 @@ impl SnapshotManager {
             .context("Incomplete restore. Review your files before restoring.")?;
         let current = self.capture_restore(&shadow, "before put back", &backup.paths)?;
         let now = current.commit;
+        let mut plan = Vec::new();
         for rel in &backup.paths {
             validate_safe_rel_path(&self.workdir, rel)?;
             if omitted(&current.ignored, rel) {
@@ -792,13 +826,15 @@ impl SnapshotManager {
             if self.tree_entry(&shadow, after, rel)? != self.tree_entry(&shadow, &now, rel)? {
                 bail!("File changed after the rewind: {rel}. Nothing was restored.");
             }
+            let entry = self.tree_entry(&shadow, &backup.before_commit, rel)?;
+            if let Some(oid) = &entry {
+                self.prepare_restore_blob(&shadow, oid, rel)?;
+            }
+            plan.push((rel, entry.is_some()));
         }
         let mut actions = Vec::new();
-        for rel in &backup.paths {
-            if self
-                .tree_entry(&shadow, &backup.before_commit, rel)?
-                .is_some()
-            {
+        for (rel, restore) in plan {
+            if restore {
                 let existed = self.workdir.join(rel).exists();
                 let lit = format!(":(literal){rel}");
                 self.run_git(&shadow, &["checkout", &backup.before_commit, "--", &lit])?;

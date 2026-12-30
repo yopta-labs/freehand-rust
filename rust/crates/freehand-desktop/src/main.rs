@@ -1757,6 +1757,10 @@ fn position_visible_on_monitors(app: &AppHandle, x: f64, y: f64, w: f64, h: f64)
 }
 
 fn main() {
+    #[cfg(unix)]
+    if freehand_core::mcp::worker_entrypoint() {
+        return;
+    }
     let bridge = TauriDesktopBridge::new();
     let initial_cwd = bridge
         .last_folder()

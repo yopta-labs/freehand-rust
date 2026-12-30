@@ -879,7 +879,8 @@
       body.replaceChildren(bar, list);
       const reviewedAt = (s) => (s.id in seen ? seen[s.id] : s.seen || 0);
       const unread = (s) => !s.busy && s.updated > reviewedAt(s) + 1;
-      const failed = (s) => !s.busy && ["error", "failed", "interrupted"].includes(s.status);
+      const failed = (s) => !s.busy && (["error", "failed", "interrupted"].includes(s.status)
+        || s.status?.startsWith("stopped_"));
       // failed ones wait here until looked at, as the unread do: reviewed, they leave, and All still lists them
       const tests = { running: (s) => s.busy, failed: (s) => failed(s) && unread(s), unread, all: () => true };
       const ago = (ts) => {
@@ -1514,8 +1515,7 @@
           if (p.config.provider === "copilot") {
             return sub("GitHub Copilot", p.credential?.ready
               ? tr("Signed in with your Copilot subscription.", "已用你的 Copilot 订阅登录。")
-              : tr("Requires the optional official SDK; uses your Copilot subscription.",
-                "需要安装可选的官方 SDK；使用你的 Copilot 订阅。"),
+              : tr("Uses GitHub CLI (gh auth login) or an existing GitHub token."),
             button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
               .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
           }
@@ -1912,15 +1912,17 @@
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
           // a connection to this service that never worked (a new install's own) is finished, not doubled
-          const unfinished = preset.id !== "custom" && data.items.find((p) => serviceOf(p)?.id === preset.id
-            && !p.credential?.ready);
+          const reuse_signin = ["chatgpt", "copilot"].includes(preset.id);
+          const unfinished = !reuse_signin && preset.id !== "custom"
+            && data.items.find(p => serviceOf(p)?.id === preset.id && !p.credential?.ready);
           // a local server or a custom endpoint has no model anyone could name in advance: it is saved first, and
           // made the default once a model is chosen from what it lists
           const later = asDefault && !config.model && ["ollama", "lmstudio", "custom"].includes(preset.id);
           const result = await post("connection", unfinished
             ? { id: unfinished.id, name: unfinished.name, config: { ...unfinished.config, ...config },
               key: key.value.trim() || null, default: asDefault && !later }
-            : { name: unique(named.value.trim() || name || "Custom"), config, key: key.value.trim() || null,
+            : { name: unique(named.value.trim() || name || "Custom"), config, reuse_signin,
+              key: key.value.trim() || null,
               default: asDefault && !later });
           if (later) modelsView.pendingDefault = result?.id;
           await loadOverview();
@@ -1933,8 +1935,7 @@
         };
         if (preset.id === "copilot") {
           const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
-          nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
-            "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
+          nodes.push(actions(tr("Uses GitHub CLI (gh auth login) or an existing GitHub token."),
           button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
             () => ready ? create() : signIn(create, "copilot"), "ink")));
         } else if (preset.id === "chatgpt") {
@@ -1945,47 +1946,48 @@
         } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
       };
-      // SDK startup can take time on first use; keep polling until the device code is ready.
-      const signIn = async (then, service = "chatgpt", agreed = false) => {
-        let { signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service });
-        if (signin?.consent) {
-          // Copilot's runtime runs with its keychain off: the person agrees to a credential file before any device
-          // code is issued, instead of authorizing on GitHub and being refused afterwards.
-          const ask = el("div", "card signin-consent", tr("Freehand runs the official Copilot runtime with its "
-            + "system keychain turned off, so your GitHub sign-in is kept in a file under "
-            + `${signin.consent} instead of the keychain.`,
-            "Freehand 运行官方 Copilot 运行时时关闭了系统钥匙串，因此你的 GitHub 登录信息会保存在 "
-            + `${signin.consent} 下的文件中，而不是钥匙串里。`));
-          ask.setAttribute("role", "group");
-          ask.append(actions("", button(tr("Cancel", "取消"), () => ask.remove()),
-            button(tr("Continue", "继续"), () => { ask.remove(); return signIn(then, service, true); }, "ink")));
-          body.querySelector(".signin-consent")?.remove();
-          body.prepend(ask);
-          return;
-        }
-        let opened = false;
+      let signingIn = false;
+      const signIn = async (then, service = "chatgpt") => {
+        if (signingIn) return;
+        signingIn = true;
         const notice = el("div", "card", tr("Starting sign-in…", "正在启动登录…"));
         notice.setAttribute("role", "status");
         body.prepend(notice);
+        notice.scrollIntoView({ block: "nearest" });
+        let cancelled = false;
         try {
-          for (let i = 0; i < 400 && active(body); i++) {
-            if (signin?.error) throw new Error(signin.error);
-            if (signin?.url && !opened) {
-              opened = true;
-              window.open(signin.url, "_blank", "noopener");
+          let { signin } = await api("/api/login", { service });
+          const request = signin?.request_id;
+          for (let i = 0; i < 400 && active(notice) && !cancelled; i++) {
+            if (signin?.service !== service || signin?.request_id !== request) {
+              throw new Error(tr("Sign-in cancelled or replaced."));
+            }
+            if (signin.error) throw new Error(signin.error);
+            if (signin.done) {
+              await then();
+              await loadOverview();
+              if (!view.session) { view.models = null; drawModel(); }
+              return;
+            }
+            if (signin.url && i === 0) {
+              window.open(signin.url, "_blank", "noopener,noreferrer");
               const link = el("a", "", tr("Open sign-in page", "打开登录页面"));
               link.href = signin.url; link.target = "_blank"; link.rel = "noopener noreferrer";
-              notice.replaceChildren(text(signin.code
-                ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
-                : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
+              notice.replaceChildren(text(tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link,
+                button(tr("Cancel"), async () => {
+                  await api("/api/login", { service, cancel: request });
+                  cancelled = true;
+                  notice.remove();
+                }));
+              notice.scrollIntoView({ block: "nearest" });
             }
-            if (signin?.done) { await then(); return; }
-            await new Promise((r) => setTimeout(r, 1500));
+            await new Promise(r => setTimeout(r, 1200));
+            if (!active(notice)) return;
             const next = await api(withCwd("/api/settings")).catch(() => null);
             if (next?.signin) signin = next.signin;
           }
-          if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
-        } finally { notice.remove(); }
+          if (active(notice) && !cancelled) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
+        } finally { signingIn = false; notice.remove(); }
       };
       draw();
     },
@@ -1998,6 +2000,8 @@
       const number = (key, title, detail, word = "") => {
         const node = textBox(values[key] ?? defaults[key] ?? "", "number", "");
         node.setAttribute("aria-label", title);
+        node.min = ["bash_timeout_s", "max_turns", "stream_idle_timeout_ms"].includes(key) ? "1" : "0";
+        node.step = ["max_cost_usd", "retry_budget_s"].includes(key) ? "any" : "1";
         nodes[key] = node;
         return card(title, detail, word ? unit(node, word) : node);
       };
@@ -2009,7 +2013,10 @@
         "命令可以读取哪些环境变量（JSON）")));
       const save = button(tr("Save", "保存"), async () => {
         const next = { unbounded_connection_retries: network };
-        for (const [key, node] of Object.entries(nodes)) next[key] = node.value.trim() ? Number(node.value) : null;
+        for (const [key, node] of Object.entries(nodes)) {
+          if (!node.reportValidity()) return;
+          next[key] = node.value.trim() ? Number(node.value) : null;
+        }
         const typed = policy.input.value.trim();
         try { next.shell_environment_policy = typed ? JSON.parse(typed) : null; }
         catch { throw new Error(tr("The shell environment policy must be JSON.", "Shell 环境策略必须是 JSON。")); }
@@ -2017,6 +2024,9 @@
         toast(tr("Saved for new conversations", "已保存，新会话生效"));
       }, "ink");
       body.replaceChildren(disclosure(tr("Commands and network", "命令与网络"),
+        number("max_cost_usd", tr("Session cost limit", "会话费用上限"), tr("Stops before the next request; optional",
+          "在下一次请求前停止，可选"), "USD"),
+        number("max_turns", tr("Max model calls per task", "每个任务的最大模型调用次数"), ""),
         number("bash_timeout_s", tr("Command timeout", "命令超时"), tr("How long one shell command may run",
           "单条 shell 命令的最长运行时间"), "s"),
         number("request_max_retries", tr("Request retries", "请求重试"), tr("When a request fails", "请求失败时")),

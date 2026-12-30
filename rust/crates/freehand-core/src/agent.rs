@@ -1,5 +1,5 @@
 use crate::auth::resolve_credential;
-use crate::bash::{bash_tool_spec, execute_bash, parse_bash_args};
+use crate::bash::{bash_tool_spec, execute_bash_with_policy, parse_bash_args};
 use crate::calltrace::CallTrace;
 use crate::compaction::{
     archive_pre_compaction_items, build_compacted_transcript_items, build_summary_prompt,
@@ -301,6 +301,7 @@ impl Agent {
 
         let mut trace = CallTrace::open_for_session_dir(&self.session.dir).ok();
         let user_cfg = UserConfig::try_load()?;
+        crate::runtime_settings::validate_limits(&self.session.config.extra)?;
 
         // 1. Check for external/user edits to transcript.json between turns
         self.process_transcript_edit(true, trace.as_mut(), &emit);
@@ -456,6 +457,11 @@ impl Agent {
                 }
             }
 
+            if let Err(e) = self.session.check_cost_limit() {
+                end_status = "stopped_max_cost".into();
+                final_reply = e.to_string();
+                break;
+            }
             let cred = match resolve_credential(&self.session.config).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -629,6 +635,10 @@ impl Agent {
             self.session.meta.turn += 1;
             step_turns += 1;
             self.apply_usage(&turn_out.usage, cred.is_chatgpt_plan);
+            self.session.meta.last_context_tokens = match turn_out.context_input_tokens {
+                0 => self.transcript.estimated_tokens(),
+                tokens => tokens,
+            };
             self.session.save_meta()?;
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
 
@@ -739,7 +749,7 @@ impl Agent {
                                     }
                                 });
 
-                                let exec_res = execute_bash(
+                                let exec_res = execute_bash_with_policy(
                                     &bargs,
                                     &workdir,
                                     &self.session.dir,
@@ -748,6 +758,7 @@ impl Agent {
                                     self.session.config.tool_output_max_chars,
                                     Some(live_tx),
                                     cancel.clone(),
+                                    self.session.config.extra.get("shell_environment_policy"),
                                 )
                                 .await;
 
@@ -949,10 +960,10 @@ impl Agent {
 
         let original_items = self.transcript.items.clone();
         let original_sha = self.transcript.transcript_sha.clone();
-        let saved_last_ctx = self.session.meta.last_context_tokens;
 
         emit(AgentEvent::CompactionStart);
 
+        self.session.check_cost_limit()?;
         let cred = resolve_credential(&self.session.config).await?;
         let mut summary_parts: Vec<String> = Vec::new();
         let mut ws_off = true;
@@ -961,6 +972,7 @@ impl Agent {
             if slice.is_empty() {
                 continue;
             }
+            self.session.check_cost_limit()?;
             // A long single turn may have a split prefix but no preceding complete turns.
             let prev = std::mem::take(&mut previous);
             let prompt_text = build_summary_prompt(slice, prev, is_split);
@@ -989,7 +1001,7 @@ impl Agent {
             .await?;
 
             self.apply_usage(&out.usage, cred.is_chatgpt_plan);
-            self.session.meta.last_context_tokens = saved_last_ctx;
+            self.session.save_meta()?;
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
             // The archive and replacement cover both slices. Never commit half a checkpoint.
             if out.assistant_text.trim().is_empty()
@@ -1167,19 +1179,16 @@ impl Agent {
         self.session.meta.input_tokens += usage.input_tokens;
         self.session.meta.cached_tokens += usage.cached_tokens;
         self.session.meta.output_tokens += usage.output_tokens;
-        if usage.input_tokens > 0 {
-            self.session.meta.last_context_tokens = usage.input_tokens;
-        } else {
-            self.session.meta.last_context_tokens = self.transcript.estimated_tokens();
-        }
 
         if is_chatgpt_plan {
             // ChatGPT Plus/Pro plan calls carry no per-token API bill
             return;
         }
 
-        if let Some(direct) = usage.direct_cost_usd {
+        if let Some(direct) = usage.direct_cost_usd.filter(|d| *d >= 0. && d.is_finite()) {
             self.session.meta.cost_usd += direct;
+        } else if usage.input_tokens == 0 && usage.output_tokens == 0 {
+            self.session.meta.cost_known = false;
         } else if let Some(rates) = lookup_pricing(&self.session.config, usage.input_tokens) {
             let uncached = usage
                 .input_tokens

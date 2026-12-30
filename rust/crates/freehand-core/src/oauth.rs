@@ -435,7 +435,7 @@ pub async fn start_chatgpt_oauth_flow(opts: ChatGptOAuthOptions) -> Result<OAuth
             listener,
             &issuer,
             &host_id,
-            existing,
+            store.selected_account().cloned(),
             reauth,
             &initial_client_id,
             &redirect_bg,
@@ -493,7 +493,7 @@ async fn run_oauth_callback_and_exchange(
     let deadline = tokio::time::sleep(Duration::from_secs(timeout_s.max(5)));
     tokio::pin!(deadline);
 
-    let callback_params: BTreeMap<String, String> = loop {
+    let callback_params = loop {
         let accept_res = tokio::select! {
             r = listener.accept() => r,
             _ = &mut deadline => bail!("timed out waiting for ChatGPT browser sign-in"),
@@ -550,122 +550,156 @@ async fn run_oauth_callback_and_exchange(
             bail!("ChatGPT callback did not contain an authorization code");
         }
 
-        let _ = write_html_page(
-            &mut stream,
+        break (stream, q);
+    };
+    drop(listener);
+    let (mut stream, callback_params) = callback_params;
+    let finish = async {
+        let code = callback_params
+            .get("code")
+            .cloned()
+            .ok_or_else(|| anyhow!("missing authorization code"))?;
+        let callback_cid = callback_params
+            .get("client_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let issued_client_id = if reauth {
+            if let Some(ref got_cid) = callback_cid {
+                if got_cid != initial_client_id {
+                    bail!(
+                        "callback returned a different client ID than this registration; not saved"
+                    );
+                }
+            }
+            initial_client_id.to_string()
+        } else if let Some(got_cid) = callback_cid {
+            if got_cid == DYNAMIC_CLIENT_ID {
+                bail!("registration incomplete: callback returned dynamic_agent_client instead of issued client_id");
+            }
+            got_cid
+        } else if initial_client_id != DYNAMIC_CLIENT_ID {
+            initial_client_id.to_string()
+        } else if issuer != DEFAULT_AUTH_BASE {
+            // Allow mock/local OIDC test servers that accept client_id without issuing a new one in callback query
+            initial_client_id.to_string()
+        } else {
+            bail!("registration incomplete: callback did not contain an issued client ID");
+        };
+
+        let token_json = exchange_authorization_code(
+            issuer,
+            &issued_client_id,
+            &code,
+            code_verifier,
+            redirect_uri,
+        )
+        .await?;
+
+        let id_token = token_json
+            .get("id_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let claims = validate_id_token_claims(
+            id_token
+                .as_deref()
+                .context("token response did not contain an ID token")?,
+            issuer,
+            &issued_client_id,
+            Some(expected_nonce),
+        )?;
+
+        let subject = claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("JWT payload is missing 'sub'"))?
+            .to_string();
+        let email = claims
+            .get("email")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        let token_issuer = claims
+            .get("iss")
+            .and_then(|v| v.as_str())
+            .unwrap_or(issuer)
+            .to_string();
+
+        if reauth {
+            if let Some(ref prev) = existing {
+                if !prev.subject.is_empty() && prev.subject != subject {
+                    bail!(
+                        "signed in as a different account ({}); use --new-account to add it",
+                        email.as_deref().unwrap_or(&subject)
+                    );
+                }
+            }
+        }
+
+        let _lock = lock_oauth_store().await?;
+        let mut store = AuthStore::try_load()?;
+        if cancel.is_cancelled() || !same_login(existing.as_ref(), store.selected_account()) {
+            bail!("ChatGPT sign-in cancelled or changed; start again");
+        }
+        let first_sign_in = store
+            .accounts
+            .get(&subject)
+            .map(|a| a.client_id.trim().is_empty())
+            .unwrap_or(true);
+        let mut account = OAuthAccount {
+            subject: subject.clone(),
+            email,
+            issuer: token_issuer,
+            client_id: issued_client_id,
+            ext_agent_host_id: Some(host_id.to_string()),
+            ..store.accounts.remove(&subject).unwrap_or_default()
+        };
+        apply_token_response(&mut account, &token_json)?;
+
+        store.accounts.insert(subject.clone(), account.clone());
+        store.active = Some(subject);
+        store.save()?;
+
+        Ok(OAuthLoginOutcome {
+            account,
+            first_sign_in,
+        })
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow!("ChatGPT sign-in cancelled")),
+        outcome=finish=>outcome,
+    };
+    // Do not report a successful login on the callback page until the store is durable.
+    let (status, message) = if result.is_ok() {
+        (
             200,
             "Signed in. You can close this window and return to Freehand.",
         )
-        .await;
-        break q;
-    };
-
-    let code = callback_params
-        .get("code")
-        .cloned()
-        .ok_or_else(|| anyhow!("missing authorization code"))?;
-    let callback_cid = callback_params
-        .get("client_id")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let issued_client_id = if reauth {
-        if let Some(ref got_cid) = callback_cid {
-            if got_cid != initial_client_id {
-                bail!("callback returned a different client ID than this registration; not saved");
-            }
-        }
-        initial_client_id.to_string()
-    } else if let Some(got_cid) = callback_cid {
-        if got_cid == DYNAMIC_CLIENT_ID {
-            bail!("registration incomplete: callback returned dynamic_agent_client instead of issued client_id");
-        }
-        got_cid
-    } else if initial_client_id != DYNAMIC_CLIENT_ID {
-        initial_client_id.to_string()
-    } else if issuer != DEFAULT_AUTH_BASE {
-        // Allow mock/local OIDC test servers that accept client_id without issuing a new one in callback query
-        initial_client_id.to_string()
     } else {
-        bail!("registration incomplete: callback did not contain an issued client ID");
+        (
+            400,
+            "ChatGPT was not connected. Return to Freehand to try again.",
+        )
     };
+    let _ = write_html_page(&mut stream, status, message).await;
+    result
+}
 
-    let token_json = exchange_authorization_code(
-        issuer,
-        &issued_client_id,
-        &code,
-        code_verifier,
-        redirect_uri,
-    )
-    .await?;
-
-    let id_token = token_json
-        .get("id_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-
-    let claims = validate_id_token_claims(
-        id_token
-            .as_deref()
-            .context("token response did not contain an ID token")?,
-        issuer,
-        &issued_client_id,
-        Some(expected_nonce),
-    )?;
-
-    let subject = claims
-        .get("sub")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| anyhow!("JWT payload is missing 'sub'"))?
-        .to_string();
-    let email = claims
-        .get("email")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string());
-    let token_issuer = claims
-        .get("iss")
-        .and_then(|v| v.as_str())
-        .unwrap_or(issuer)
-        .to_string();
-
-    if reauth {
-        if let Some(ref prev) = existing {
-            if !prev.subject.is_empty() && prev.subject != subject {
-                bail!(
-                    "signed in as a different account ({}); use --new-account to add it",
-                    email.as_deref().unwrap_or(&subject)
-                );
-            }
+fn same_login(before: Option<&OAuthAccount>, after: Option<&OAuthAccount>) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.subject == b.subject
+                && a.client_id == b.client_id
+                && a.refresh_token == b.refresh_token
+                && a.access_token == b.access_token
         }
+        _ => false,
     }
-
-    let _lock = lock_oauth_store().await?;
-    let mut store = AuthStore::try_load()?;
-    let first_sign_in = store
-        .accounts
-        .get(&subject)
-        .map(|a| a.client_id.trim().is_empty())
-        .unwrap_or(true);
-    let mut account = OAuthAccount {
-        subject: subject.clone(),
-        email,
-        issuer: token_issuer,
-        client_id: issued_client_id,
-        ext_agent_host_id: Some(host_id.to_string()),
-        ..store.accounts.remove(&subject).unwrap_or_default()
-    };
-    apply_token_response(&mut account, &token_json)?;
-
-    store.accounts.insert(subject.clone(), account.clone());
-    store.active = Some(subject);
-    store.save()?;
-
-    Ok(OAuthLoginOutcome {
-        account,
-        first_sign_in,
-    })
 }
 
 async fn write_html_page(
@@ -996,6 +1030,61 @@ pub async fn logout_chatgpt_oauth(remove_account: bool) -> Result<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cancellation_during_exchange_does_not_report_success_or_replace_an_account() {
+        let _guard = crate::tests::env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let callback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = format!("http://{}{CALLBACK_PATH}", callback.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+        let flow = run_oauth_callback_and_exchange(
+            callback,
+            &issuer,
+            "host",
+            None,
+            false,
+            "id",
+            &redirect,
+            "match",
+            "nonce",
+            "unused",
+            5,
+            cancel.clone(),
+        );
+        let browser = reqwest::get(format!("{redirect}?code=example&state=match"));
+        let abort = async {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            stream.readable().await.unwrap();
+            cancel.cancel();
+            let _ = stream.shutdown().await;
+        };
+        let (result, page, ()) = tokio::join!(flow, browser, abort);
+        assert!(result.is_err());
+        assert_eq!(page.unwrap().status(), 400);
+        assert!(!AuthStore::path().exists());
+    }
+
+    #[test]
+    fn sign_in_snapshot_is_invalid_after_a_switch_or_logout() {
+        let before = OAuthAccount {
+            subject: "initial".into(),
+            ..Default::default()
+        };
+        let after = OAuthAccount {
+            subject: "another".into(),
+            ..Default::default()
+        };
+        assert!(!same_login(Some(&before), Some(&after)));
+        assert!(!same_login(Some(&before), None));
+        assert!(!same_login(None, Some(&after)));
+    }
 
     #[test]
     fn incomplete_oauth_claims_are_rejected() {

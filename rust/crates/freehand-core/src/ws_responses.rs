@@ -130,6 +130,19 @@ pub(crate) fn set_create_frame(body: &mut RequestBody) {
     });
 }
 
+// A steered response is an intermediate boundary, not permission to commit its items.
+// Only the matching in-flight edit may wait for a continuation on this same socket.
+fn is_steered_boundary(kind: &str, response: &Value, id: Option<&str>, phase: Delivery) -> bool {
+    matches!(phase, Delivery::Sending | Delivery::Accepted)
+        && id.is_some()
+        && response["id"]
+            .as_str()
+            .is_none_or(|ended| Some(ended) == id)
+        && response["incomplete_details"]["reason"] == "steered"
+        && (response["status"] == "incomplete"
+            || (kind == "response.incomplete" && response["status"].is_null()))
+}
+
 pub(crate) async fn send_openai_responses_ws(
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
@@ -247,6 +260,7 @@ pub(crate) async fn send_openai_responses_ws(
     let mut live_text = None;
     let mut phase = Delivery::Waiting;
     let mut ack_deadline = None;
+    let mut needs_continuation = false;
     let mark = |state| {
         if let Some(inbox) = steering {
             inbox.mark_live(state);
@@ -259,6 +273,7 @@ pub(crate) async fn send_openai_responses_ws(
     let mut assistant_text = String::new();
     let mut reasoning_text = String::new();
     let mut total_usage = TokenUsage::default();
+    let mut context_input_tokens = 0;
     let mut streaming = true;
     let mut silent = tokio::time::Instant::now() + idle;
     let mut stalled = tokio::time::Instant::now() + idle * KEEPALIVE_GRACE;
@@ -347,7 +362,11 @@ pub(crate) async fn send_openai_responses_ws(
                                 if id.is_some() && id == current_response_id.as_deref() {
                                     continue;
                                 }
+                                if needs_continuation && (phase != Delivery::Accepted || id.is_none()) {
+                                    break;
+                                }
                                 if phase == Delivery::Accepted && id.is_some() {
+                                    needs_continuation = false;
                                     chained_output_items.push(json!({
                                         "type": "message", "role": "user",
                                         "content": [{ "type": "input_text", "text": live_text }]
@@ -384,7 +403,14 @@ pub(crate) async fn send_openai_responses_ws(
                                 let _ = delta_tx.send(StreamDelta::BlockEnd);
                             }
                             "response.completed" | "response.incomplete" => {
-                                if let Err(err) = crate::providers::check_response_end(ev_type, &ev["response"]) {
+                                let response = &ev["response"];
+                                if needs_continuation {
+                                    break;
+                                }
+                                if is_steered_boundary(ev_type, response, current_response_id.as_deref(), phase) {
+                                    needs_continuation = true;
+                                    ack_deadline = Some(tokio::time::Instant::now() + idle);
+                                } else if let Err(err) = crate::providers::check_response_end(ev_type, response) {
                                     return WsConnectAttempt::Fatal(err);
                                 }
                                 if let Some(resp_obj) = ev.get("response") {
@@ -395,11 +421,12 @@ pub(crate) async fn send_openai_responses_ws(
                                             }
                                         }
                                     }
+                                    // A continuation reuses the same prefix. Counting it twice can
+                                    // trigger compaction even though the context still fits.
+                                    context_input_tokens = resp_obj.pointer("/usage/input_tokens")
+                                        .and_then(Value::as_u64).unwrap_or(0);
                                     if let Some(u) = resp_obj.get("usage") {
-                                        total_usage.input_tokens += u
-                                            .get("input_tokens")
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0);
+                                        total_usage.input_tokens += context_input_tokens;
                                         total_usage.cached_tokens += u
                                             .get("input_tokens_details")
                                             .and_then(|d| d.get("cached_tokens"))
@@ -442,12 +469,15 @@ pub(crate) async fn send_openai_responses_ws(
         }
     }
 
-    match phase {
-        Delivery::Applied => mark(Delivery::Applied),
-        Delivery::Accepted | Delivery::Sending => mark(Delivery::Deferred),
-        _ => {}
-    }
     let _ = tokio::time::timeout(Duration::from_secs(1), ws_stream.close(None)).await;
+    if matches!(phase, Delivery::Accepted | Delivery::Sending) {
+        mark(Delivery::Deferred);
+    }
+    if needs_continuation {
+        return WsConnectAttempt::Fatal(ProviderError::InvalidResponse(
+            "steered response ended without a confirmed continuation".into(),
+        ));
+    }
     match finalize_openai_responses_items(
         chained_output_items,
         assistant_text,
@@ -455,7 +485,13 @@ pub(crate) async fn send_openai_responses_ws(
         total_usage,
         delta_tx,
     ) {
-        Ok(out) => WsConnectAttempt::Success(out),
+        Ok(mut out) => {
+            out.context_input_tokens = context_input_tokens;
+            if phase == Delivery::Applied {
+                mark(Delivery::Applied);
+            }
+            WsConnectAttempt::Success(out)
+        }
         Err(err) => WsConnectAttempt::Fatal(err),
     }
 }
