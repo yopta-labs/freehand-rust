@@ -5127,7 +5127,8 @@ function prefetchModels() {
 
 const modelNow = () => (view.state ? view.state.pending?.model || view.state.model : nextModel().model);
 
-const pickerConnection = () => (view.state ? view.state.pending?.connection || view.state.connection : view.overview?.connection) || "current";
+const pickerConnection = () => (view.state ? view.state.pending?.connection || view.state.connection
+  : view.overview?.connection) || "current";
 const pickerName = () => view.overview?.connection_names?.[pickerConnection()]
   || (view.state || view.overview)?.service || "";
 // Fall back to the original shared favorites until a connection first writes its own list.
@@ -5429,7 +5430,8 @@ function pickModelAndEffort() {
     source.loading = true;
     try {
       const data = await fetchConnectionModels(source.id);
-      Object.assign(source, { models: data.models || [], scope: data.models_scope, current: data.current, efforts: data.efforts });
+      Object.assign(source, { models: data.models || [], scope: data.models_scope,
+        current: data.current, efforts: data.efforts });
     } catch (err) { source.error = err.message; }
     source.loading = false;
     if (pop.isConnected && (query() || source === browsing)) onDiscovery();
@@ -5469,7 +5471,9 @@ function pickModelAndEffort() {
       button.setAttribute("role", "menuitemradio");
       button.setAttribute("aria-checked", String(source === browsing));
       button.append(el("span", "picker-label raw", source.name));
-      if (source.id === pickerConnection()) button.append(el("span", "picker-note", view.session ? "Current" : "Default"));
+      if (source.id === pickerConnection()) {
+        button.append(el("span", "picker-note", view.session ? "Current" : "Default"));
+      }
       else if (source.setup) button.append(el("span", "picker-note", "Sign in"));
       if (source === browsing) button.append(icon("check"));
       button.addEventListener("click", source.setup ? manage : () => {

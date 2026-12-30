@@ -1904,13 +1904,16 @@ export default {
   "1 hour": "1 час",
   "Switch connection for this chat?": "Сменить подключение в этом чате?",
   "Switch connection": "Сменить подключение",
-  "The next task will share this chat’s history, tool results and images with:": "Следующая задача передаст историю чата, результаты команд и изображения в:",
-  "Ctrl+Enter queues the next task. Enter still updates the running task.": "Ctrl+Enter — в очередь. Enter — уточнение выполняемой задачи.",
+  "The next task will share this chat’s history, tool results and images with:":
+    "Следующая задача передаст историю чата, результаты команд и изображения в:",
+  "Ctrl+Enter queues the next task. Enter still updates the running task.":
+    "Ctrl+Enter — в очередь. Enter — уточнение выполняемой задачи.",
   "Resume queue": "Продолжить очередь",
   "Recovered": "Восстановлено",
   "Delivery unknown": "Доставка не подтверждена",
   "Resume saved tasks with chat history?": "Продолжить сохранённые задачи с историей чата?",
-  "Take back interrupted messages to review them before resuming the queue.": "Перед продолжением верните прерванные сообщения в поле ввода и проверьте их.",
+  "Take back interrupted messages to review them before resuming the queue.":
+    "Перед продолжением верните прерванные сообщения в поле ввода и проверьте их.",
   "Review the recovered queue before sending a new message.": "Перед отправкой проверьте восстановленную очередь.",
   "Current task": "Текущая задача",
   "Sending update…": "Передаю уточнение…",

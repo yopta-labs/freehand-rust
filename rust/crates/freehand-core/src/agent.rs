@@ -564,6 +564,14 @@ impl Agent {
                             format!("Could not restore the last accepted transcript: {error}");
                         break;
                     }
+                    if self.session.config.extra.contains_key("handoff_items") {
+                        // A rollback can restore a longer, pre-compaction foreign prefix.
+                        self.session
+                            .config
+                            .extra
+                            .insert("handoff_items".into(), json!(self.transcript.items.len()));
+                        self.session.save_config()?;
+                    }
                     restored_this_step = true;
                     self.session.meta.last_context_tokens = self.transcript.estimated_tokens();
                     let short_err: String = body.chars().take(1500).collect();

@@ -270,10 +270,19 @@ impl SessionController {
                 attachments: Vec::new(),
                 pending_raw_images: Vec::new(),
             };
+            let limit = image_budget(target.extra.get("image_max_bytes"));
+            anyhow::ensure!(
+                new_images_to_persist
+                    .iter()
+                    .all(|(_, bytes)| bytes.len() <= limit),
+                "An image exceeds the selected connection's size limit."
+            );
             let queue_dir = guard.session.dir.join(".state").join("queue");
             for (name, bytes) in new_images_to_persist {
                 let picture = store_session_image(&queue_dir, &bytes)?;
-                msg.attachments.push(json!({"name":name,"picture":picture,"sha256":hex::encode(Sha256::digest(&bytes))}));
+                let digest = hex::encode(Sha256::digest(&bytes));
+                msg.attachments
+                    .push(json!({"name":name,"picture":picture,"sha256":digest}));
                 msg.pending_raw_images.push(bytes);
             }
             let live = busy && msg.mode == "steer" && guard.steering.is_some();

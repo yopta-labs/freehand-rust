@@ -111,6 +111,7 @@ pub(crate) struct Selection {
 impl Selection {
     pub fn new(cfg: &SessionConfig) -> Self {
         let mut hash = Sha256::new();
+        hash.update(json!([connection(cfg), &cfg.model, &cfg.reasoning_effort]).to_string());
         for &key in CONNECTION_CONFIG_KEYS {
             if let Some(v) = cfg.extra.get(key) {
                 hash.update(key);
@@ -160,6 +161,64 @@ impl Selection {
         {
             session.set_connection(next, changed)?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_profile_cannot_be_redirected_by_an_edit_or_missing_connection() -> Result<()> {
+        let _guard = crate::tests::env_lock().lock().await;
+        let home = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", home.path());
+        let mut session = SessionHandle::create(freehand_core::session::CreateSessionOpts {
+            no_project: true,
+            ..Default::default()
+        })?;
+        session
+            .config
+            .extra
+            .insert("region".into(), json!("other-region"));
+        session
+            .config
+            .extra
+            .insert("request_extra".into(), json!({"custom":true}));
+        session.config.api_key_env = Some("PREVIOUS_PROVIDER".into());
+        session.save_config()?;
+        let mut u = UserConfig::default();
+        u.connections.insert(
+            "other".into(),
+            json!({"config":{"provider":"anthropic","model":"second",
+            "auth":"none","api_base":"https://old.invalid"}}),
+        );
+        u.save()?;
+        let target = profile_config(&session.config, "other")?;
+        let selected = configure(
+            &session.config,
+            "connection",
+            &json!({"value":"other","model":"second",
+            "models_scope":scope(&target)}),
+        )?;
+        assert!(selected.api_key_env.is_none());
+        assert!(!selected.extra.contains_key("request_extra"));
+        assert!(!selected.extra.contains_key("region"));
+        let task = Selection::new(&selected);
+        assert!(!serde_json::to_string(&task)?.contains("old.invalid"));
+        let before = scope(&session.config);
+        u.connections.get_mut("other").unwrap()["config"]["api_base"] =
+            json!("https://new.invalid");
+        u.save()?;
+        assert!(task.apply(&mut session).is_err());
+        u.connections.clear();
+        u.save()?;
+        assert!(task.apply(&mut session).is_err());
+        assert_eq!(
+            scope(&SessionHandle::load_dir(&session.dir)?.config),
+            before
+        );
         Ok(())
     }
 }
