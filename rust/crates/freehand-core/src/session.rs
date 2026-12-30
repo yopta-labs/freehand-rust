@@ -306,6 +306,7 @@ impl SessionHandle {
             "model_defaults",
             "model_options",
             "service_tier",
+            "prompt_cache_key",
             "image_max_bytes",
             "request_extra",
             "stream_idle_timeout_ms",

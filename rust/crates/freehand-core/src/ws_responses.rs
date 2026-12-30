@@ -117,6 +117,7 @@ pub async fn try_openai_responses_ws(
     cancel: &CancellationToken,
 ) -> WsConnectAttempt {
     let mut body = build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
+    crate::providers::set_cache_key(&mut body, cfg, session_id);
     set_create_frame(&mut body);
     send_openai_responses_ws(cfg, cred, &body, session_id, delta_tx, steering, cancel).await
 }
@@ -163,8 +164,10 @@ pub(crate) async fn send_openai_responses_ws(
         if let Ok(ua) = HeaderValue::from_str(&format!("freehand-rs/{VERSION}")) {
             headers.insert("User-Agent", ua);
         }
-        if let Ok(sid) = HeaderValue::from_str(session_id) {
-            headers.insert("session_id", sid);
+        if cfg.extra.get("prompt_cache_key") != Some(&Value::Bool(false)) {
+            if let Ok(sid) = HeaderValue::from_str(session_id) {
+                headers.insert("session_id", sid);
+            }
         }
         if !cred.token.is_empty() {
             if let Ok(auth) = HeaderValue::from_str(&format!("Bearer {}", cred.token)) {

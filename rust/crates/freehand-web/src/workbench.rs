@@ -97,6 +97,7 @@ pub const ADVANCED_KEYS: &[&str] = &[
     "image_max_bytes",
     "model_options",
     "service_tier",
+    "prompt_cache_key",
 ];
 
 pub const CONNECTION_KEYS: &[&str] = &[
@@ -113,6 +114,7 @@ pub const CONNECTION_KEYS: &[&str] = &[
     "image_max_bytes",
     "model_options",
     "service_tier",
+    "prompt_cache_key",
 ];
 
 pub fn resolve_inside_root(

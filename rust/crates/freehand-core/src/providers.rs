@@ -347,6 +347,7 @@ pub async fn call_provider_with_options(
         return Err(ProviderError::Cancelled);
     }
     let mut body = build_request(route, cfg, cred, system_prompt, wire_items, tool_spec);
+    set_cache_key(&mut body, cfg, session_id);
     let mut ws = route == ResolvedRoute::OpenAiResponses
         && should_use_ws_responses(cfg, steering.is_some(), *ws_disabled);
     if ws {
@@ -658,6 +659,21 @@ impl Serialize for ResponseInput<'_> {
     }
 }
 
+fn direct_openai(cfg: &SessionConfig) -> bool {
+    matches!(cfg.provider.as_str(), "openai-responses" | "openai-chat")
+        && cfg.api_base.trim_end_matches('/') == "https://api.openai.com/v1"
+        && cfg.extra.get("gateway").is_none_or(Value::is_null)
+        && cfg.extra.get("prompt_cache_key") != Some(&Value::Bool(false))
+}
+
+pub(crate) fn set_cache_key(body: &mut RequestBody, cfg: &SessionConfig, session_id: &str) {
+    if direct_openai(cfg) && !session_id.is_empty() {
+        body.reframe(|frame| {
+            frame.insert("prompt_cache_key".into(), json!(session_id));
+        });
+    }
+}
+
 pub(crate) fn build_openai_responses_payload(
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
@@ -665,8 +681,20 @@ pub(crate) fn build_openai_responses_payload(
     wire_items: &[Value],
     tool_spec: &Value,
 ) -> RequestBody {
-    let clean_input = wire_items
+    // Astra places top-level instructions after the last cacheable item. Keep the
+    // stable prefix on the wire only. Summaries and suggestions have no tools.
+    let prefix = (direct_openai(cfg)
+        && cfg.model == "gpt-6.3-astra"
+        && !system_prompt.is_empty()
+        && !tool_spec.is_null()
+        && cfg.reasoning_effort != "persistent")
+        .then(|| {
+            json!({"type":"message", "role":"developer",
+            "content":[{"type":"input_text", "text":system_prompt}]})
+        });
+    let clean_input = prefix
         .iter()
+        .chain(wire_items)
         .filter(|item| {
             item["type"] != "reasoning"
                 || item["encrypted_content"]
@@ -676,7 +704,7 @@ pub(crate) fn build_openai_responses_payload(
         .map(ResponseInput);
     let mut payload = json!({
         "model": cfg.model,
-        "instructions": system_prompt,
+        "instructions": if prefix.is_some() { "" } else { system_prompt },
         "input": null,
         "store": false,
         "include": ["reasoning.encrypted_content"],
@@ -937,8 +965,10 @@ async fn call_openai_responses(
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .header("session_id", session_id);
+        .header("Accept", "text/event-stream");
+    if cfg.extra.get("prompt_cache_key") != Some(&Value::Bool(false)) {
+        req = req.header("session_id", session_id);
+    }
     if !cred.token.is_empty() {
         req = req.bearer_auth(&cred.token);
     }
@@ -2181,6 +2211,69 @@ mod tests {
             http_responses_url("ws://localhost:9000"),
             "http://localhost:9000/responses"
         );
+    }
+
+    #[test]
+    fn astra_prefix_is_wire_only_and_cache_affinity_is_session_scoped() {
+        let mut cfg = SessionConfig {
+            model: "gpt-6.3-astra".into(),
+            ..Default::default()
+        };
+        let cred = ResolvedCredential {
+            token: String::new(),
+            source: crate::auth::CredentialSource::LocalUnauthenticated,
+            is_chatgpt_plan: true,
+        };
+        let history = [json!({"role":"user","content":"original"})];
+        let encode = |cfg: &SessionConfig, id: &str, tools: bool| -> Value {
+            let spec = if tools {
+                json!({"name":"bash"})
+            } else {
+                Value::Null
+            };
+            let mut body = build_request(
+                resolve_provider_route(cfg),
+                cfg,
+                &cred,
+                "exact prompt",
+                &history,
+                &spec,
+            );
+            set_cache_key(&mut body, cfg, id);
+            crate::ws_responses::set_create_frame(&mut body);
+            serde_json::from_slice(&body.contiguous()).unwrap()
+        };
+        let first = encode(&cfg, "session-a", true);
+        assert_eq!(first["instructions"], "");
+        assert_eq!(first["input"][0]["role"], "developer");
+        assert_eq!(first["input"][0]["content"][0]["text"], "exact prompt");
+        assert_eq!(first["input"][1], history[0]);
+        assert_eq!(first["prompt_cache_key"], "session-a");
+        assert_eq!(
+            encode(&cfg, "session-b", false)["instructions"],
+            "exact prompt"
+        );
+        cfg.reasoning_effort = "persistent".into();
+        assert_eq!(
+            encode(&cfg, "session-b", true)["instructions"],
+            "exact prompt"
+        );
+        cfg.reasoning_effort = "high".into();
+        cfg.extra.insert("prompt_cache_key".into(), json!(false));
+        assert_eq!(encode(&cfg, "id", true)["instructions"], "exact prompt");
+        assert!(encode(&cfg, "id", true).get("prompt_cache_key").is_none());
+        cfg.extra.clear();
+        cfg.provider = "openai-chat".into();
+        assert_eq!(
+            encode(&cfg, "session-b", true)["prompt_cache_key"],
+            "session-b"
+        );
+        cfg.provider = "openai-responses".into();
+        cfg.api_base = "https://gateway.invalid/v1".into();
+        let custom = encode(&cfg, "id", true);
+        assert!(custom.get("prompt_cache_key").is_none());
+        assert_eq!(custom["instructions"], "exact prompt");
+        assert_eq!(custom["input"], json!(history));
     }
 
     #[test]
