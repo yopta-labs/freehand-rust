@@ -64,6 +64,7 @@ pub enum ProviderError {
         status: u16,
         body: String,
         retryable: bool,
+        retry_after: Option<Duration>,
     },
     #[error("Invalid provider response: {0}")]
     InvalidResponse(String),
@@ -71,13 +72,108 @@ pub enum ProviderError {
     Transport(String),
 }
 
-pub fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+impl ProviderError {
+    pub(crate) fn with_retry_after(mut self, delay: Option<Duration>) -> Self {
+        if let Self::Http {
+            retry_after,
+            retryable: true,
+            ..
+        } = &mut self
+        {
+            *retry_after = delay.or(*retry_after);
+        }
+        self
+    }
+
+    pub(crate) fn from_http(err: reqwest::Error) -> Self {
+        Self::Transport(err.without_url().to_string())
+    }
+
+    pub(crate) fn idle_timeout() -> Self {
+        Self::Transport("provider stream timed out waiting for reply data".into())
+    }
+}
+
+pub(crate) fn stream_idle_timeout(cfg: &SessionConfig) -> Duration {
+    Duration::from_millis(
+        cfg.extra
+            .get("stream_idle_timeout_ms")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .unwrap_or(300_000)
+            .min(86_400_000),
+    )
+}
+
+// A thinking model can send only heartbeats for a while. A proxy can do so forever.
+pub(crate) const KEEPALIVE_GRACE: u32 = 4;
+
+pub(crate) fn is_ping(data: &[u8]) -> bool {
+    data.windows(6).any(|s| s == br#""ping""#)
+        && serde_json::from_slice::<Value>(data).is_ok_and(|v| v["type"] == "ping")
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(600))
         .user_agent(format!("freehand-rs/{VERSION}"))
-        .build()?)
+}
+
+pub fn http_client() -> Result<reqwest::Client> {
+    Ok(client_builder().timeout(Duration::from_secs(600)).build()?)
+}
+
+fn seconds(value: f64) -> Option<Duration> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(Duration::try_from_secs_f64(value).unwrap_or(Duration::MAX))
+}
+
+fn retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(n) = value.parse::<f64>() {
+        return seconds(n);
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        date.signed_duration_since(chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    )
+}
+
+pub(crate) fn header_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    retry_after(headers.get("retry-after")?.to_str().ok()?)
+}
+
+fn body_delay(error: &Value) -> Option<Duration> {
+    let ms = &error["retry_after_ms"];
+    seconds(ms.as_f64().or_else(|| ms.as_str()?.parse().ok())? / 1000.)
+}
+
+pub(crate) async fn send_model_request(
+    request: reqwest::RequestBuilder,
+    cfg: &SessionConfig,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ProviderError> {
+    let idle = stream_idle_timeout(cfg);
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        r = tokio::time::timeout(idle, request.send()) =>
+            r.map_err(|_| ProviderError::idle_timeout())?.map_err(ProviderError::from_http)?,
+    };
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let delay = header_delay(resp.headers());
+    let body = tokio::select! {
+        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        r = tokio::time::timeout(idle, resp.text()) => r.ok().and_then(Result::ok).unwrap_or_default(),
+    };
+    Err(classify_http_error(status, body).with_retry_after(delay))
 }
 
 /// Calls the configured LLM provider with exponential backoff retries (100% backward-compatible entry point).
@@ -239,7 +335,11 @@ pub async fn call_provider_with_options(
     mut on_transport_fallback: impl FnMut(&str, &str),
     cancel: CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let client = http_client().map_err(|e| ProviderError::Transport(e.to_string()))?;
+    let idle = stream_idle_timeout(cfg);
+    let client = client_builder()
+        .read_timeout(idle)
+        .build()
+        .map_err(ProviderError::from_http)?;
     let max_retries = 4u32;
     let mut attempt = 0u32;
     let route = resolve_provider_route(cfg);
@@ -323,32 +423,30 @@ pub async fn call_provider_with_options(
             ResolvedRoute::OpenAiChat => {
                 let resp = send_openai_chat(&client, cfg, cred, &body, session_id, &cancel).await;
                 match resp {
-                    Ok(resp) if resp.status().is_success() => {
-                        parse_openai_chat_sse_response(resp, &delta_tx, &cancel).await
-                    }
                     Ok(resp) => {
-                        let status = resp.status().as_u16();
-                        let detail = resp.text().await.unwrap_or_default();
-                        // Only retry a rejected HTTP envelope, never a partial SSE reply.
-                        if status == 400
-                            && body.frame.get("stream_options").is_some()
-                            && detail.contains("stream_options")
-                            && !invalid_prompt(&detail)
-                        {
-                            if let (Some(tr), Some(n)) = (&mut trace, req_trace_n) {
-                                let _ = tr.record_response_err(
-                                    n,
-                                    call_started.elapsed().as_secs_f64(),
-                                    Some(status),
-                                    &detail,
-                                );
-                            }
-                            body.reframe(|obj| {
-                                obj.remove("stream_options");
-                            });
-                            continue;
+                        parse_openai_chat_sse_response(resp, idle, &delta_tx, &cancel).await
+                    }
+                    // Only retry a rejected HTTP envelope, never a partial SSE reply.
+                    Err(ProviderError::Http {
+                        status: 400,
+                        body: detail,
+                        ..
+                    }) if body.frame.get("stream_options").is_some()
+                        && detail.contains("stream_options")
+                        && !crate::compaction::context_overflow_message(&detail.to_lowercase()) =>
+                    {
+                        if let (Some(tr), Some(n)) = (&mut trace, req_trace_n) {
+                            let _ = tr.record_response_err(
+                                n,
+                                call_started.elapsed().as_secs_f64(),
+                                Some(400),
+                                &detail,
+                            );
                         }
-                        Err(classify_http_error(status, detail))
+                        body.reframe(|obj| {
+                            obj.remove("stream_options");
+                        });
+                        continue;
                     }
                     Err(err) => Err(err),
                 }
@@ -381,6 +479,7 @@ pub async fn call_provider_with_options(
                         status,
                         body,
                         retryable,
+                        ..
                     } => (*retryable, Some(*status), body.clone()),
                     ProviderError::InvalidPrompt { status, body } => {
                         (false, Some(*status), body.clone())
@@ -395,10 +494,21 @@ pub async fn call_provider_with_options(
                     return Err(err);
                 }
                 attempt += 1;
-                let wait_s = (1.5_f64.powi(attempt as i32)).min(15.0);
-                on_retry(attempt, status, wait_s, &detail);
+                let wait = match &err {
+                    // Leave a long cooldown to explicit Try again rather than retrying early.
+                    ProviderError::Http {
+                        retry_after: Some(delay),
+                        ..
+                    } if *delay > Duration::from_secs(300) => return Err(err),
+                    ProviderError::Http {
+                        retry_after: Some(delay),
+                        ..
+                    } => *delay,
+                    _ => Duration::from_secs_f64((1.5_f64.powi(attempt as i32)).min(15.0)),
+                };
+                on_retry(attempt, status, wait.as_secs_f64(), &detail);
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs_f64(wait_s)) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 }
             }
@@ -455,7 +565,16 @@ pub(crate) fn classify_stream_error(event: &Value) -> ProviderError {
             500
         }
     });
-    classify_http_error(status, body)
+    let delay = event["headers"]
+        .as_object()
+        .and_then(|headers| {
+            let (_, val) = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))?;
+            retry_after(val.as_str()?)
+        })
+        .or_else(|| body_delay(error));
+    classify_http_error(status, body).with_retry_after(delay)
 }
 
 // A policy rejection is terminal even when a proxy wraps it in a 5xx or points at `input`.
@@ -479,6 +598,7 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
             status,
             body,
             retryable: false,
+            retry_after: None,
         };
     }
     // An unsupported model/parameter is not a reason to discard an edited history.
@@ -504,10 +624,18 @@ pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
     }
     let retryable = matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
         && !lower.contains("insufficient_quota");
+    let retry_after = if retryable && body.contains("retry_after_ms") {
+        serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| body_delay(&v["error"]).or_else(|| body_delay(&v)))
+    } else {
+        None
+    };
     ProviderError::Http {
         status,
         body,
         retryable,
+        retry_after,
     }
 }
 
@@ -674,6 +802,7 @@ pub(crate) fn finalize_openai_responses_items(
 
 pub(crate) async fn parse_openai_responses_sse_response(
     resp: reqwest::Response,
+    idle: Duration,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
@@ -685,7 +814,7 @@ pub(crate) async fn parse_openai_responses_sse_response(
     let mut sse = SseLineParser::default();
     let mut resp = resp;
     'stream: loop {
-        let Some(events) = sse.read_events(&mut resp, cancel).await? else {
+        let Some(events) = sse.read_events(&mut resp, idle, cancel).await? else {
             return Err(ProviderError::Transport(
                 "stream ended before response.completed".into(),
             ));
@@ -700,7 +829,9 @@ pub(crate) async fn parse_openai_responses_sse_response(
                 continue;
             };
             if !ev["error"].is_null() {
-                return Err(classify_stream_error(&ev));
+                return Err(
+                    classify_stream_error(&ev).with_retry_after(header_delay(resp.headers()))
+                );
             }
             if matches!(ev["status"].as_str(), Some("completed" | "incomplete"))
                 && ev["output"].is_array()
@@ -759,7 +890,11 @@ pub(crate) async fn parse_openai_responses_sse_response(
                     }
                     break 'stream;
                 }
-                "response.failed" | "error" => return Err(classify_stream_error(&ev)),
+                "response.failed" | "error" => {
+                    return Err(
+                        classify_stream_error(&ev).with_retry_after(header_delay(resp.headers()))
+                    )
+                }
                 _ => {}
             }
         }
@@ -808,18 +943,9 @@ async fn call_openai_responses(
         req = req.bearer_auth(&cred.token);
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-
-    parse_openai_responses_sse_response(resp, delta_tx, cancel).await
+    parse_openai_responses_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
 }
 
 pub(crate) fn build_openai_chat_payload(
@@ -917,6 +1043,7 @@ fn chat_fragment<'a>(
 
 pub(crate) async fn parse_openai_chat_sse_response(
     resp: reqwest::Response,
+    idle: Duration,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
@@ -928,7 +1055,7 @@ pub(crate) async fn parse_openai_chat_sse_response(
     let mut resp = resp;
     let mut finished = false;
 
-    'stream: while let Some(events) = sse.read_events(&mut resp, cancel).await? {
+    'stream: while let Some(events) = sse.read_events(&mut resp, idle, cancel).await? {
         for (_ev_name, data) in events {
             if data.trim() == "[DONE]" {
                 finished = true;
@@ -938,7 +1065,9 @@ pub(crate) async fn parse_openai_chat_sse_response(
                 continue;
             };
             if !ev["error"].is_null() {
-                return Err(classify_stream_error(&ev));
+                return Err(
+                    classify_stream_error(&ev).with_retry_after(header_delay(resp.headers()))
+                );
             }
             if let Some(u) = ev.get("usage") {
                 usage.input_tokens = u
@@ -1103,10 +1232,7 @@ async fn send_openai_chat(
         req = req.bearer_auth(&cred.token);
     }
 
-    tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string())),
-        _ = cancel.cancelled() => Err(ProviderError::Cancelled),
-    }
+    send_model_request(payload.http(req), cfg, cancel).await
 }
 
 pub(crate) fn build_anthropic_payload(
@@ -1392,13 +1518,14 @@ pub(crate) fn parse_anthropic_sse_bytes(
 
 pub(crate) async fn parse_anthropic_sse_response(
     resp: reqwest::Response,
+    idle: Duration,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let mut acc = AnthStreamAccumulator::default();
     let mut sse = SseLineParser::default();
     let mut resp = resp;
-    while let Some(events) = sse.read_events(&mut resp, cancel).await? {
+    while let Some(events) = sse.read_events(&mut resp, idle, cancel).await? {
         for (_ev_name, data) in events {
             if data.is_empty() {
                 continue;
@@ -1406,7 +1533,8 @@ pub(crate) async fn parse_anthropic_sse_response(
             let Ok(ev) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
-            acc.feed_event(&ev, delta_tx)?;
+            acc.feed_event(&ev, delta_tx)
+                .map_err(|e| e.with_retry_after(header_delay(resp.headers())))?;
             if ev["type"] == "message_stop" {
                 return acc.finish();
             }
@@ -1432,24 +1560,13 @@ async fn call_anthropic_messages(
         format!("{base}/v1/messages")
     };
 
-    let resp = tokio::select! {
-        r = payload.http(client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("x-api-key", &cred.token)
-            .header("anthropic-version", "2023-06-01")
-            )
-            .send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
-
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-
-    parse_anthropic_sse_response(resp, delta_tx, cancel).await
+    let req = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-api-key", &cred.token)
+        .header("anthropic-version", "2023-06-01");
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
+    parse_anthropic_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
 }
 
 #[derive(Serialize)]
@@ -1505,35 +1622,48 @@ impl SseLineParser {
     async fn read_events(
         &mut self,
         resp: &mut reqwest::Response,
+        idle: Duration,
         cancel: &CancellationToken,
     ) -> std::result::Result<Option<Vec<(Option<String>, String)>>, ProviderError> {
         if self.eof {
             return Ok(None);
         }
-        if resp
+        let json = resp
             .headers()
             .get("content-type")
             .and_then(|h| h.to_str().ok())
-            .is_some_and(|s| s.starts_with("application/json"))
-        {
-            let mut raw = Vec::new();
-            while let Some(chunk) = tokio::select! {
-                c = resp.chunk() => c.map_err(|e| ProviderError::Transport(e.to_string()))?,
+            .is_some_and(|s| s.starts_with("application/json"));
+        // A proxy can keep the connection alive with comments long after the model has stalled.
+        let timeout = tokio::time::sleep(idle * KEEPALIVE_GRACE);
+        tokio::pin!(timeout);
+        loop {
+            let chunk = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            } {
-                raw.extend_from_slice(&chunk);
+                _ = &mut timeout => return Err(ProviderError::idle_timeout()),
+                c = resp.chunk() => c.map_err(ProviderError::from_http)?,
+            };
+            self.eof = chunk.is_none();
+            if json {
+                if let Some(chunk) = chunk {
+                    self.buf.extend_from_slice(&chunk);
+                    continue;
+                }
+                let data = String::from_utf8(std::mem::take(&mut self.buf))
+                    .map_err(|e| ProviderError::Transport(e.to_string()))?;
+                return Ok(Some(vec![(None, data)]));
             }
-            self.eof = true;
-            let data =
-                String::from_utf8(raw).map_err(|e| ProviderError::Transport(e.to_string()))?;
-            return Ok(Some(vec![(None, data)]));
+            let events = self.feed(chunk.as_deref().unwrap_or(b"\n\n"));
+            if self.eof
+                || events.iter().any(|(event, data)| {
+                    event.as_deref() != Some("ping")
+                        && !data.trim().is_empty()
+                        && !is_ping(data.as_bytes())
+                })
+            {
+                return Ok(Some(events));
+            }
         }
-        let chunk = tokio::select! {
-            c = resp.chunk() => c.map_err(|e| ProviderError::Transport(e.to_string()))?,
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        };
-        self.eof = chunk.is_none();
-        Ok(Some(self.feed(chunk.as_deref().unwrap_or(b"\n\n"))))
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
@@ -1569,6 +1699,7 @@ impl SseLineParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const IDLE: Duration = Duration::from_secs(5);
     use tokio_tungstenite::tungstenite::http::Response;
 
     fn response(content_type: &str, body: &str) -> reqwest::Response {
@@ -1583,6 +1714,36 @@ mod tests {
         response("text/event-stream", body)
     }
 
+    #[test]
+    fn retry_delays_are_bounded_and_do_not_override_terminal_errors() {
+        assert_eq!(retry_after("0.125"), Some(Duration::from_millis(125)));
+        assert_eq!(
+            retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+        for raw in ["NaN", "-1", "inf", "not a date"] {
+            assert_eq!(retry_after(raw), None);
+        }
+        let event = json!({"type":"error", "status":429, "headers":{"Retry-After":"3"},
+            "error":{"retry_after_ms":1200}});
+        assert!(
+            matches!(classify_stream_error(&event), ProviderError::Http {
+            retry_after: Some(delay), retryable: true, ..
+        } if delay == Duration::from_secs(3))
+        );
+        for code in ["context_length_exceeded", "insufficient_quota"] {
+            let frame =
+                json!({"type":"error", "status":503, "error":{"code":code,"retry_after_ms":10}});
+            assert!(matches!(
+                classify_stream_error(&frame),
+                ProviderError::Http {
+                    retryable: false,
+                    ..
+                }
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn responses_call_identity_is_not_the_output_index() {
         let (tx, _) = mpsc::unbounded_channel();
@@ -1593,6 +1754,7 @@ mod tests {
         let body = json!({"type":"response.completed","response":{"output":output}});
         let out = parse_openai_responses_sse_response(
             sse(&format!("data: {body}\n\n")),
+            IDLE,
             &tx,
             &CancellationToken::new(),
         )
@@ -1614,9 +1776,10 @@ mod tests {
             sse(&format!("data: {done}\n\ndata: {event}\n\n")),
             response("application/json", &terminal.to_string()),
         ] {
-            let err = parse_openai_responses_sse_response(resp, &tx, &CancellationToken::new())
-                .await
-                .unwrap_err();
+            let err =
+                parse_openai_responses_sse_response(resp, IDLE, &tx, &CancellationToken::new())
+                    .await
+                    .unwrap_err();
             assert!(crate::compaction::is_context_overflow_error(&err));
         }
     }
@@ -1650,6 +1813,7 @@ mod tests {
         body.push_str("data: [DONE]\n\n");
         parse_openai_chat_sse_response(
             sse(&body),
+            IDLE,
             &mpsc::unbounded_channel().0,
             &CancellationToken::new(),
         )
@@ -1692,20 +1856,20 @@ mod tests {
         let event = json!({"type": "response.output_item.done", "output_index": 0, "item": item});
         let body = format!("data: {event}\n\ndata: [DONE]\n\n");
         assert!(matches!(
-            parse_openai_responses_sse_response(sse(&body), &tx, &cancel).await,
+            parse_openai_responses_sse_response(sse(&body), IDLE, &tx, &cancel).await,
             Err(ProviderError::Transport(_))
         ));
         let chat =
             json!({"choices": [{"delta": {"tool_calls": [{"id": "c1", "function": item}]}}]});
         let body = format!("data: {chat}\n\n");
         assert!(matches!(
-            parse_openai_chat_sse_response(sse(&body), &tx, &cancel).await,
+            parse_openai_chat_sse_response(sse(&body), IDLE, &tx, &cancel).await,
             Err(ProviderError::Transport(_))
         ));
         let event = json!({"type": "content_block_start", "content_block": {"id": "c1", "type": "tool_use"}});
         let body = format!("data: {event}\n\n");
         assert!(matches!(
-            parse_anthropic_sse_response(sse(&body), &tx, &cancel).await,
+            parse_anthropic_sse_response(sse(&body), IDLE, &tx, &cancel).await,
             Err(ProviderError::Transport(_))
         ));
         assert!(parse_anthropic_sse_bytes(body.as_bytes(), &tx).is_err());
@@ -1719,13 +1883,13 @@ mod tests {
             "event: response.output_text.delta\r\ndata: {\"delta\":\"ответ\"}\r\n\r\n",
             "event: response.completed\r\ndata: {\"response\":{\"usage\":{\"output_tokens\":5}}}"
         );
-        let out = parse_openai_responses_sse_response(sse(body), &tx, &cancel)
+        let out = parse_openai_responses_sse_response(sse(body), IDLE, &tx, &cancel)
             .await
             .unwrap();
         assert_eq!(out.assistant_text, "ответ");
         assert_eq!(out.usage.output_tokens, 5);
         let body = "data: {\"type\":\"message_stop\"}";
-        assert!(parse_anthropic_sse_response(sse(body), &tx, &cancel)
+        assert!(parse_anthropic_sse_response(sse(body), IDLE, &tx, &cancel)
             .await
             .is_ok());
     }
@@ -1813,7 +1977,7 @@ mod tests {
         ] {
             let response = sse(&format!("data: {frame}\n\n"));
             let error =
-                parse_openai_responses_sse_response(response, &tx, &CancellationToken::new())
+                parse_openai_responses_sse_response(response, IDLE, &tx, &CancellationToken::new())
                     .await
                     .unwrap_err();
             assert!(
@@ -1842,6 +2006,7 @@ mod tests {
             let (tx, mut rx) = mpsc::unbounded_channel();
             parse_openai_responses_sse_response(
                 sse(&format!("{prefix}data: {done}\n\n")),
+                IDLE,
                 &tx,
                 &CancellationToken::new(),
             )
@@ -1914,7 +2079,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let body = "data: {\"error\":{\"code\":429}}\n\ndata: [DONE]\n\n";
         assert!(matches!(
-            parse_openai_chat_sse_response(sse(body), &tx, &cancel).await,
+            parse_openai_chat_sse_response(sse(body), IDLE, &tx, &cancel).await,
             Err(ProviderError::Http {
                 status: 429,
                 retryable: true,
@@ -1934,7 +2099,7 @@ mod tests {
         let body =
             json!({"choices": [{"message": {"tool_calls": calls}, "finish_reason": "tool_calls"}]});
         let resp = response("application/json; charset=utf-8", &body.to_string());
-        let out = parse_openai_chat_sse_response(resp, &tx, &cancel)
+        let out = parse_openai_chat_sse_response(resp, IDLE, &tx, &cancel)
             .await
             .unwrap();
         assert_eq!(out.tool_calls.len(), 1);
@@ -1948,7 +2113,7 @@ mod tests {
             {"type": "message", "role": "assistant", "content": [{"text": "два"}]}
         ]});
         let resp = response("application/json", &body.to_string());
-        let out = parse_openai_responses_sse_response(resp, &tx, &cancel)
+        let out = parse_openai_responses_sse_response(resp, IDLE, &tx, &cancel)
             .await
             .unwrap();
         assert_eq!(out.assistant_text, "один два");

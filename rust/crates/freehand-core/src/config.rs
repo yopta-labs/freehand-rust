@@ -27,6 +27,7 @@ pub const CONNECTION_CONFIG_KEYS: &[&str] = &[
     "service_tier",
     "image_max_bytes",
     "request_extra",
+    "stream_idle_timeout_ms",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

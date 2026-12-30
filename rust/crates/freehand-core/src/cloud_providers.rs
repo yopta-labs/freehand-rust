@@ -1,9 +1,9 @@
 use crate::auth::{AuthStore, CredentialSource, ResolvedCredential};
 use crate::config::SessionConfig;
 use crate::providers::{
-    build_request, classify_http_error, parse_anthropic_sse_response,
-    parse_openai_chat_sse_response, parse_openai_responses_sse_response, ProviderError,
-    ProviderTurnOutput, ResolvedRoute, StreamDelta,
+    build_request, parse_anthropic_sse_response, parse_openai_chat_sse_response,
+    parse_openai_responses_sse_response, send_model_request, stream_idle_timeout, ProviderError,
+    ProviderTurnOutput, ResolvedRoute, StreamDelta, KEEPALIVE_GRACE,
 };
 use crate::request::RequestBody;
 use anyhow::{anyhow, Context, Result};
@@ -132,12 +132,14 @@ pub async fn exchange_copilot_bearer_token(
         .map_err(|e| ProviderError::Transport(format!("Copilot token exchange failed: {e}")))?;
 
     let status = resp.status().as_u16();
+    let retry_after = crate::providers::header_delay(resp.headers());
     let text = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
         return Err(ProviderError::Http {
             status,
             body: format!("Copilot token exchange HTTP {status}: {text}"),
             retryable: status == 429 || status >= 500,
+            retry_after,
         });
     }
 
@@ -242,18 +244,9 @@ pub(crate) async fn send_copilot_chat(
         req = req.header("Copilot-Vision-Request", "true");
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-
-    parse_openai_chat_sse_response(resp, delta_tx, cancel).await
+    parse_openai_chat_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
 }
 
 // =========================================================================
@@ -568,17 +561,8 @@ pub(crate) async fn send_bedrock_openai(
         }
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
-
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-    parse_openai_chat_sse_response(resp, delta_tx, cancel).await
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
+    parse_openai_chat_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -656,16 +640,7 @@ pub(crate) async fn send_bedrock_anthropic(
         }
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
-
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
     let ctype = resp
         .headers()
@@ -674,9 +649,9 @@ pub(crate) async fn send_bedrock_anthropic(
         .unwrap_or("")
         .to_lowercase();
     if ctype.contains("amazon.eventstream") {
-        parse_bedrock_eventstream_anthropic(resp, delta_tx, cancel).await
+        parse_bedrock_eventstream_anthropic(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
     } else {
-        parse_anthropic_sse_response(resp, delta_tx, cancel).await
+        parse_anthropic_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
     }
 }
 
@@ -684,22 +659,26 @@ pub(crate) async fn send_bedrock_anthropic(
 /// where each chunk payload is `{"bytes": "<base64 Anthropic Messages JSON event>"}`.
 async fn parse_bedrock_eventstream_anthropic(
     resp: reqwest::Response,
+    idle: std::time::Duration,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut synthetic_sse: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
+    let timer = tokio::time::sleep(idle * KEEPALIVE_GRACE);
+    tokio::pin!(timer);
 
     loop {
         let chunk_opt = tokio::select! {
+            _ = &mut timer => return Err(ProviderError::idle_timeout()),
             c = stream.next() => c,
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
         };
         let Some(chunk_res) = chunk_opt else {
             break;
         };
-        let chunk = chunk_res.map_err(|e| ProviderError::Transport(e.to_string()))?;
+        let chunk = chunk_res.map_err(ProviderError::from_http)?;
         buf.extend_from_slice(&chunk);
 
         while buf.len() >= 12 {
@@ -720,6 +699,12 @@ async fn parse_bedrock_eventstream_anthropic(
             {
                 if let Some(b64) = wrapper.get("bytes").and_then(|v| v.as_str()) {
                     if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        if crate::providers::is_ping(&decoded) {
+                            continue;
+                        }
+                        timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + idle * KEEPALIVE_GRACE);
                         synthetic_sse.extend_from_slice(b"data: ");
                         synthetic_sse.extend_from_slice(&decoded);
                         synthetic_sse.extend_from_slice(b"\n\n");
@@ -729,6 +714,7 @@ async fn parse_bedrock_eventstream_anthropic(
                         status: 500,
                         body: msg.to_string(),
                         retryable: true,
+                        retry_after: None,
                     });
                 }
             }
@@ -873,21 +859,12 @@ pub(crate) async fn send_azure_openai(
         req = req.header("api-key", &cred.token);
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
-
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
     if use_chat {
-        parse_openai_chat_sse_response(resp, delta_tx, cancel).await
+        parse_openai_chat_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
     } else {
-        parse_openai_responses_sse_response(resp, delta_tx, cancel).await
+        parse_openai_responses_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
     }
 }
 
@@ -932,18 +909,9 @@ pub(crate) async fn send_azure_claude(
             .header("x-api-key", &cred.token);
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-
-    parse_anthropic_sse_response(resp, delta_tx, cancel).await
+    parse_anthropic_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
 }
 
 // =========================================================================
@@ -1210,18 +1178,9 @@ pub(crate) async fn send_vertex_gemini_chat(
         req = req.bearer_auth(&cred.token);
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-
-    parse_openai_chat_sse_response(resp, delta_tx, cancel).await
+    parse_openai_chat_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1263,16 +1222,7 @@ pub(crate) async fn send_vertex_claude(
         req = req.bearer_auth(&cred.token);
     }
 
-    let resp = tokio::select! {
-        r = payload.http(req).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
+    let resp = send_model_request(payload.http(req), cfg, cancel).await?;
 
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
-    }
-
-    parse_anthropic_sse_response(resp, delta_tx, cancel).await
+    parse_anthropic_sse_response(resp, stream_idle_timeout(cfg), delta_tx, cancel).await
 }

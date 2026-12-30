@@ -2,7 +2,8 @@ use crate::auth::ResolvedCredential;
 use crate::config::SessionConfig;
 use crate::providers::{
     build_openai_responses_payload, classify_http_error, classify_stream_error,
-    finalize_openai_responses_items, ProviderError, ProviderTurnOutput, StreamDelta, TokenUsage,
+    finalize_openai_responses_items, header_delay, stream_idle_timeout, ProviderError,
+    ProviderTurnOutput, StreamDelta, TokenUsage, KEEPALIVE_GRACE,
 };
 use crate::request::RequestBody;
 use crate::steering::{Delivery, Steering};
@@ -197,7 +198,10 @@ pub(crate) async fn send_openai_responses_ws(
                 || code >= 500
                 || crate::providers::invalid_prompt(&body_str)
             {
-                return WsConnectAttempt::Fatal(classify_http_error(code, body_str));
+                return WsConnectAttempt::Fatal(
+                    classify_http_error(code, body_str)
+                        .with_retry_after(header_delay(http_resp.headers())),
+                );
             }
             return WsConnectAttempt::FallbackToHttp {
                 message: format!(
@@ -219,7 +223,16 @@ pub(crate) async fn send_openai_responses_ws(
         Ok(s) => s,
         Err(e) => return WsConnectAttempt::Fatal(ProviderError::Transport(e.to_string())),
     };
-    if let Err(e) = ws_stream.send(Message::Text(create_text.into())).await {
+    let idle = stream_idle_timeout(cfg);
+    let write = ws_stream.send(Message::Text(create_text.into()));
+    let result = tokio::select! {
+        _ = cancel.cancelled() => return WsConnectAttempt::Fatal(ProviderError::Cancelled),
+        r = tokio::time::timeout(idle.min(Duration::from_secs(15)), write) => r,
+    };
+    let Ok(result) = result else {
+        return WsConnectAttempt::Fatal(ProviderError::idle_timeout());
+    };
+    if let Err(e) = result {
         return WsConnectAttempt::FallbackToHttp {
             message: "WebSocket closed before sending request; falling back to HTTPS SSE.".into(),
             detail: e.to_string(),
@@ -244,12 +257,16 @@ pub(crate) async fn send_openai_responses_ws(
     let mut reasoning_text = String::new();
     let mut total_usage = TokenUsage::default();
     let mut streaming = true;
+    let mut silent = tokio::time::Instant::now() + idle;
+    let mut stalled = tokio::time::Instant::now() + idle * KEEPALIVE_GRACE;
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = ws_stream.close(None).await;
-                return WsConnectAttempt::Fatal(ProviderError::Cancelled);
+            biased;
+            _ = cancel.cancelled() => return WsConnectAttempt::Fatal(ProviderError::Cancelled),
+            _ = tokio::time::sleep_until(silent.min(stalled)), if streaming => {
+                mark(Delivery::Deferred);
+                return WsConnectAttempt::Fatal(ProviderError::idle_timeout());
             }
             text = async { steering.unwrap().claim_live().await },
                 if steering.is_some() && streaming && current_response_id.is_some() && phase == Delivery::Waiting => {
@@ -262,7 +279,7 @@ pub(crate) async fn send_openai_responses_ws(
                 let send = ws_stream.send(Message::Text(frame.to_string().into()));
                 let sent = tokio::select! {
                     _ = cancel.cancelled() => return WsConnectAttempt::Fatal(ProviderError::Cancelled),
-                    result = tokio::time::timeout(Duration::from_secs(15), send) => result,
+                    result = tokio::time::timeout(idle.min(Duration::from_secs(15)), send) => result,
                 };
                 if !matches!(sent, Ok(Ok(()))) {
                     mark(Delivery::Deferred);
@@ -291,11 +308,10 @@ pub(crate) async fn send_openai_responses_ws(
                         )));
                     }
                 };
+                silent = tokio::time::Instant::now() + idle;
                 match msg {
-                    Message::Ping(payload) => {
-                        let _ = ws_stream.send(Message::Pong(payload)).await;
-                    }
-                    Message::Pong(_) => {}
+                    // Tungstenite queues the pong and flushes it on the next read, inside the timeout.
+                    Message::Ping(_) | Message::Pong(_) => {}
                     Message::Close(_) => {
                         return WsConnectAttempt::Fatal(ProviderError::Transport(
                             "WebSocket closed by server before response completed".into()
@@ -306,6 +322,9 @@ pub(crate) async fn send_openai_responses_ws(
                             continue;
                         };
                         let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if ev_type.starts_with("response.") && ev_type != "response.ping" {
+                            stalled = tokio::time::Instant::now() + idle * KEEPALIVE_GRACE;
+                        }
                         let mut ended = false;
 
                         match ev_type {
@@ -396,7 +415,6 @@ pub(crate) async fn send_openai_responses_ws(
                                 ended = true;
                             }
                             "response.failed" | "error" => {
-                                let _ = ws_stream.close(None).await;
                                 return WsConnectAttempt::Fatal(classify_stream_error(&ev));
                             }
                             _ => {}
@@ -426,7 +444,7 @@ pub(crate) async fn send_openai_responses_ws(
         Delivery::Accepted | Delivery::Sending => mark(Delivery::Deferred),
         _ => {}
     }
-    let _ = ws_stream.close(None).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), ws_stream.close(None)).await;
     match finalize_openai_responses_items(
         chained_output_items,
         assistant_text,
