@@ -118,9 +118,13 @@
     return result;
   };
   const connectionChecks = new Map();
-  // the saved model list a connection is being edited to: ticking a checklist row edits only this map, so the
-  // page is not redrawn (focus and scroll stay) and drafts of other connections are never touched
-  const modelListDrafts = new Map();
+  // The text box can blur on the same click that selects a colour. Serialize profile writes.
+  let profileWrite = Promise.resolve();
+  const savePreference = (data) => {
+    const saving = profileWrite.then(() => post("connection", data));
+    profileWrite = saving.catch(() => {});
+    return saving;
+  };
   const updateConnectionChecks = () => document.querySelectorAll("[data-connection-check]")
     .forEach((node) => node.updateCheck());
   const discoveryMessage = (error) => {
@@ -1336,7 +1340,68 @@
         || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
           && x.config.provider === p.config.provider
           && (x.config.auth === "chatgpt") === (p.config.auth === "chatgpt"));
+      const iconSettings = (p, line, sub) => {
+        const icons = el("div", "connection-icons"), label = tr("Connection icon");
+        icons.setAttribute("role", "group");
+        icons.setAttribute("aria-label", label);
+        const defaults = autoMonogram(p.name), letters = el("input"), custom = el("input");
+        letters.type = "text";
+        letters.placeholder = defaults.text;
+        letters.autocomplete = "off";
+        letters.title = tr("One or two characters");
+        letters.setAttribute("aria-label", letters.title);
+        custom.type = "color";
+        custom.title = tr("Custom color");
+        custom.setAttribute("aria-label", custom.title);
+        const auto = button(tr("Auto"), () => update(null));
+        auto.setAttribute("aria-label", auto.textContent);
+        const titles = [tr("Blue"), tr("Violet"), tr("Pink"), tr("Orange"), tr("Green"), tr("Cyan")];
+        const colors = connectionColors.map((color, i) => {
+          const swatch = el("button", "icon-swatch");
+          swatch.type = "button";
+          swatch.style.backgroundColor = color;
+          swatch.title = titles[i];
+          swatch.setAttribute("aria-label", swatch.title);
+          swatch.onclick = () => pick(color);
+          return swatch;
+        });
+        const sync = (choice) => {
+          letters.value = choice?.text || "";
+          custom.value = choice?.color || defaults.color;
+          auto.setAttribute("aria-pressed", String(!choice));
+          colors.forEach((node, i) => node.setAttribute("aria-pressed", String(choice?.color === connectionColors[i])));
+        };
+        // Clicking a color also commits a focused text field. Keep those writes in order.
+        const update = (choice) => {
+          sync(choice);
+          void guard(async () => {
+            try {
+              await savePreference({ operation: "icon", id: p.id, icon: choice });
+              p.icon = choice;
+              line.querySelector(".svc-mark").replaceWith(mark(p));
+              await loadOverview();
+              drawModel();
+            } catch (error) { sync(p.icon); throw error; }
+          })();
+        };
+        const pick = (color) => {
+          const text = [...letters.value.trim()].slice(0, 2).join("") || defaults.text;
+          update({ text, color });
+        };
+        letters.onchange = custom.onchange = () => pick(custom.value);
+        letters.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) letters.blur(); };
+        const palette = el("div", "icon-palette");
+        palette.append(...colors, custom);
+        icons.append(auto, letters, palette);
+        sync(p.icon);
+        return sub(label, "", icons);
+      };
       const mark = (p) => {
+        if (p.icon) {
+          const tile = el("span", "svc-mark");
+          tile.append(connectionGlyph(p.icon));
+          return tile;
+        }
         const initial = ((p.name || "?").trim() || "?").slice(0, 1).toUpperCase(), service = serviceOf(p);
         if (p.config.gateway) return brandTile([], initial);
         return service ? serviceTile(service.id, initial) : brandTile([p.config.model || p.default_model], initial);
@@ -1437,9 +1502,9 @@
         });
         if (!open) return [line];
         line.classList.add("open");
-        return [line, ...details(p, isDefault)];
+        return [line, ...details(p, isDefault, line)];
       };
-      const details = (p, isDefault) => {
+      const details = (p, isDefault, line) => {
         const rows = [];
         const sub = (title, detail, ...controls) => { const c = card(title, detail, ...controls);
           c.classList.add("conn-sub"); return c; };
@@ -1490,7 +1555,7 @@
         let editingKey = false;
         const keyCard = keyRow();
         keyCard.addEventListener("input", () => { editingKey = true; checkCard.updateCheck(); });
-        rows.push(keyCard);
+        rows.push(keyCard, iconSettings(p, line, sub));
         // the model, from what the service lists; any other ID can still be typed
         const currentModel = p.config.model || "";
         let listed = connectionChecks.get(p.id)?.models;
@@ -1537,136 +1602,139 @@
         const modelDetail = el("span");
         modelCard.querySelector(".what").append(modelDetail);
         rows.push(modelCard);
-        // Models: the list this connection's pickers offer. Saved names and names the last check found are shown
-        // (plus names typed below); ticking only edits a per-connection draft, so nothing is fetched or redrawn.
-        const modelsCard = sub(tr("Model list", "模型列表"), "");
-        modelsCard.classList.add("model-list-card");
         const modelStatus = el("span", "model-list-status");
         modelStatus.setAttribute("role", "status");
+        const modelMode = seg([["all", tr("All from the service")],
+          ["chosen", tr("Only chosen")]], "all", (v) => guard(() => setMode(v))());
+        modelMode.classList.add("model-list-mode");
+        modelMode.setAttribute("role", "group");
+        modelMode.setAttribute("aria-label", tr("Models in the picker"));
+        const modelsCard = sub(tr("Models in the picker"), "", modelMode);
+        modelsCard.classList.add("model-list-card");
         modelsCard.querySelector(".what").append(modelStatus);
-        const modelFilter = textBox("", "search", tr("Filter models", "筛选模型"));
-        modelFilter.setAttribute("aria-label", tr("Filter models", "筛选模型"));
-        modelFilter.hidden = true;
-        const addBox = textBox("", "text", tr("Add model ID", "添加模型 ID"));
-        addBox.setAttribute("aria-label", tr("Add model ID", "添加模型 ID"));
-        const checklist = el("div", "model-checklist");
-        const modelListDraft = () => {
-          let draft = modelListDrafts.get(p.id);
-          if (!draft) {
-            draft = { checked: new Set(p.models || []), added: [] };
-            modelListDrafts.set(p.id, draft);
-          }
-          return draft;
+        const modelFilter = textBox("", "search", tr("Search or add a model ID"));
+        modelFilter.setAttribute("aria-label", tr("Search or add a model ID"));
+        const checklist = el("div", "model-list");
+        let mode = p.models?.length ? "chosen" : "all";
+        let last = p.last_models || [], order = [];
+        // Turning off a row must not move the next switch under the pointer.
+        const candidateNames = () => {
+          order = [...new Set([currentModel, ...order, ...(p.models || []), ...(listed || [])].filter(Boolean))];
+          return order;
         };
-        // the candidates in the checklist's own order (default, saved, discovered, typed), independent of the
-        // filter: saving and the limit checks use the same order the rows are shown in
-        const candidateNames = () => [...new Set([...(currentModel ? [currentModel] : []), ...(p.models || []),
-          ...(listed || []), ...(modelListDrafts.get(p.id)?.added || [])])];
-        const saveList = button(tr("Save list", "保存列表"), async () => {
-          const draft = modelListDrafts.get(p.id);
-          const checked = draft ? draft.checked : new Set(p.models || []);
-          const names = candidateNames().filter((name) => name === currentModel || checked.has(name));
-          await post("connection", { operation: "models", id: p.id, models: names });
-          await loadOverview();
-          view.models = null;              // the composer's next open starts from the new list, not the old one
-          if (!view.session) drawModel();
-          data = await request("connections");
-          modelListDrafts.delete(p.id);
-          if (active(body)) draw();
-          toast(tr("Model list saved", "模型列表已保存"));
-        }, "ink");
-        const useService = button(tr("Use the service's list", "使用服务列表"), async () => {
-          await post("connection", { operation: "models", id: p.id, models: [] });
-          await loadOverview();
-          view.models = null;
-          if (!view.session) drawModel();
-          data = await request("connections");
-          modelListDrafts.delete(p.id);
-          if (active(body)) draw();
-          toast(tr("Saved list removed; pickers ask the service again",
-            "已移除保存列表；选择器将重新询问服务"));
-        });
-        const updateSaveButton = () => {
-          const draft = modelListDrafts.get(p.id);
-          const checked = draft ? draft.checked : new Set(p.models || []);
-          const names = candidateNames().filter((name) => name === currentModel || checked.has(name));
-          let reason = "";
-          if (!names.length) {
-            reason = tr("Tick the models to offer — up to 1000.",
-              "勾选要提供的模型 —— 最多 1000 个。");
-          } else if (names.length > 1000) {
-            reason = tr(`At most 1000 models; ${names.length} are ticked.`,
-              `最多 1000 个模型；已勾选 ${names.length} 个。`);
-          } else if (names.some((name) => name.length > 1000)) {
-            reason = tr("Each model ID is at most 1000 characters.", "每个模型 ID 最多 1000 个字符。");
-          } else if (JSON.stringify(names).length > 100000) {
-            reason = tr("The list is too large to save.", "列表过大，无法保存。");
+        const limitReason = (names) => (names.length > 1000
+          ? tr("At most 1000 models can be chosen.")
+          : names.some((name) => name.length > 1000)
+            ? tr("Each model ID is at most 1000 characters.")
+            : JSON.stringify(names).length > 100000
+              ? tr("The list is too large to save.") : "");
+        let confirmed = p.models || [];
+        const saveModels = async (names) => {
+          const reason = limitReason(names);
+          if (reason) { toast(reason); drawModelsList(); return; }
+          p.models = names.length ? names : null;
+          drawModelsList();
+          try {
+            await savePreference({ operation: "models", id: p.id, models: names });
+            confirmed = names;
+            p.last_models = names.length ? null : last;
+            // A slower, unfiltered discovery must not win after the setting changed.
+            if (pickerConnection() === p.id) {
+              view.modelsLoading = null;
+              view.models = null;
+              prefetchModels();
+            }
+          } catch (error) {
+            if (p.models === names || (!names.length && !p.models)) {
+              p.models = confirmed.length ? confirmed : null;
+              mode = p.models ? "chosen" : "all";
+            }
+            throw error;
+          } finally {
+            if (active(body)) { fillPicker(); drawModelsList(); }
           }
-          saveList.disabled = Boolean(reason);
-          saveList.title = reason;
-          // button() re-enables its node after a run, so this must run on every draw, not before a click
-          useService.disabled = !p.models?.length;
-          useService.title = p.models?.length ? ""
-            : tr("No saved list to remove", "没有可移除的已保存列表");
+        };
+        const setMode = async (choice) => {
+          if (choice === mode) return;
+          mode = choice;
+          if (mode === "all") {
+            last = p.models || last;
+            if (p.models?.length) await saveModels([]); else drawModelsList();
+            return;
+          }
+          const names = [...new Set([currentModel, ...last].filter(Boolean))];
+          if (names.length) await saveModels(names); else drawModelsList();
+        };
+        const setChosen = (name, on) => {
+          const chosen = new Set(p.models || []);
+          if (on) chosen.add(name); else chosen.delete(name);
+          return saveModels(candidateNames().filter((n) => n === currentModel || chosen.has(n)));
+        };
+        const addTyped = async () => {
+          const name = modelFilter.value.trim();
+          if (!name) return;
+          if (!candidateNames().includes(name)) order.push(name);
+          modelFilter.value = "";
+          await setChosen(name, true);
         };
         const drawModelsList = () => {
+          const chosen = new Set(p.models || []);
           const discovered = new Set(listed || []);
-          const saved = new Set(p.models || []);
-          const draft = modelListDrafts.get(p.id);
-          const typed = draft ? [...draft.added] : [];
+          [...modelMode.children].forEach((b, i) => {
+            const on = (i === 0) === (mode === "all");
+            b.classList.toggle("on", on);
+            b.setAttribute("aria-pressed", String(on));
+          });
+          modelTools.hidden = checklist.hidden = mode === "all";
+          modelStatus.textContent = mode === "all"
+            ? tr("Everything the service offers, asked each time the picker opens.")
+            : chosen.size ? `${chosen.size} models`
+              : tr("Turn on the models to list. Until then the picker shows everything the service offers.");
+          if (mode === "all") { checklist.replaceChildren(); return; }
           const all = candidateNames();
-          const query = modelFilter.value.trim().toLowerCase();
-          // a check that finishes while the person ticks must not drop their place
+          const query = modelFilter.value.trim();
+          const needle = query.toLowerCase();
+          // a check that finishes while the person works down the list must not drop their place
           const focusedName = checklist.contains(document.activeElement)
-            ? document.activeElement.closest(".model-checklist-row")?.querySelector("input")?.dataset.name : null;
-          const checklistScroll = checklist.scrollTop;
+            ? document.activeElement.closest(".model-row")?.dataset.name : null;
+          const scrolled = checklist.scrollTop;
           checklist.replaceChildren();
-          for (const name of all.filter((n) => !query || n.toLowerCase().includes(query))) {
-            const row = el("label", "model-checklist-row");
-            const box = el("input");
-            box.type = "checkbox";
-            box.dataset.name = name;
-            const isDefault = name === currentModel;
-            box.checked = isDefault || (draft ? draft.checked.has(name) : saved.has(name));
-            box.disabled = isDefault;    // the composer shows the in-use model only when the list has it
-            box.addEventListener("change", () => {
-              const d = modelListDraft();
-              if (box.checked) d.checked.add(name); else d.checked.delete(name);
-              updateSaveButton();
-            });
-            row.append(box, el("span", "model-checklist-name", name));
-            if (saved.has(name)) row.append(el("span", "model-checklist-mark", tr("saved", "已保存")));
-            if (listed && !discovered.has(name) && !typed.includes(name)) {
-              row.append(el("span", "model-checklist-mark", tr("not listed by the service", "服务未列出")));
+          for (const name of all.filter((n) => !needle || n.toLowerCase().includes(needle))) {
+            const row = el("div", "model-row");
+            row.dataset.name = name;
+            const inUse = name === currentModel;
+            row.append(el("span", "model-row-name raw", name));
+            if (inUse) row.append(el("span", "model-row-mark", tr("in use")));
+            // worth a word only against a list the service did give
+            if (listed?.length && !discovered.has(name)) {
+              row.append(el("span", "model-row-mark", tr("not listed by the service")));
             }
+            const sw = toggle(inUse || chosen.has(name), (on) => guard(() => setChosen(name, on))(), name);
+            sw.translate = false;
+            sw.disabled = inUse;             // the composer shows the in-use model only when the list has it
+            if (inUse) sw.title = tr("The model in use is always listed");
+            row.append(sw);
             checklist.append(row);
           }
-          if (focusedName) {
-            [...checklist.querySelectorAll(".model-checklist-row input")]
-              .find((b) => b.dataset.name === focusedName)?.focus();
-            checklist.scrollTop = checklistScroll;
+          if (query && !all.includes(query)) {
+            const add = el("button", "model-row model-row-add");
+            add.type = "button";
+            add.append(icon("plus"), el("span", "model-row-name", `Add “${query}”`));
+            add.addEventListener("click", () => guard(addTyped)());
+            checklist.append(add);
           }
-          modelFilter.hidden = all.length <= 10;
-          modelStatus.textContent = saved.size
-            ? tr(`Saved list: ${saved.size} models — pickers use it without asking the service`,
-              `已保存列表：${saved.size} 个模型 —— 选择器无需询问服务即可使用`)
-            : tr("No saved list — pickers ask the service", "没有已保存列表 —— 选择器会询问服务");
-          updateSaveButton();
+          if (focusedName) {
+            [...checklist.querySelectorAll(".model-row")].find((r) => r.dataset.name === focusedName)
+              ?.querySelector(".switch")?.focus();
+            checklist.scrollTop = scrolled;
+          }
         };
-        const addName = button(tr("Add", "添加"), () => {
-          const name = addBox.value.trim();
-          if (!name) return;
-          const draft = modelListDraft();
-          if (!draft.added.includes(name)) { draft.added.push(name); draft.checked.add(name); }
-          addBox.value = "";
-          drawModelsList();
-        });
         modelFilter.addEventListener("input", drawModelsList);
-        addBox.addEventListener("keydown", (event) => {
-          if (event.key === "Enter") { event.preventDefault(); addName.click(); }
+        modelFilter.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); guard(addTyped)(); }
         });
         const modelTools = el("div", "model-list-tools");
-        modelTools.append(modelFilter, addBox, addName, saveList, useService);
+        modelTools.append(modelFilter);
         modelsCard.append(modelTools, checklist);
         drawModelsList();
         const updateModels = (check) => {

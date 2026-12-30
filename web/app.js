@@ -3153,6 +3153,8 @@ function drawModel() {
   const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
   chip.replaceChildren(modelName(model, modelLabel(model)));
   const source = modelOrigin(model, pickerName(), hasMultipleSources(view.models));
+  const choice = view.overview?.connection_icons?.[pickerConnection()];
+  if (choice) chip.append(connectionGlyph(choice));
   if (source) chip.append(el("span", "source raw", source));
   const offered = effortsFor(model);
   if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
@@ -5423,7 +5425,8 @@ function pickModelAndEffort() {
     const global = q && sources.length > 1;
     const title = global ? el("span", "picker-label", "All connections")
       : el("span", "picker-label raw", browsing.name);
-    switcher.replaceChildren(icon("globe"), title, icon("down"));
+    const choice = !global && browsing.profile?.icon;
+    switcher.replaceChildren(choice ? connectionGlyph(choice) : icon("globe"), title, icon("down"));
     const order = global ? [searchFrom, ...sources.filter((s) => s !== searchFrom && !s.setup)] : [browsing];
     let loading = false;
     for (const source of order) {
@@ -5529,6 +5532,7 @@ function pickModelAndEffort() {
       button.dataset.connection = source.id;
       button.setAttribute("role", "menuitemradio");
       button.setAttribute("aria-checked", String(source === browsing));
+      if (source.profile?.icon) button.append(connectionGlyph(source.profile.icon));
       button.append(el("span", "picker-label raw", source.name));
       if (source.id === pickerConnection()) {
         button.append(el("span", "picker-note", view.session ? "Current" : "Default"));
@@ -6190,6 +6194,25 @@ function seg(options, current, change) {
 
 // a service's or a model's brand mark on a quiet tile, the first of *names* that has one, or its initial while
 // none does (the marks come from the server, once asked for, as before a model's name)
+const connectionColors = ["#2563eb", "#7c3aed", "#db2777", "#f97316", "#10b981", "#0891b2"];
+function autoMonogram(name) {
+  let seed = 0;
+  for (const c of name) seed = (seed * 31 + c.codePointAt(0)) >>> 0;
+  const text = [...name.trim().toUpperCase()][0] || "?";
+  return { text, color: connectionColors[seed % connectionColors.length] };
+}
+
+function connectionGlyph({ text, color }) {
+  const glyph = el("span", "connection-glyph raw", text);
+  glyph.setAttribute("aria-hidden", "true");
+  glyph.classList.toggle("pair", [...text].length > 1);
+  glyph.style.backgroundColor = color;
+  const [r, g, b] = color.slice(1).match(/../g).map(pair => parseInt(pair, 16) / 255)
+    .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  glyph.style.color = 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? "black" : "white";
+  return glyph;
+}
+
 function brandTile(names, initial) {
   const tile = el("span", "svc-mark");
   tile.setAttribute("aria-hidden", "true");

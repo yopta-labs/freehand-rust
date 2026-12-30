@@ -440,7 +440,11 @@ async fn handle_state(
     );
 
     let mut connection_names = Map::new();
+    let mut connection_icons = Map::new();
     for (cid, prof) in &profiles {
+        if let Some(icon) = crate::workbench::connection_icon(prof) {
+            connection_icons.insert(cid.clone(), icon);
+        }
         if let Some(n) = prof.get("name").and_then(|v| v.as_str()) {
             connection_names.insert(cid.clone(), Value::String(n.to_string()));
         }
@@ -476,6 +480,7 @@ async fn handle_state(
         "service": service_name,
         "connection": active_conn,
         "connection_names": connection_names,
+        "connection_icons": connection_icons,
         "projects": project_groups,
         "projects_total": project_groups.len(),
         "pinned": pinned,
@@ -499,7 +504,7 @@ async fn handle_models(
         return resp;
     }
     if let Some(cid) = q.get("connection").filter(|s| !s.is_empty()) {
-        return match connection_models(cid, curated_models_for_provider).await {
+        return match connection_models(cid, false, curated_models_for_provider).await {
             Ok(v) => json_ok(v),
             Err(e) => workbench_err_response(e),
         };
@@ -1946,7 +1951,7 @@ async fn handle_workbench_post(
         },
         "connection-models" => {
             let cid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            match connection_models(cid, curated_models_for_provider).await {
+            match connection_models(cid, true, curated_models_for_provider).await {
                 Ok(v) => json_ok(v),
                 Err(e) => workbench_err_response(e),
             }

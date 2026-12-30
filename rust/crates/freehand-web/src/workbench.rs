@@ -388,6 +388,20 @@ pub fn materialize_connections(cfg: &UserConfig) -> (String, BTreeMap<String, Va
     (active_cid, profiles)
 }
 
+pub fn connection_icon(profile: &Value) -> Option<Value> {
+    let text = profile.get("icon")?.get("text")?.as_str()?.trim();
+    let color = profile.get("icon")?.get("color")?.as_str()?;
+    if !(1..=2).contains(&text.chars().count())
+        || text.chars().any(char::is_control)
+        || color.len() != 7
+        || !color.starts_with('#')
+        || !color[1..].bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(json!({"text": text, "color": color.to_ascii_lowercase()}))
+}
+
 pub fn connections_overview() -> Value {
     let cfg = UserConfig::load();
     let (active_cid, profiles) = materialize_connections(&cfg);
@@ -420,6 +434,8 @@ pub fn connections_overview() -> Value {
             "credential": compute_connection_credential(&conn_cfg),
             "default_model": default_model_for_provider(prov),
             "models": models,
+            "last_models": prof.get("last_models").filter(|list| list.is_array()),
+            "icon": connection_icon(prof),
         }));
     }
 
@@ -561,7 +577,8 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
         }
     }
 
-    let mut user_cfg = UserConfig::load();
+    let mut user_cfg =
+        UserConfig::try_load().map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
     let (mut active_cid, mut profiles) = materialize_connections(&user_cfg);
 
     if let Some(cid) = given_cid {
@@ -684,12 +701,10 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
             let mut profile_obj = Map::new();
             profile_obj.insert("name".into(), Value::String(name.to_string()));
             profile_obj.insert("config".into(), Value::Object(clean_cfg.clone()));
-            if let Some(prev_models) = previous
-                .as_ref()
-                .and_then(|p| p.get("models"))
-                .filter(|m| m.is_array())
-            {
-                profile_obj.insert("models".into(), prev_models.clone());
+            for field in ["models", "last_models", "icon"] {
+                if let Some(value) = previous.as_ref().and_then(|p| p.get(field)) {
+                    profile_obj.insert(field.to_owned(), value.clone());
+                }
             }
             profiles.insert(cid.clone(), Value::Object(profile_obj));
 
@@ -730,6 +745,22 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
             apply_connection_config_to_user(&mut user_cfg, &conn_cfg);
             cid
         }
+        "icon" => {
+            let cid =
+                given_cid.ok_or_else(|| WorkbenchApiError::bad_request("Choose a connection."))?;
+            let prof = profiles
+                .get_mut(cid)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| WorkbenchApiError::not_found("Connection not found."))?;
+            if body.get("icon") == Some(&Value::Null) {
+                prof.remove("icon");
+            } else {
+                let icon = connection_icon(body)
+                    .ok_or_else(|| WorkbenchApiError::bad_request("Invalid icon."))?;
+                prof.insert("icon".into(), icon);
+            }
+            cid.to_owned()
+        }
         "models" => {
             let cid = given_cid
                 .ok_or_else(|| WorkbenchApiError::bad_request("Choose a connection."))?
@@ -740,8 +771,12 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
                 .and_then(|p| p.as_object_mut())
                 .ok_or_else(|| WorkbenchApiError::not_found("Connection not found."))?;
             if models.is_empty() {
-                prof.remove("models");
+                // Leave `models` absent in service mode, including for older clients.
+                if let Some(previous) = prof.remove("models") {
+                    prof.insert("last_models".into(), previous);
+                }
             } else {
+                prof.remove("last_models");
                 prof.insert("models".into(), json!(models));
             }
             cid
@@ -1201,6 +1236,7 @@ pub fn session_config_from_connection_map(
 
 pub async fn connection_models(
     cid: &str,
+    discover_all: bool,
     curated_fn: impl Fn(&str, &str) -> Vec<String>,
 ) -> Result<Value, WorkbenchApiError> {
     let cfg = UserConfig::load();
@@ -1218,6 +1254,7 @@ pub async fn connection_models(
 
     let saved: Option<Vec<String>> = prof
         .get("models")
+        .filter(|_| !discover_all)
         .and_then(|m| m.as_array())
         .map(|arr| {
             arr.iter()

@@ -85,3 +85,63 @@ def test_change_connection_during_turn_only_redirects_new_queued_tasks(page):
         finally:
             release.set()
             server.shutdown()
+
+
+def _profile(page):
+    return json.loads((page.home / 'config.json').read_text())['connections']['current']
+
+
+def _open_current(page):
+    page.eval("void openSettings('account')")
+    row = page.tab.locator('.model-conn[data-connection="current"]')
+    row.wait_for(timeout=4000)
+    if row.get_attribute('aria-expanded') == 'false':
+        row.click()
+    return row
+
+
+def test_filtered_models_survive_all_mode_restart_and_manual_addition(page):
+    _open_current(page)
+    modes = page.tab.locator('.model-list-mode button')
+    assert modes.first.get_attribute('aria-pressed') == 'true'
+    modes.last.click()
+    search = page.tab.locator('.model-list-tools input')
+    search.fill('custom-fast')
+    search.press('Enter')
+    page.wait_for("view.models?.join() === 'gpt-4.1,custom-fast'")
+    assert _profile(page)['models'] == ['gpt-4.1', 'custom-fast']
+    assert page.tab.locator('.model-row[data-name="gpt-4.1"] .switch').is_disabled()
+    modes.first.click()
+    page.wait_for("view.models?.length > 2")
+    assert 'models' not in _profile(page)
+    page.restart()
+    _open_current(page)
+    modes.last.click()
+    page.wait_for("view.models?.join() === 'gpt-4.1,custom-fast'")
+    page.tab.locator('.model-row[data-name="custom-fast"] .switch').click()
+    page.wait_for("view.models?.join() === 'gpt-4.1'")
+    page.tab.keyboard.press('Escape')
+    page.tab.click('#model')
+    page.wait_for('!!document.querySelector(".pop.models [role=option]")')
+    assert page.tab.locator('.pop.models [role=option]').count() == 1
+    assert _profile(page)['models'] == ['gpt-4.1']
+
+
+def test_connection_icon_keeps_custom_text_colour_and_auto_reset(page):
+    row = _open_current(page)
+    letters = page.tab.locator('.connection-icons input[type=text]')
+    letters.fill('Я1')
+    page.tab.locator('.icon-swatch').nth(1).click()
+    page.wait_for("view.overview.connection_icons?.current?.color === '#7c3aed'")
+    assert _profile(page)['icon'] == dict(text='Я1', color='#7c3aed')
+    assert row.locator('.connection-glyph').text_content() == 'Я1'
+    assert 'icon' not in _profile(page)['config']
+    assert page.eval('''api('/api/workbench/connection', {operation:'icon',id:'current',
+        icon:{text:'A',color:'not a colour'}}).then(()=>false,()=>true)''')
+    page.restart()
+    assert page.tab.locator('#model .connection-glyph').text_content(timeout=3000) == 'Я1'
+    _open_current(page)
+    page.tab.locator('.connection-icons .btn').click()
+    page.wait_for('!view.overview.connection_icons.current')
+    assert 'icon' not in _profile(page)
+    assert not page.tab.locator('#model .connection-glyph').count()

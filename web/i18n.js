@@ -3,6 +3,8 @@
   // Base catalogs and matching rules: Microsoft FreeHand 3650ace (MIT), with Freehand Rust UI additions.
   // Match preformatted UI labels only. Captures such as filenames must not be interpreted as templates.
   const patterns = [
+    [/^(\d+) models$/, "$1 models"],
+    [/^Add “(.+)”$/, "Add “$1”"],
     [/^View release (v.+)$/, "View release $1"],
     [/^Enter sends · (⌘|Ctrl\+)Enter queues · Shift\+Enter new line$/,
       "Enter sends · $1Enter queues · Shift+Enter new line"],
