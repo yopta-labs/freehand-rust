@@ -1544,7 +1544,7 @@ for raw in sys.stdin:
         assert!(!cache.exists());
         fs::write(&config, json!({"model_catalog_url":url}).to_string()).unwrap();
         let server = tokio::spawn(async move {
-            for body in [json!({"openai":{"api":"https://api.openai.com/v1","models":{"gpt-6-test":{
+            for body in [json!({"openai":{"models":{"gpt-6-test":{
                     "cost":{"input":7,"output":10,"tiers":[
                         {"tier":{"type":"context","size":100},"input":14,"output":20}]},"limit":{"context":100000}}}},
                 "alt":{"api":"https://other.invalid","models":{"gpt-6-test":{"cost":{"input":9,"output":10}}}}

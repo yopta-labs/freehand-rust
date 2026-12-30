@@ -1091,6 +1091,15 @@ pub fn sync_models_catalog_from_value(catalog: &Value) -> Result<usize> {
         let service_key = prov_val
             .get("api")
             .and_then(|a| a.as_str())
+            .or_else(|| {
+                // Some first-party models.dev listings name the service but omit the API URL.
+                let preset = if prov_name == "google" {
+                    "gemini"
+                } else {
+                    prov_name
+                };
+                crate::config::find_service(preset).map(|s| s.api_base)
+            })
             .and_then(|u| Url::parse(u).ok())
             .and_then(|u| u.host_str().map(|h| h.to_string()))
             .unwrap_or_else(|| prov_name.clone());
