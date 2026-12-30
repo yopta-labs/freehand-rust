@@ -1,5 +1,6 @@
 """Изолированные браузерные тесты на настоящем сервере freehand web."""
 import json
+from contextlib import ExitStack
 import os
 import select
 import shutil
@@ -55,30 +56,37 @@ def open_page(tmp_path, browser):
         "PATH": os.environ["PATH"], "HOME": str(tmp_path), "FREEHAND_HOME": str(home),
         "LANG": "en_US.UTF-8", "TMPDIR": str(tmp_path),
     }
-    with subprocess.Popen([binary, "web", "--no-open", "--json"], cwd=project, env=env,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as server:
-        try:
-            if not select.select([server.stdout], [], [], 15)[0]:
+    with ExitStack() as processes:
+        def start():
+            proc = processes.enter_context(subprocess.Popen(
+                [binary, "web", "--no-open", "--json"], cwd=project, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True))
+            processes.callback(proc.kill)
+            if not select.select([proc.stdout], [], [], 15)[0]:
                 pytest.fail("Сервер freehand web не запустился за 15 секунд")
-            url = json.loads(server.stdout.readline())["url"]
-            with browser.new_context(locale="en-US", reduced_motion="reduce",
-                                     viewport={"width": 1280, "height": 860}) as context:
-                ui = BrowserPage(context.new_page(), home, project)
+            return proc, json.loads(proc.stdout.readline())["url"]
 
-                def launch(init_script=None):
-                    if init_script is not None:
-                        ui.tab.add_init_script(init_script)
-                    ui.navigate(url)
-                    return ui
+        server, url = start()
+        with browser.new_context(locale="en-US", reduced_motion="reduce",
+                                 viewport={"width": 1280, "height": 860}) as context:
+            ui = BrowserPage(context.new_page(), home, project)
 
-                yield launch
-                assert not ui.exceptions
-        finally:
-            server.terminate()
-            try:
-                server.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+            def launch(init_script=None):
+                if init_script is not None:
+                    ui.tab.add_init_script(init_script)
+                ui.navigate(url)
+                return ui
+
+            def restart():
+                nonlocal server, url
                 server.kill()
+                server.wait(timeout=5)
+                server, url = start()
+                ui.navigate(url)
+
+            ui.restart = restart
+            yield launch
+            assert not ui.exceptions
 
 
 @pytest.fixture

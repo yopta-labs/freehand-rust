@@ -2,6 +2,7 @@ pub mod assets;
 pub mod controller;
 pub mod html_preview;
 mod limits;
+mod outbox;
 pub mod pty_terminal;
 pub mod routes;
 pub mod security;

@@ -4638,6 +4638,24 @@ function syncOutbox() {
   for (const node of [...box.children]) if (!view.waiting.includes(node)) node.remove();
   view.waiting.forEach((node, i) => { if (box.children[i] !== node) box.insertBefore(node, box.children[i] || null); });
   box.hidden = !view.waiting.length;
+  const recovered = view.state?.queued_messages?.filter(m => m.recovered) || [];
+  if (recovered.length && view.waiting.length) {
+    const sid = view.session;
+    if (recovered.some(m => m.uncertain)) {
+      box.prepend(el("div", "note", "Take back interrupted messages to review them before resuming the queue."));
+    } else {
+      const resume = el("button", "btn", "Resume queue");
+      resume.type = "button";
+      resume.addEventListener("click", guard(async () => {
+        const targets = recovered.map(m => [view.overview?.connection_names?.[m.connection] || m.connection,
+          m.model, m.reasoning_effort].filter(Boolean).join(" · "));
+        if (!await confirmDialog("Resume saved tasks with chat history?", targets.join("\n"), "Resume queue")) return;
+        if (sid !== view.session) return;
+        await api(at("resume-queue"), { ids: recovered.map(m => m.id) });
+      }));
+      box.prepend(resume);
+    }
+  }
 }
 
 function removeWaiting(ev) {
@@ -4663,6 +4681,7 @@ function waitingNode(entry) {
   const node = el("div", "note queued");
   node.dataset.text = entry.text;
   node.dataset.mode = entry.mode || "";
+  node.dataset.recovered = String(Boolean(entry.recovered));
   if (entry.id) node.dataset.id = entry.id;
   const details = el("details"), summary = el("summary");
   const status = el("span", "delivery");
@@ -4738,6 +4757,7 @@ function waitingNode(entry) {
     const states = { waiting: "Current task", sending: "Sending update…", accepted: "Update accepted",
                      deferred: "Retry at next step", applied: "Update received" };
     status.textContent = entry.mode === "queue" ? "Queued" : states[delivery] || "Waiting to be sent";
+    if (entry.recovered) status.textContent = entry.uncertain ? "Delivery unknown" : "Recovered";
     back.hidden = ["sending", "accepted", "applied"].includes(delivery);
     label();
   };
@@ -4754,6 +4774,7 @@ function syncWaiting(state) {
     const i = previous.findIndex((n) => entry.id ? n.dataset.id === entry.id : n.dataset.text === entry.text);
     if (i < 0) return waitingNode(entry);
     const [node] = previous.splice(i, 1);
+    if (node.dataset.recovered !== String(Boolean(entry.recovered))) return waitingNode(entry);
     node.updateDelivery(entry.delivery);
     return node;
   });

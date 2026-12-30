@@ -143,3 +143,74 @@ def test_steer_status_tracks_confirmation_and_preserves_open_preview(page):
     page.eval('''show({type:'model_call'}); show({type:'text',delta:'Answer'});
         show({type:'user',text:'clarify',queue_id:'one',queued:true,live:true});''')
     assert page.eval("$('outbox').hidden && log.querySelector('.you.queued + .say') !== null")
+
+
+def test_killed_server_recovers_queue_and_images_only_after_confirmation(page):
+    seen = []
+    started, release = threading.Event(), threading.Event()
+
+    class Responses(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            if len(seen) == 1:
+                started.set()
+                release.wait(30)
+                return
+            item = dict(type='message', role='assistant', content=[dict(type='output_text', text='Reply')])
+            event = dict(type='response.completed', response=dict(output=[item]))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            sid = page.create_session()
+            folder = page.home / 'sessions' / sid
+            cfg = folder / 'config.json'
+            data = json.loads(cfg.read_text())
+            data.update(api_base=f'http://127.0.0.1:{server.server_port}/v1', mid_turn_steering=False)
+            cfg.write_text(json.dumps(data))
+            page.eval(f'openSession("{sid}")')
+            page.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
+            page.eval("setInput('first'); send()")
+            assert started.wait(10)
+            page.wait_for('view.state.busy && !view.sending')
+            pixel = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklE'
+                     'QVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==')
+            page.tab.locator('#file').set_input_files(dict(
+                name='small.png', mimeType='image/png', buffer=base64.b64decode(pixel)))
+            page.wait_for('view.images.length === 1 && !attachmentReads.length')
+            page.eval("setInput('same'); send('queue')")
+            page.eval("setInput('same'); send('queue')")
+            page.eval("setInput('withdrawn'); send('queue')")
+            page.wait_for('view.waiting.length === 3')
+            page.tab.locator('#outbox .link').last.click()
+            page.wait_for('view.waiting.length === 2')
+            ids = page.eval('view.waiting.map(n => n.dataset.id)')
+            saved = folder / '.state/outbox.json'
+            assert [q['id'] for q in json.loads(saved.read_text())['messages']] == ids
+            assert 'api_base' not in saved.read_text() and pixel not in saved.read_text()
+            page.restart()
+            release.set()
+            page.eval(f'openSession("{sid}")')
+            page.wait_for('view.waiting.length === 2 && !view.state.busy')
+            assert page.eval('view.waiting.map(n => n.dataset.id)') == ids
+            assert page.tab.locator('#outbox .delivery').all_text_contents() == ['Recovered', 'Recovered']
+            assert len(seen) == 1
+            page.tab.click('#outbox .btn', timeout=4000)
+            page.tab.click('dialog[open] .ink', timeout=4000)
+            page.wait_for('!view.state.busy && !view.waiting.length')
+            assert len(seen) == 3
+            assert seen[1]['input'][-1]['content'][1]['image_url'].startswith('data:image/png;base64,')
+            assert [q['input'][-1]['content'][0]['text'] for q in seen[1:]] == ['same', 'same']
+            assert len(seen[2]['input'][-1]['content']) == 1
+            assert not json.loads(saved.read_text())['messages']
+            assert not page.exceptions
+        finally:
+            release.set()
+            server.shutdown()

@@ -1075,7 +1075,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "session.lock" || name == "checkpoint.lock" {
+        // A fork never inherits another outbox's pending actions or attachments.
+        if name == "session.lock"
+            || name == "checkpoint.lock"
+            || (src.ends_with(".state")
+                && (name == "outbox.json" || name == "outbox.lock" || name == "queue"))
+        {
             continue;
         }
         let s_path = entry.path();

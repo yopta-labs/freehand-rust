@@ -159,6 +159,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{sid}/delete", post(handle_session_delete))
         .route("/api/sessions/{sid}/config", post(handle_session_config))
         .route("/api/sessions/{sid}/title", post(handle_session_title))
+        .route(
+            "/api/sessions/{sid}/resume-queue",
+            post(handle_resume_queue),
+        )
         .route("/api/sessions/{sid}/unqueue", post(handle_session_unqueue))
         .route(
             "/api/sessions/{sid}/suggestion",
@@ -1084,7 +1088,7 @@ async fn handle_session_queued_image(
     serve_stored_session_picture(&st, &sid, &name, true)
 }
 
-fn read_stored_picture(
+pub(crate) fn read_stored_picture(
     session: &Path,
     name: &str,
     queued: bool,
@@ -2321,7 +2325,9 @@ async fn handle_create_session(
                 let _ = handle.save_config();
             }
             let id = handle.id.clone();
-            st.hub.insert(handle);
+            if let Err(err) = st.hub.insert(handle) {
+                return api_error(StatusCode::CONFLICT, "refused", err.to_string());
+            }
             json_ok(json!({ "id": id }))
         }
         Err(e) => api_error(
@@ -3412,7 +3418,9 @@ async fn handle_session_branch(
                 }
             }
             let new_id = new_sess.id.clone();
-            st.hub.insert(new_sess);
+            if let Err(err) = st.hub.insert(new_sess) {
+                return api_error(StatusCode::CONFLICT, "refused", err.to_string());
+            }
             json_ok(json!({ "id": new_id }))
         }
         Err(e) => api_error(
@@ -3561,6 +3569,24 @@ async fn handle_session_title(
     }
     ctrl.emit(json!({ "type": "title", "title": title }));
     json_ok(json!({ "state": ctrl.state_json() }))
+}
+
+async fn handle_resume_queue(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    match ctrl.resume_queue(&body["ids"]) {
+        Ok(()) => json_ok(json!({"ok":true})),
+        Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    }
 }
 
 async fn handle_session_unqueue(

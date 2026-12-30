@@ -43,7 +43,10 @@ pub struct QueuedMessage {
     pub id: String,
     pub text: String,
     pub mode: String,
+    #[serde(skip)]
     pub image_data_urls: Vec<String>,
+    #[serde(default)]
+    claimed: bool,
     #[serde(default)]
     pub attachments: Vec<Value>,
     #[serde(skip)]
@@ -66,6 +69,8 @@ pub struct ControllerInner {
     pub queue: VecDeque<QueuedMessage>,
     pub(crate) pending: Option<freehand_core::config::SessionConfig>,
     live_steers: VecDeque<QueuedMessage>,
+    claimed: Option<QueuedMessage>,
+    outbox: crate::outbox::Outbox,
     pub cancel: Option<CancellationToken>,
     pub doing: Option<Value>,
     pub retry: Option<Value>,
@@ -76,6 +81,37 @@ pub struct ControllerInner {
     pub suggestion_cancel: Option<CancellationToken>,
 }
 
+impl ControllerInner {
+    fn save_waiting(&mut self) -> anyhow::Result<()> {
+        self.outbox.write(
+            self.claimed
+                .iter()
+                .chain(&self.live_steers)
+                .chain(&self.queue)
+                .collect(),
+        )
+    }
+
+    fn claim(&mut self, msg: &QueuedMessage) -> anyhow::Result<()> {
+        let record = QueuedMessage {
+            id: msg.id.clone(),
+            text: msg.text.clone(),
+            mode: msg.mode.clone(),
+            attachments: msg.attachments.clone(),
+            selection: msg.selection.clone(),
+            claimed: true,
+            image_data_urls: Vec::new(),
+            pending_raw_images: Vec::new(),
+        };
+        for bytes in &msg.pending_raw_images {
+            store_session_image(&self.session.dir, bytes)?;
+        }
+        self.claimed = Some(record);
+        self.save_waiting()?;
+        Ok(())
+    }
+}
+
 pub struct SessionController {
     pub id: String,
     pub inner: Mutex<ControllerInner>,
@@ -84,7 +120,8 @@ pub struct SessionController {
 }
 
 impl SessionController {
-    pub fn new(session: SessionHandle) -> Arc<Self> {
+    fn try_new(session: SessionHandle) -> anyhow::Result<Arc<Self>> {
+        let (outbox, queue) = crate::outbox::Outbox::load(&session)?;
         let id = session.id.clone();
         let suggestion_turn = fs::read_to_string(session.dir.join(".state").join("workbench.json"))
             .ok()
@@ -101,7 +138,7 @@ impl SessionController {
             });
 
         let (broadcast_tx, _) = broadcast::channel(512);
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             id,
             inner: Mutex::new(ControllerInner {
                 session,
@@ -110,7 +147,9 @@ impl SessionController {
                 since: now_unix(),
                 seq: 0,
                 ring: VecDeque::with_capacity(RING_BUFFER_MAX),
-                queue: VecDeque::new(),
+                queue,
+                outbox,
+                claimed: None,
                 pending: None,
                 live_steers: VecDeque::new(),
                 cancel: None,
@@ -124,7 +163,7 @@ impl SessionController {
             }),
             broadcast_tx,
             worker_lock: tokio::sync::Mutex::new(()),
-        })
+        }))
     }
 
     pub fn emit(&self, payload: Value) -> u64 {
@@ -179,7 +218,8 @@ impl SessionController {
         }
     }
 
-    pub fn send_or_queue(
+    #[cfg(test)]
+    fn send_or_queue(
         self: &Arc<Self>,
         text: String,
         mode: String,
@@ -205,6 +245,10 @@ impl SessionController {
     ) -> anyhow::Result<&'static str> {
         let queued = {
             let mut guard = self.inner.lock().unwrap();
+            anyhow::ensure!(
+                !guard.outbox.recovered,
+                "Review the recovered queue before sending a new message."
+            );
             let busy = guard.busy;
             let selected = guard.pending.as_ref().unwrap_or(&guard.session.config);
             let target = if busy && mode == "steer" {
@@ -218,6 +262,7 @@ impl SessionController {
             );
             let mut msg = QueuedMessage {
                 selection: Selection::new(target),
+                claimed: false,
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 text,
                 mode,
@@ -225,39 +270,49 @@ impl SessionController {
                 attachments: Vec::new(),
                 pending_raw_images: Vec::new(),
             };
-            if busy {
-                let queue_dir = guard.session.dir.join(".state").join("queue");
-                for (name, bytes) in new_images_to_persist {
-                    if let Ok(picture) = store_session_image(&queue_dir, &bytes) {
-                        msg.attachments
-                            .push(json!({ "name": name, "picture": picture }));
-                    }
-                    msg.pending_raw_images.push(bytes);
-                }
-                if msg.mode == "steer"
-                    && guard.steering.as_ref().is_some_and(|inbox| {
-                        inbox
-                            .enqueue(
-                                msg.id.clone(),
-                                msg.text.clone(),
-                                msg.image_data_urls.clone(),
-                            )
-                            .is_ok()
-                    })
-                {
-                    guard.live_steers.push_back(msg);
-                } else {
-                    guard.queue.push_back(msg);
-                }
+            let queue_dir = guard.session.dir.join(".state").join("queue");
+            for (name, bytes) in new_images_to_persist {
+                let picture = store_session_image(&queue_dir, &bytes)?;
+                msg.attachments.push(json!({"name":name,"picture":picture,"sha256":hex::encode(Sha256::digest(&bytes))}));
+                msg.pending_raw_images.push(bytes);
+            }
+            let live = busy && msg.mode == "steer" && guard.steering.is_some();
+            if live {
+                guard.live_steers.push_back(msg);
             } else {
+                guard.queue.push_back(msg);
+            }
+            if let Err(e) = guard.save_waiting() {
+                if live {
+                    guard.live_steers.pop_back();
+                } else {
+                    guard.queue.pop_back();
+                }
+                return Err(e);
+            }
+            // No producer can race a steering acknowledgement ahead of the durable write.
+            if live {
+                let msg = guard.live_steers.back().unwrap();
+                if guard
+                    .steering
+                    .as_ref()
+                    .unwrap()
+                    .enqueue(
+                        msg.id.clone(),
+                        msg.text.clone(),
+                        msg.image_data_urls.clone(),
+                    )
+                    .is_err()
+                {
+                    let msg = guard.live_steers.pop_back().unwrap();
+                    guard.queue.push_front(msg);
+                }
+            }
+            if !busy {
                 if let Some(tok) = guard.suggestion_cancel.take() {
                     tok.cancel();
                 }
                 guard.suggestion_turn = None;
-                for (_, bytes) in &new_images_to_persist {
-                    let _ = store_session_image(&guard.session.dir, bytes);
-                }
-                guard.queue.push_back(msg);
                 guard.busy = true;
                 guard.steering = Some(Arc::default());
                 guard.stopping = false;
@@ -290,14 +345,76 @@ impl SessionController {
     pub fn withdraw(&self, id: Option<&str>, text: &Value) -> Option<QueuedMessage> {
         let mut g = self.inner.lock().unwrap();
         let matches = |msg: &QueuedMessage| id.map_or_else(|| text == &msg.text, |id| id == msg.id);
-        if let Some(i) = g.queue.iter().rposition(matches) {
-            return g.queue.remove(i);
+        let msg = if let Some(i) = g.queue.iter().rposition(matches) {
+            let msg = g.queue.remove(i)?;
+            if g.save_waiting().is_err() {
+                g.queue.insert(i, msg);
+                return None;
+            }
+            msg
+        } else {
+            let i = g.live_steers.iter().rposition(matches)?;
+            if !g.steering.as_ref()?.withdraw(&g.live_steers[i].id) {
+                return None;
+            }
+            let msg = g.live_steers.remove(i)?;
+            if g.save_waiting().is_err() {
+                g.live_steers.insert(i, msg);
+                return None;
+            }
+            msg
+        };
+        if g.queue.is_empty() {
+            g.outbox.recovered = false;
         }
-        let i = g.live_steers.iter().rposition(matches)?;
-        if g.steering.as_ref()?.withdraw(&g.live_steers[i].id) {
-            return g.live_steers.remove(i);
+        Some(msg)
+    }
+
+    pub fn resume_queue(self: &Arc<Self>, ids: &Value) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context};
+        let mut g = self.inner.lock().unwrap();
+        ensure!(
+            g.outbox.recovered && !g.busy && !g.queue.is_empty(),
+            "Queue is not paused"
+        );
+        let expected: Vec<_> = g.queue.iter().map(|q| &q.id).collect();
+        ensure!(
+            ids == &json!(expected),
+            "Review the changed queue before continuing."
+        );
+        let folder = g.session.dir.clone();
+        for msg in &mut g.queue {
+            ensure!(
+                msg.mode == "queue" && !msg.claimed,
+                "Review interrupted messages individually first."
+            );
+            msg.pending_raw_images.clear();
+            msg.image_data_urls.clear();
+            for pic in &msg.attachments {
+                let name = pic["picture"]
+                    .as_str()
+                    .context("Missing queued image name")?;
+                let (bytes, mime) = crate::routes::read_stored_picture(&folder, name, true)
+                    .context("Missing queued image")?;
+                ensure!(
+                    pic["sha256"] == hex::encode(Sha256::digest(&bytes)),
+                    "Queued image changed."
+                );
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                msg.image_data_urls
+                    .push(format!("data:{mime};base64,{data}"));
+                msg.pending_raw_images.push(bytes);
+            }
         }
-        None
+        g.save_waiting()?;
+        g.outbox.recovered = false;
+        g.busy = true;
+        g.steering = Some(Arc::default());
+        g.since = now_unix();
+        drop(g);
+        self.queue_changed();
+        tokio::spawn(Arc::clone(self).run_worker_loop(None));
+        Ok(())
     }
 
     fn return_waiting(&self) {
@@ -309,6 +426,10 @@ impl SessionController {
             g.cancel = None;
             let mut messages = std::mem::take(&mut g.live_steers);
             messages.append(&mut g.queue);
+            if let Some(msg) = g.claimed.take() {
+                messages.push_front(msg);
+            }
+            let _ = g.save_waiting();
             messages
         };
         if waiting.is_empty() {
@@ -360,11 +481,18 @@ impl SessionController {
                 let next = if resume.is_some() {
                     None
                 } else if let Some(msg) = g.queue.pop_front() {
-                    if let Err(e) = msg.selection.apply(&mut g.session) {
+                    if let Err(e) = msg
+                        .selection
+                        .apply(&mut g.session)
+                        .and_then(|_| g.claim(&msg))
+                    {
                         last_problem = Some(e.to_string());
+                        g.claimed = None;
                         g.queue.push_front(msg);
-                        drop(g);
-                        self.return_waiting();
+                        g.outbox.recovered = true;
+                        g.busy = false;
+                        g.cancel = None;
+                        g.steering = None;
                         break;
                     }
                     if g.pending.as_ref().is_some_and(|cfg| {
@@ -373,9 +501,6 @@ impl SessionController {
                             && cfg.reasoning_effort == g.session.config.reasoning_effort
                     }) {
                         g.pending = None;
-                    }
-                    for raw_bytes in &msg.pending_raw_images {
-                        let _ = store_session_image(&g.session.dir, raw_bytes);
                     }
                     Some(msg)
                 } else {
@@ -397,7 +522,7 @@ impl SessionController {
                 (next, g.session.clone(), tok, inbox, !g.queue.is_empty())
             };
 
-            if has_more {
+            if has_more || next.as_ref().is_some_and(|m| m.mode == "queue") {
                 self.queue_changed();
             }
 
@@ -406,13 +531,16 @@ impl SessionController {
                 Err(e) => {
                     last_problem = Some(e.to_string());
                     if let Some(msg) = next {
-                        self.inner.lock().unwrap().queue.push_front(msg);
+                        let mut g = self.inner.lock().unwrap();
+                        g.claimed = None;
+                        g.queue.push_front(msg);
                     }
                     self.return_waiting();
                     break;
                 }
             };
             let queue_id = next.as_ref().map(|m| m.id.clone());
+            agent.queue_id = queue_id.clone();
             agent.set_steering(inbox);
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -485,6 +613,11 @@ impl SessionController {
                 images,
                 turn_index,
             } => {
+                if queue_id.is_some() {
+                    let mut g = self.inner.lock().unwrap();
+                    g.claimed = None;
+                    let _ = g.save_waiting();
+                }
                 self.emit(json!({
                     "type": "user",
                     "text": text,
@@ -499,7 +632,9 @@ impl SessionController {
                     let Some(i) = g.live_steers.iter().position(|msg| msg.id == id) else {
                         return;
                     };
-                    (g.live_steers.remove(i).unwrap(), g.session.dir.clone())
+                    let msg = g.live_steers.remove(i).unwrap();
+                    let _ = g.save_waiting();
+                    (msg, g.session.dir.clone())
                 };
                 let pictures: Vec<_> = msg
                     .pending_raw_images
@@ -1164,6 +1299,8 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
         .map(|q| {
             json!({
                 "id": q.id,
+                "recovered": inner.outbox.recovered,
+                "uncertain": q.claimed || q.mode == "steer",
                 "text": q.text,
                 "mode": q.mode,
                 "connection":q.selection.connection,"model":q.selection.model,"reasoning_effort":q.selection.effort,
@@ -2016,17 +2153,17 @@ impl ControllerHub {
         if let Some(existing) = map.get(&real_id) {
             return Ok(Arc::clone(existing));
         }
-        let ctrl = SessionController::new(handle);
+        let ctrl = SessionController::try_new(handle)?;
         map.insert(real_id, Arc::clone(&ctrl));
         Ok(ctrl)
     }
 
-    pub fn insert(&self, handle: SessionHandle) -> Arc<SessionController> {
+    pub fn insert(&self, handle: SessionHandle) -> anyhow::Result<Arc<SessionController>> {
         let mut map = self.controllers.lock().unwrap();
         let id = handle.id.clone();
-        let ctrl = SessionController::new(handle);
+        let ctrl = SessionController::try_new(handle)?;
         map.insert(id, Arc::clone(&ctrl));
-        ctrl
+        Ok(ctrl)
     }
 
     pub fn remove(&self, sid: &str) {
@@ -2071,6 +2208,79 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn stale_outbox_receipts_and_unconfirmed_steers_cannot_trigger_replay(
+    ) -> anyhow::Result<()> {
+        let _guard = crate::tests::env_lock().lock().await;
+        let dir = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", dir.path());
+        let handle = SessionHandle::create(freehand_core::session::CreateSessionOpts {
+            no_project: true,
+            ..Default::default()
+        })?;
+        let ctrl = SessionController::try_new(handle.clone())?;
+        let stale = SessionController::try_new(handle.clone())?;
+        {
+            let mut g = ctrl.inner.lock().unwrap();
+            g.busy = true;
+            g.steering = Some(Arc::default());
+        }
+        ctrl.send_or_queue("same".into(), "steer".into(), vec![]);
+        ctrl.send_or_queue("same".into(), "queue".into(), vec![]);
+        assert!(stale
+            .send_or_queue_with_images("other".into(), "queue".into(), vec![], vec![], None)
+            .is_err());
+        assert!(stale.inner.lock().unwrap().queue.is_empty());
+        let state = ctrl.state_json();
+        let ids = json!([
+            state["queued_messages"][0]["id"],
+            state["queued_messages"][1]["id"]
+        ]);
+        let recovered = SessionController::try_new(handle.clone())?;
+        assert!(recovered.resume_queue(&ids).is_err());
+        let forked = SessionController::try_new(handle.fork()?)?;
+        assert_eq!(forked.state_json()["queued"], json!([]));
+        handle.append_journal(
+            "user",
+            1,
+            json!({"queue_id":ids[0],"text":"same","queued":true}),
+        );
+        let recovered = SessionController::try_new(handle.clone())?;
+        assert_eq!(recovered.state_json()["queued"], json!(["same"]));
+        assert!(recovered.resume_queue(&ids).is_err());
+        assert!(recovered.withdraw(ids[1].as_str(), &Value::Null).is_some());
+        assert_eq!(
+            SessionController::try_new(handle)?.state_json()["queued"],
+            json!([])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disk_failure_before_enqueue_does_not_deliver_live_update() -> anyhow::Result<()> {
+        let _guard = crate::tests::env_lock().lock().await;
+        let dir = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", dir.path());
+        let handle = SessionHandle::create(freehand_core::session::CreateSessionOpts {
+            no_project: true,
+            ..Default::default()
+        })?;
+        let mut agent = Agent::new(handle.clone())?;
+        let ctrl = SessionController::try_new(handle.clone())?;
+        {
+            let mut g = ctrl.inner.lock().unwrap();
+            g.busy = true;
+            g.steering = Some(agent.attach_steer_channel());
+        }
+        fs::create_dir(handle.dir.join(".state/outbox.json"))?;
+        assert!(ctrl
+            .send_or_queue_with_images("never".into(), "steer".into(), vec![], vec![], None)
+            .is_err());
+        assert!(agent.take_pending_steers().is_empty());
+        assert_eq!(ctrl.state_json()["queued"], json!([]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unread_steering_is_requeued_in_order_and_returned_on_interruption() {
         let _guard = crate::tests::env_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
@@ -2081,7 +2291,7 @@ mod tests {
         })
         .unwrap();
         let mut agent = Agent::new(handle.clone()).unwrap();
-        let ctrl = SessionController::new(handle);
+        let ctrl = SessionController::try_new(handle).unwrap();
         {
             let mut g = ctrl.inner.lock().unwrap();
             g.busy = true;

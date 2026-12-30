@@ -123,6 +123,7 @@ pub struct Agent {
     pub snapshots: SnapshotManager,
     steering: Option<Arc<Steering>>,
     ws_disabled: bool,
+    pub queue_id: Option<String>,
     // Keep ownership between the server's admission check and the worker starting the retry.
     retry_lock: Option<[fs::File; 2]>,
 }
@@ -138,6 +139,7 @@ impl Agent {
             snapshots,
             steering: None,
             ws_disabled: false,
+            queue_id: None,
             retry_lock: None,
         })
     }
@@ -207,12 +209,13 @@ impl Agent {
         self.steering.as_ref().is_some_and(|s| s.has_pending())
     }
 
-    fn record_update(&self, msg: Steer, live: bool, emit: &impl Fn(AgentEvent)) {
-        self.session.append_journal(
-            "user", self.session.meta.turn,
+    fn record_update(&self, msg: Steer, live: bool, emit: &impl Fn(AgentEvent)) -> Result<()> {
+        self.session.checkpoint_event(
+            "user",
             json!({"text": msg.text, "images": msg.images.len(), "queued": true, "queue_id": msg.id}),
-        );
+        )?;
         emit(AgentEvent::Steered { id: msg.id, live });
+        Ok(())
     }
 
     // Only at a complete tool boundary, after compaction, so no user input splits a call/result pair.
@@ -231,7 +234,7 @@ impl Agent {
             }
             self.transcript.save_user_turn()?;
             for msg in pending {
-                self.record_update(msg, false, emit);
+                self.record_update(msg, false, emit)?;
             }
         }
         Ok(())
@@ -353,15 +356,15 @@ impl Agent {
             );
             self.transcript.save_user_turn()?;
 
-            self.session.append_journal(
+            self.session.checkpoint_event(
                 "user",
-                self.session.meta.turn,
                 json!({
                     "text": input.text,
                     "images": input.image_data_urls.len(),
                     "n": turn_idx,
+                    "queue_id": self.queue_id.take(),
                 }),
-            );
+            )?;
             emit(AgentEvent::User {
                 text: input.text,
                 images: input.image_data_urls.len(),
@@ -603,7 +606,7 @@ impl Agent {
             self.transcript
                 .save_append(turn_out.tool_calls.is_empty())?;
             if let Some(msg) = self.steering.as_ref().and_then(|s| s.take_applied()) {
-                self.record_update(msg, true, &emit);
+                self.record_update(msg, true, &emit)?;
             }
 
             // Record thought & assistant text in journal
