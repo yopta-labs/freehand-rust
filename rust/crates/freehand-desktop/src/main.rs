@@ -859,6 +859,60 @@ async fn desktop_thumbnail_for(path: String) -> Result<String, String> {
     }
 }
 
+// Keep the menus alive after popup: GTK delivers the selection asynchronously.
+struct EditMenus {
+    edit: Menu<tauri::Wry>,
+    selected: Menu<tauri::Wry>,
+    copy: Menu<tauri::Wry>,
+}
+
+impl EditMenus {
+    fn new(app: &AppHandle) -> tauri::Result<Self> {
+        let editable = |has_selection| {
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &PredefinedMenuItem::undo(app, None)?,
+                    &PredefinedMenuItem::redo(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                ],
+            )?;
+            if has_selection {
+                menu.append(&PredefinedMenuItem::cut(app, None)?)?;
+                menu.append(&PredefinedMenuItem::copy(app, None)?)?;
+            }
+            menu.append(&PredefinedMenuItem::paste(app, None)?)?;
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+            menu.append(&PredefinedMenuItem::select_all(app, None)?)?;
+            Ok::<_, tauri::Error>(menu)
+        };
+        Ok(Self {
+            edit: editable(false)?,
+            selected: editable(true)?,
+            copy: Menu::with_items(app, &[&PredefinedMenuItem::copy(app, None)?])?,
+        })
+    }
+}
+
+#[tauri::command]
+fn desktop_edit_menu(
+    window: WebviewWindow,
+    menus: State<'_, EditMenus>,
+    editable: bool,
+    selected: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Not the main window".into());
+    }
+    let menu = match (editable, selected) {
+        (true, true) => &menus.selected,
+        (true, false) => &menus.edit,
+        (false, true) => &menus.copy,
+        (false, false) => return Ok(()),
+    };
+    window.popup_menu(menu).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn desktop_set_shortcuts(
     keys: BTreeMap<String, String>,
@@ -1415,6 +1469,7 @@ fn build_preload_init_script(auth_token: &str) -> String {
       if (onUpdate) updates.onmessage = onUpdate;
       return invokeDesktop("desktop_voice", {{ action, id, updates, options }});
     }} : null,
+    editMenu: (editable, selected) => invokeDesktop("desktop_edit_menu", {{ editable, selected }}),
     pickFolder: async () => (await postDesktop("pick-folder")).folder || null,
     lastFolder: async () => (await postDesktop("last-folder")).folder || null,
     rememberFolder: (folder) => {{ postDesktop("remember-folder", {{ folder }}); }},
@@ -1749,6 +1804,7 @@ fn main() {
             desktop_stat_paths,
             desktop_thumbnail_for,
             desktop_set_shortcuts,
+            desktop_edit_menu,
             desktop_notify,
             desktop_restart_service,
             notice_ready,
@@ -1760,6 +1816,7 @@ fn main() {
             let handle = app.handle().clone();
             bridge.set_app_handle(handle.clone());
             let _ = setup_native_menu(&handle, Arc::clone(&bridge));
+            app.manage(EditMenus::new(&handle)?);
 
             let saved_bounds = bridge.persisted.lock().unwrap().bounds.clone();
             let init_w = saved_bounds
@@ -2229,6 +2286,8 @@ global.window.__TAURI__ = {{
     assert(listening);
     assert.strictEqual(result.text, "Привет");
   }}
+  await window.freehandDesktop.editMenu(true, false);
+  assert.deepStrictEqual(invoked.pop(), ["desktop_edit_menu", {{editable: true, selected: false}}]);
   assert.strictEqual(window.freehandDesktop.releasesUrl, "https://github.com/yopta-labs/freehand-rust/releases/latest");
   global.fetch = async (url, options) => {{
     assert.strictEqual(url, "/api/desktop/check-updates");

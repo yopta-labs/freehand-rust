@@ -35,6 +35,7 @@ fn main() {
             "desktop_stat_paths",
             "desktop_thumbnail_for",
             "desktop_set_shortcuts",
+            "desktop_edit_menu",
             "desktop_notify",
             "desktop_restart_service",
             "notice_ready",

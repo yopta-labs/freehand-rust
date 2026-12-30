@@ -7175,6 +7175,20 @@ log.addEventListener("scroll", followScroll);
 log.addEventListener("scroll", scheduleWindow, { passive: true });
 new ResizeObserver(scheduleWindow).observe(log);
 initPanelResize();
+// The native menu acts on the focused webview. No selected text or clipboard contents cross the bridge.
+if (desktop?.editMenu) document.addEventListener("contextmenu", (event) => {
+  const target = event.target;
+  if (event.defaultPrevented || target.closest("input[type=password], .terminal-screen, a, img")) return;
+  const field = target.closest('textarea, input:not([type]), input:is([type=text],[type=search],[type=url],[type=tel])');
+  const editable = field ? !field.disabled && !field.readOnly : target.isContentEditable;
+  const selection = getSelection();
+  const selected = field ? field.selectionStart !== field.selectionEnd
+    : !selection.isCollapsed && selection.containsNode(target, true);
+  if (!editable && !selected) return;
+  event.preventDefault();
+  if (field && field !== document.activeElement) field.focus({ preventScroll: true });
+  desktop.editMenu(editable, selected).catch(err => toast(err.message || String(err)));
+});
 conversationTimeline(log, () => { view.stuck = false; syncLatest(); }, loadThrough);
 for (const node of [log, $("drawer-body")]) node.addEventListener("click", (event) => {
   const button = event.target.closest("[data-copy], [data-wrap], [data-md-view]");
