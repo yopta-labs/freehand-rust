@@ -2946,7 +2946,7 @@ function setState(state) {
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
   const busy = atWork(state);
   if (!$("title").isContentEditable) {                // being renamed: what the person types stays
-    $("title").textContent = state?.title || (document.documentElement.lang === "zh-CN" ? "新建会话" : "New conversation");
+    $("title").textContent = state?.title || window.freehandI18n?.translate("New conversation") || "New conversation";
   }
   $("title").classList.toggle("archived", Boolean(state && state.archived));
   drawTitle();
@@ -6605,7 +6605,11 @@ function voiceSettings(pane) {
   device.disabled = true;
   voiceBridge("devices", 0).then(devices => {
     if (!device.isConnected) return;
-    for (const {id, name} of devices) device.add(new Option(name || id, id));
+    for (const {id, name} of devices) {
+      const option = new Option(name || id, id);
+      option.translate = false;
+      device.add(option);
+    }
   }).catch(err => toast(String(err))).finally(() => {
     if (!device.isConnected) return;
     if (prefs.deviceId && ![...device.options].some(opt => opt.value === prefs.deviceId)) {

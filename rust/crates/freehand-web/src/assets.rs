@@ -24,6 +24,31 @@ pub fn render_index_html(web_theme: Option<&str>) -> String {
 }
 
 pub fn lookup_static_asset(name: &str) -> Option<StaticAsset> {
+    // Embed language packs but send only the one requested. No filesystem paths from URLs.
+    let locale: Option<&'static [u8]> = match name {
+        "locale-de.js" => Some(include_bytes!("../../../../web/locale-de.js")),
+        "locale-es.js" => Some(include_bytes!("../../../../web/locale-es.js")),
+        "locale-fr.js" => Some(include_bytes!("../../../../web/locale-fr.js")),
+        "locale-id.js" => Some(include_bytes!("../../../../web/locale-id.js")),
+        "locale-it.js" => Some(include_bytes!("../../../../web/locale-it.js")),
+        "locale-ja.js" => Some(include_bytes!("../../../../web/locale-ja.js")),
+        "locale-ko.js" => Some(include_bytes!("../../../../web/locale-ko.js")),
+        "locale-pl.js" => Some(include_bytes!("../../../../web/locale-pl.js")),
+        "locale-pt-BR.js" => Some(include_bytes!("../../../../web/locale-pt-BR.js")),
+        "locale-ru.js" => Some(include_bytes!("../../../../web/locale-ru.js")),
+        "locale-tr.js" => Some(include_bytes!("../../../../web/locale-tr.js")),
+        "locale-uk.js" => Some(include_bytes!("../../../../web/locale-uk.js")),
+        "locale-vi.js" => Some(include_bytes!("../../../../web/locale-vi.js")),
+        "locale-zh.js" => Some(include_bytes!("../../../../web/locale-zh.js")),
+        "locale-zh-TW.js" => Some(include_bytes!("../../../../web/locale-zh-TW.js")),
+        _ => None,
+    };
+    if let Some(bytes) = locale {
+        return Some(StaticAsset {
+            content_type: "text/javascript; charset=utf-8",
+            bytes,
+        });
+    }
     let (ct, bytes): (&'static str, &'static [u8]) = match name {
         "app.css" => (
             "text/css; charset=utf-8",
