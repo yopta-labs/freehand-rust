@@ -308,6 +308,7 @@ impl SessionHandle {
             "service_tier",
             "image_max_bytes",
             "request_extra",
+            "stream_idle_timeout_ms",
         ] {
             if let Some(v) = eff_conn.get(k) {
                 if !v.is_null() {

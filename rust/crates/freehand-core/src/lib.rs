@@ -1848,7 +1848,7 @@ for raw in sys.stdin:
             json!({
                 "provider": "openai-chat", "api_base": "https://example.invalid/v1",
                 "model": "private-model", "api_key_env": "PROFILE_KEY",
-                "auth": "api_key", "request_extra": {"local":true}
+                "auth": "api_key", "request_extra": {"local":true}, "stream_idle_timeout_ms":45000
             })
             .to_string(),
         )
@@ -1867,11 +1867,16 @@ for raw in sys.stdin:
         let custom = create(Some("http://127.0.0.1:1234/v1"), None, None);
         assert!(custom.api_key_env.is_none());
         assert!(!custom.extra.contains_key("request_extra"));
+        assert!(!custom.extra.contains_key("stream_idle_timeout_ms"));
         assert_eq!(custom.provider, "openai-chat");
         assert_ne!(custom.model, "private-model");
         let same = create(Some("https://example.invalid/v1/"), None, None);
         assert_eq!(same.api_key_env.as_deref(), Some("PROFILE_KEY"));
         assert_eq!(same.model, "private-model");
+        assert_eq!(
+            crate::providers::stream_idle_timeout(&same).as_millis(),
+            45000
+        );
         let other = create(None, Some("anthropic"), Some("EXPLICIT_KEY"));
         assert_eq!(other.api_base, "https://api.anthropic.com");
         assert_eq!(other.api_key_env.as_deref(), Some("EXPLICIT_KEY"));
