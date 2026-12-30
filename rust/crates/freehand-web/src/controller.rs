@@ -2180,11 +2180,10 @@ impl ControllerHub {
         map.remove(sid);
     }
 
-    pub fn is_busy(&self, sid: &str) -> bool {
-        let map = self.controllers.lock().unwrap();
-        map.get(sid)
-            .map(|c| c.inner.lock().unwrap().busy)
-            .unwrap_or(false)
+    pub fn busy_since(&self, sid: &str) -> Option<f64> {
+        let controller = self.controllers.lock().unwrap().get(sid)?.clone();
+        let state = controller.inner.lock().unwrap();
+        state.busy.then_some(state.since)
     }
 
     pub fn any_busy(&self) -> bool {

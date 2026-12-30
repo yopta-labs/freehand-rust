@@ -2584,6 +2584,16 @@
       for (const option of language.options) if (option.value !== "system") option.translate = false;
       font.setAttribute("aria-label", "Font"); fontSize.setAttribute("aria-label", "Font size");
       language.setAttribute("aria-label", "Language");
+      const limit = (kind, title) => {
+        const values = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 30, 50, 100];
+        const picker = select(values.map(n => [String(n), String(n)]), String(sidebarLimit(kind)), (v) => {
+          change("limits", { ...prefs.limits, [kind]: Number(v) });
+          drawSessions();
+        });
+        picker.id = `sidebar-${kind}`;
+        picker.setAttribute("aria-label", title);
+        return card(title, "", picker);
+      };
       body.append(el("h3", "", tr("Appearance", "外观")),
         card(tr("Theme", "主题"), tr("System follows your computer's light or dark setting",
           "“系统”跟随电脑的浅色或深色设置"), seg([["system", tr("System", "系统"), "monitor"],
@@ -2601,7 +2611,9 @@
         card(tr("Font size", "字号"), "", fontSize),
         el("h3", "", tr("Language", "语言")),
         card(tr("Language", "语言"), tr("Of Freehand's own words; the model answers in yours", "界面语言；模型会用你的语言回答"),
-          language));
+          language),
+        el("h3", "", "Sidebar"), limit("projects", "Projects"), limit("sessions", "Sessions per project"),
+        limit("conversations", "Conversations"));
     },
     async shortcuts(body) {
       body.replaceChildren();
@@ -2743,6 +2755,7 @@
     else if (adding) modelsView.adding = adding;
   };
   window.freehandWorkbench = { chord, open, render, feedback, editor, resetModels, selected: () => selected,
+    sidebarLimit: kind => prefs.limits?.[kind],
     actions: () => sections.map((s) => ({
       label: label(s[0]), detail: settingsTab[s[0]] ? tr("Settings", "设置") : tr("Side panel", "侧边面板"),
       run: () => open(s[0]),

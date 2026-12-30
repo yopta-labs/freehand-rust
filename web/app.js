@@ -1198,7 +1198,14 @@ function setWorking(on) {
   tick();
 }
 
+function updateRowTime(node) {
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - Number(node.dataset.since)));
+  const time = [Math.floor(elapsed / 60) % 60, elapsed % 60].map(n => String(n).padStart(2, "0")).join(":");
+  node.textContent = elapsed >= 3600 ? `${Math.floor(elapsed / 3600)}:${time}` : time;
+}
+
 function tick() {
+  if (!document.hidden) $("sessions").querySelectorAll(".meta[data-since]").forEach(updateRowTime);
   const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
   const title = titles[titles.length - 1];
   if (title && title.dataset.label !== liveLabel()) {
@@ -2955,7 +2962,7 @@ function setState(state) {
   if (busy && state.since) view.turnStart = state.since * 1000;
   setWorking(busy);
   $("composer").classList.toggle("busy", busy);
-  $("crumb").textContent = state ? (state.project === null ? "No project" : baseName(state.project || state.cwd)) : "";
+  drawProjectLabel();
   $("crumb").title = state?.cwd || "";
   drawModel();
   $("more").disabled = !state;
@@ -3176,6 +3183,18 @@ function hint() {
 }
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
+function projectName(path) {
+  return view.overview?.projects.find(p => p.path === path)?.name || baseName(path);
+}
+
+function drawProjectLabel() {
+  const state = view.state;
+  $("crumb").translate = state?.project === null;
+  $("crumb").textContent = !state ? "" : state.project === null ? "No project" : projectName(state.project || state.cwd);
+  const chip = log.querySelector(".welcome .where b");
+  if (chip && view.cwd) chip.textContent = projectName(view.cwd);
+}
+
 async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   const req = (loadOverview.req = (loadOverview.req || 0) + 1);
   const where = cwd === undefined ? view.cwd : cwd;
@@ -3191,7 +3210,7 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
     // A changed overview (for example, a turn from a second window) invalidates the open list, not every tick.
     const { kind, group } = view.sidebar;
     const summary = (o) => kind === "projects"
-      ? [o.projects_total, o.projects.map((p) => [p.path, p.count, p.archived, p.missing])]
+      ? [o.projects_total, o.projects.map((p) => [p.path, p.name, p.count, p.archived, p.missing])]
       : sessionGroups(o).find((p) => p.path === group.path);
     refreshSidebar = JSON.stringify(summary(view.overview)) !== JSON.stringify(summary(data));
   }
@@ -3204,6 +3223,7 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   syncModels();
   const moved = view.cwd !== data.cwd;
   view.cwd = data.cwd;
+  drawProjectLabel();
   if (moved) queueMicrotask(() => dispatchEvent(new Event("freehand-state")));
   if (!view.models) prefetchModels();               // so the model picker opens with its list
   try { localStorage.setItem("freehand.cwd", data.cwd); } catch { /* not kept */ }
@@ -3245,6 +3265,10 @@ async function loadCommands(cwd = view.cwd) {
 }
 
 const RECENT = { conversations: 3, sessions: 6, projects: 4 };
+function sidebarLimit(kind) {
+  const limit = window.freehandWorkbench?.sidebarLimit(kind);
+  return Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : RECENT[kind];
+}
 
 // Which sessions the person has seen finished, kept in this browser: a session that ends while they are elsewhere
 // gets a green dot until they open it. One met for the first time counts as seen as it is.
@@ -3323,8 +3347,13 @@ function sessionRow(s, meta) {
     pin.setAttribute("role", "img");
     name.prepend(pin);
   }
-  // the dot already says a conversation is working: the row keeps its time rather than repeating it in words
-  row.append(name, el("span", "meta", s.archived ? `archived · ${meta}` : meta), more);
+  const info = el("span", "meta", s.archived ? `archived · ${meta}` : meta);
+  if (s.busy && s.since) {
+    info.dataset.since = s.since;
+    info.title = "Working";
+    updateRowTime(info);
+  }
+  row.append(name, info, more);
   const open = async () => {
     $("app").classList.remove("nav");
     drawSideButtons();
@@ -3373,6 +3402,27 @@ function drawConversationDot() {
   if (view.sectionsFolded.has("conversations")) addFoldedDot(label, view.overview?.no_project?.sessions || []);
 }
 
+const renameProject = guard(async (p) => {
+  const name = await openDialog((box, done) => {
+    const form = el("form"), input = el("input");
+    input.value = p.name;
+    input.maxLength = 100;
+    input.placeholder = "Use folder name";
+    input.setAttribute("aria-label", "Project name");
+    const actions = el("div", "row"), cancel = el("button", "btn", "Cancel");
+    cancel.type = "button";
+    cancel.onclick = () => done(null);
+    actions.append(cancel, el("button", "btn ink", "Save"));
+    form.append(el("h2", "", "Project name"), el("p", "raw", short(p.path)), input, actions);
+    form.onsubmit = (event) => { event.preventDefault(); done(input.value.trim()); };
+    box.append(form);
+    setTimeout(() => input.select());
+  });
+  if (name === null || name === p.name) return;
+  await api("/api/projects", { path: p.path, name });
+  await loadOverview();
+});
+
 function projectHead(p, open, browse = false) {
   const head = el("div", "proj-head");
   head.setAttribute("role", "button");
@@ -3389,7 +3439,8 @@ function projectHead(p, open, browse = false) {
     tools.append(button);
   };
   tool("more", "Project menu", (button) => popMenu(button, [
-    ...(p.missing ? [] : [["New conversation here", () => openFolder(p.path)]]),
+    ...(p.missing ? [] : [["New conversation here", () => openFolder(p.path)],
+      ["Rename…", () => renameProject(p), "", "F2"]]),
     ["Copy its path", () => copy(p.path, "path copied")],
     ...(p.archived ? [[`Archived sessions (${p.archived})…`, () => showArchived(p)]] : []),
     "-", ["Remove from the sidebar", () => removeProject(p)],
@@ -3418,6 +3469,7 @@ function projectHead(p, open, browse = false) {
     tools.querySelector("button").click();
   });
   head.addEventListener("keydown", (event) => {
+    if (event.key === "F2" && !p.missing) { event.preventDefault(); renameProject(p); }
     if ((event.key === "Enter" || event.key === " ") && event.target === head) { event.preventDefault(); fold(); }
   });
   return head;
@@ -3433,7 +3485,7 @@ function recent(items, limit, selected) {
 
 function appendSessions(box, group) {
   const kind = group.path === null ? "conversations" : "sessions";
-  const rows = recent(orderSessions(group.sessions), RECENT[kind], (s) => s.id === view.session);
+  const rows = recent(orderSessions(group.sessions), sidebarLimit(kind), (s) => s.id === view.session);
   for (const s of rows) box.append(sessionRow(s, when(s.updated)));
   if (!rows.length) box.append(el("div", "none", group.archived ? `Only archived ${kind}` : `No ${kind} yet`));
   if (group.count > rows.length) box.append(viewAll(kind, group));
@@ -3583,7 +3635,7 @@ function drawSessionLists() {
   const projects = view.overview?.projects || [];
   if (q) {                                            // search spans both lists, including their archived sessions
     const found = view.found && view.found.q === q ? view.found : null;
-    const named = found ? found.projects : projects.filter((p) => p.name.toLowerCase().includes(q) && !p.missing);
+    const named = projects.filter((p) => !p.missing && p.name.toLowerCase().includes(q));
     for (const p of named) {
       const row = el("div", "row project");
       row.setAttribute("role", "button");
@@ -3609,7 +3661,7 @@ function drawSessionLists() {
   for (const s of orderSessions(pinned)) pinnedList.append(sessionRow(s, s.project));
   if (!none) appendSessions(conversations, loose);
   drawConversationDot();
-  const shown = recent(projects, RECENT.projects, (p) => p.path === view.cwd);
+  const shown = recent(projects, sidebarLimit("projects"), (p) => p.path === view.cwd);
   for (const p of shown) {
     const open = !view.folded.has(p.path);
     const box = el("section", "proj" + (open ? " open" : "") + (p.path === view.cwd ? " here" : ""));
@@ -3834,7 +3886,7 @@ function welcome(still = false) {
     where.title = view.cwd === null ? "Each conversation has its own local folder" : short(view.cwd);
     // no project is just a conversation, not a place to "work in"
     if (view.cwd === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
-    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "", baseName(view.cwd)), icon("chev"));
+    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "raw", projectName(view.cwd)), icon("chev"));
     where.addEventListener("click", () => pickProject(where));
     box.append(where);
   }

@@ -364,8 +364,7 @@ async fn handle_state(
     }
 
     for s in &all_sessions {
-        let busy = st.hub.is_busy(&s.id);
-        let row = session_to_row(s, busy);
+        let row = session_to_row(s, st.hub.busy_since(&s.id), &user_cfg);
         if s.record.pinned && !s.record.archived {
             pinned.push(row.clone());
         }
@@ -398,10 +397,7 @@ async fn handle_state(
 
     for (path_str, (rows, arch_cnt)) in &by_project {
         let p = Path::new(path_str);
-        let name = p
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| path_str.clone());
+        let name = project_label(&user_cfg, path_str);
         if active_proj_path.as_ref().map(|ap| ap == p).unwrap_or(false) {
             current_sessions = rows.clone();
         }
@@ -578,8 +574,8 @@ async fn handle_sidebar(
         .max(1);
     let limit = pages * 60;
 
+    let user_cfg = UserConfig::load();
     if kind == Some("projects") {
-        let user_cfg = UserConfig::load();
         let mut by_proj: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for p in user_cfg.projects.keys() {
             by_proj.entry(p.clone()).or_insert((0, 0));
@@ -598,10 +594,7 @@ async fn handle_sidebar(
             .into_iter()
             .map(|(path_str, (cnt, arch))| {
                 let p = Path::new(&path_str);
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path_str.clone());
+                let name = project_label(&user_cfg, &path_str);
                 json!({
                     "name": name,
                     "path": path_str,
@@ -650,10 +643,7 @@ async fn handle_sidebar(
                 None => true,
             }
         })
-        .map(|s| {
-            let busy = st.hub.is_busy(&s.id);
-            session_to_row(&s, busy)
-        })
+        .map(|s| session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg))
         .collect();
 
     let total = all_rows.len();
@@ -692,6 +682,7 @@ async fn handle_archived(
     }
     let no_proj = q.get("no_project").map(|v| v == "1").unwrap_or(false);
     let target_path = q.get("path").cloned();
+    let user_cfg = UserConfig::load();
     let hits: Vec<Value> = list_all_sessions()
         .into_iter()
         .filter(|s| {
@@ -704,7 +695,7 @@ async fn handle_archived(
                     true
                 }
         })
-        .map(|s| session_to_row(&s, false))
+        .map(|s| session_to_row(&s, None, &user_cfg))
         .collect();
     json_ok(json!({ "hits": hits }))
 }
@@ -889,12 +880,13 @@ async fn handle_search(
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
     let mut hits = Vec::new();
+    let user_cfg = UserConfig::load();
     if !term.is_empty() {
         for s in list_all_sessions() {
             if hits.len() >= 40 {
                 break;
             }
-            let mut row = session_to_row(&s, st.hub.is_busy(&s.id));
+            let mut row = session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg);
             let proj_str = row
                 .get("project")
                 .and_then(|p| p.as_str())
@@ -1793,12 +1785,13 @@ async fn handle_workbench_get(
             Err(err) => workbench_err_response(err),
         },
         "usage" | "tasks" => {
+            let user_cfg = UserConfig::load();
             let auth = AuthStore::load();
             let items: Vec<Value> = list_all_sessions()
                 .into_iter()
                 .map(|s| {
-                    let busy = st.hub.is_busy(&s.id);
-                    let mut row = session_to_row(&s, busy);
+                    let since = st.hub.busy_since(&s.id);
+                    let mut row = session_to_row(&s, since, &user_cfg);
                     row["cost"] = json!(s.meta.cost_usd);
                     row["cost_known"] = json!(s.meta.cost_known);
                     row["model"] = json!(s.config.model);
@@ -1808,7 +1801,7 @@ async fn handle_workbench_get(
                     row["service"] = json!(service);
                     row["input"] = json!(s.meta.input_tokens);
                     row["output"] = json!(s.meta.output_tokens);
-                    row["status"] = json!(if busy { "running" } else { "idle" });
+                    row["status"] = json!(if since.is_some() { "running" } else { "idle" });
                     row["seen"] = json!(s.updated_ts());
                     row["summary"] = json!(s.record.title);
                     row
@@ -2364,6 +2357,38 @@ async fn handle_projects(
         Ok(cfg) => cfg,
         Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
     };
+    // A display name is not a trust decision or a change to the working directory.
+    if remove || body.get("name").is_some() {
+        let name = if remove {
+            Some("")
+        } else {
+            body["name"].as_str().map(str::trim)
+        };
+        let Some(name) =
+            name.filter(|s| s.chars().count() <= 100 && !s.chars().any(char::is_control))
+        else {
+            return api_error(StatusCode::BAD_REQUEST, "bad_name", "Invalid project name.");
+        };
+        let names = cfg
+            .extra
+            .entry("project_names".to_owned())
+            .or_insert_with(|| json!({}));
+        let Some(names) = names.as_object_mut() else {
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "Invalid project_names configuration.",
+            );
+        };
+        if name.is_empty() || canon.file_name().and_then(|v| v.to_str()) == Some(name) {
+            names.remove(&key);
+        } else {
+            names.insert(key.clone(), json!(name));
+        }
+        if names.is_empty() {
+            cfg.extra.remove("project_names");
+        }
+    }
     if remove {
         cfg.projects.remove(&key);
     } else {
@@ -3921,14 +3946,23 @@ fn json_ok(val: Value) -> Response {
     resp
 }
 
-fn session_to_row(s: &SessionHandle, busy: bool) -> Value {
-    let proj_name = match &s.record.project {
-        Some(p) => Path::new(p)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| p.clone()),
-        None => "No project".into(),
-    };
+fn project_label<'a>(cfg: &'a UserConfig, path: &'a str) -> &'a str {
+    cfg.extra
+        .get("project_names")
+        .and_then(|names| names.get(path))
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| Path::new(path).file_name()?.to_str())
+        .unwrap_or(path)
+}
+
+fn session_to_row(s: &SessionHandle, since: Option<f64>, cfg: &UserConfig) -> Value {
+    let proj_name = s
+        .record
+        .project
+        .as_deref()
+        .map(|p| project_label(cfg, p))
+        .unwrap_or("No project");
     let branch = s
         .record
         .cwd
@@ -3944,7 +3978,8 @@ fn session_to_row(s: &SessionHandle, busy: bool) -> Value {
         "project": proj_name,
         "branch": branch,
         "calls": s.meta.turn,
-        "busy": busy,
+        "busy": since.is_some(),
+        "since": since,
         "pinned": s.record.pinned,
         "archived": s.record.archived,
     })

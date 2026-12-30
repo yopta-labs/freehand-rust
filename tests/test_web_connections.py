@@ -50,6 +50,11 @@ def test_change_connection_during_turn_only_redirects_new_queued_tasks(page):
             page.eval("setInput('initial request'); void send()")
             assert started.wait(10)
             page.wait_for('view.state.busy && !view.sending')
+            page.eval('loadOverview()')
+            clock = '.proj .row.busy .meta[data-since]'
+            page.wait_for(f'document.querySelector("{clock}")?.dataset.since > 0')
+            start = page.tab.locator(clock).first.text_content()
+            page.wait_for(f'document.querySelector("{clock}").textContent !== {json.dumps(start)}')
             page.eval("setInput('before switch'); send('queue')")
             page.tab.click('#model')
             page.tab.click('.picker-switch', timeout=4000)

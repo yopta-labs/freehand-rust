@@ -1233,6 +1233,7 @@ export default {
   "Side by side": "Рядом",
   "Side panel": "Боковая панель",
   "Side-by-side diff": "Сравнение в двух столбцах",
+  "Sessions per project": "Сессий в каждом проекте",
   "Sidebar": "Боковая панель",
   "Sign in": "Войти",
   "Sign in below": "Войдите в аккаунт ниже",
