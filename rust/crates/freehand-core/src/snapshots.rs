@@ -5,10 +5,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB
+mod capture;
+#[cfg(test)]
+mod tests;
+pub use capture::disk_free_bytes;
+use capture::project_git;
+
+const MIB: u64 = 1024 * 1024;
+const MAX_TURN_BYTES: u64 = 100 * MIB;
+const MIN_FREE_BYTES: u64 = 512 * MIB;
 const ALWAYS_LEFT_OUT: &[&str] = &[
     "node_modules/",
     ".venv/",
@@ -35,6 +44,8 @@ pub struct SnapshotEntry {
     pub end_time: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,15 +215,10 @@ impl SnapshotManager {
     }
 
     fn git_cmd(&self, shadow: &Path) -> Command {
-        let mut cmd = Command::new("git");
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("GIT_") {
-                cmd.env_remove(k);
-            }
-        }
+        let mut cmd = project_git(&self.workdir);
         cmd.args([
             "-c",
-            "core.fsmonitor=false",
+            "gc.auto=0",
             "-c",
             "core.quotePath=false",
             "-c",
@@ -243,44 +249,7 @@ impl SnapshotManager {
         Ok(out.stdout)
     }
 
-    fn exclude_oversized_untracked(&self, shadow: &Path) -> Result<()> {
-        let out = self.run_git(
-            shadow,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?;
-        let exclude_path = shadow.join("info").join("exclude");
-        let mut existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-        let mut changed = false;
-
-        for raw_rel in out.split(|b| *b == 0) {
-            if raw_rel.is_empty() {
-                continue;
-            }
-            let rel = String::from_utf8_lossy(raw_rel);
-            let full = self.workdir.join(rel.as_ref());
-            if let Ok(meta) = fs::symlink_metadata(&full) {
-                if meta.is_file() && meta.len() > MAX_FILE_BYTES {
-                    let rule = format!("/{rel}");
-                    if !existing.lines().any(|l| l == rule) {
-                        if !existing.ends_with('\n') {
-                            existing.push('\n');
-                        }
-                        existing.push_str(&rule);
-                        existing.push('\n');
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if changed {
-            fs::write(&exclude_path, existing)?;
-        }
-        Ok(())
-    }
-
-    fn stage_and_commit(&self, shadow: &Path, msg: &str) -> Result<String> {
-        self.exclude_oversized_untracked(shadow)?;
-        self.run_git(shadow, &["add", "-A", "--", "."])?;
+    fn commit_snapshot(&self, shadow: &Path, msg: &str) -> Result<String> {
         self.run_git(
             shadow,
             &["commit", "-q", "--allow-empty", "--no-verify", "-m", msg],
@@ -297,29 +266,12 @@ impl SnapshotManager {
         let mut entries = self.try_entries()?;
         let shadow = self.ensure_repo()?;
         let short_label: String = label.chars().take(200).collect();
-        let commit = self.stage_and_commit(&shadow, &format!("before: {short_label}"))?;
-        // Preserve only names. A later .gitignore edit must not turn a pre-existing file into
-        // a creation attributed to the agent. Collapse ignored trees such as target/ and node_modules/.
-        let excluded = self.run_git(
-            &shadow,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-                "-z",
-            ],
-        )?;
-        let ignored = excluded
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).into_owned())
-            .collect();
+        let before = self.capture(&shadow, &format!("before: {short_label}"), MAX_TURN_BYTES)?;
         let now = now_f64();
         let entry = SnapshotEntry {
-            ignored,
-            commit,
+            ignored: before.ignored,
+            commit: before.commit,
+            bytes: before.bytes,
             label: short_label,
             time: now,
             owner: self.session_id.clone(),
@@ -341,10 +293,27 @@ impl SnapshotManager {
         let Some(last) = entries.last_mut() else {
             return Ok(None);
         };
-        if last.end.is_some() {
+        if last.end.is_some() || last.end_time.is_some() {
             bail!("The checkpoint is already closed.");
         }
-        let end_sha = self.stage_and_commit(&shadow, "after turn")?;
+        let after = match self.capture(
+            &shadow,
+            "after turn",
+            MAX_TURN_BYTES.saturating_sub(last.bytes),
+        ) {
+            Ok(after) => after,
+            Err(err) => {
+                // Keep a gap: force must never span an unmeasured turn, but this turn is no longer active.
+                last.end_time = Some(now_f64());
+                self.save_entries(&entries)?;
+                return Err(err);
+            }
+        };
+        let end_sha = after.commit;
+        last.bytes += after.bytes;
+        last.ignored.extend(after.ignored);
+        last.ignored.sort_unstable();
+        last.ignored.dedup();
         let start_sha = last.commit.clone();
         last.end = Some(end_sha.clone());
         last.end_time = Some(now_f64());
@@ -368,14 +337,33 @@ impl SnapshotManager {
             return Ok(DiffReport::default());
         };
         let from = from_commit.unwrap_or(&last.commit);
-        let to_owned: Option<String> = match to_commit {
-            Some(t) => Some(t.to_string()),
-            None => last.end.clone(),
+        let Some(to) = to_commit.or(last.end.as_deref()) else {
+            return Ok(DiffReport::default());
         };
-
-        let changes = self.changed_paths(shadow, from, to_owned.as_deref())?;
+        let Some(first) = entries.iter().position(|e| e.commit == from) else {
+            return Ok(DiffReport::default());
+        };
+        let Some(end) = entries[first..]
+            .iter()
+            .position(|e| e.end.as_deref() == Some(to))
+        else {
+            return Ok(DiffReport::default());
+        };
+        let span = &entries[first..=first + end];
+        if span.iter().any(|e| e.end.is_none()) {
+            return Ok(DiffReport::default());
+        }
+        let mut changes = self.changed_paths(shadow, from, Some(to))?;
+        let mut excluded = Vec::new();
+        changes.retain(|(_, rel)| {
+            if span.iter().any(|e| omitted(&e.ignored, rel)) {
+                excluded.push(format!(":(exclude,literal){rel}"));
+                return false;
+            }
+            true
+        });
         let mut args = vec!["diff", "-z", "--numstat", "--no-renames", from];
-        args.extend(to_owned.as_deref());
+        args.push(to);
         args.push("--");
         let raw = self.run_git(shadow, &args)?;
         let mut stats = BTreeMap::new();
@@ -408,25 +396,38 @@ impl SnapshotManager {
             })
             .collect();
 
-        let mut patch_args = vec!["diff", from];
-        if let Some(ref t) = to_owned {
-            patch_args.push(t);
-        }
-        patch_args.push("--");
-        let mut patch = String::from_utf8_lossy(&self.run_git(shadow, &patch_args)?).to_string();
-        let mut cut = false;
-        if patch.len() > 200_000 {
-            patch.truncate(patch.floor_char_boundary(200_000));
-            cut = true;
+        // A text patch can be much larger than the files. Bound memory before decoding UTF-8.
+        const LIMIT: usize = 200_000;
+        let mut git = self
+            .git_cmd(shadow)
+            .args(["diff", "--no-renames", from, to, "--"])
+            .args(excluded)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let mut buf = Vec::new();
+        let read = git
+            .stdout
+            .take()
+            .unwrap()
+            .take(LIMIT as u64 + 1)
+            .read_to_end(&mut buf);
+        let status = git.wait()?;
+        read?;
+        anyhow::ensure!(status.success() || buf.len() > LIMIT, "git diff failed");
+        let mut patch = String::from_utf8_lossy(&buf).into_owned();
+        let cut = patch.len() > LIMIT;
+        if cut {
+            patch.truncate(patch.floor_char_boundary(LIMIT));
         }
 
         Ok(DiffReport {
             commit: Some(from.to_string()),
-            to: to_owned,
+            to: Some(to.to_owned()),
             files,
             patch,
             cut,
-            label: last.label.clone(),
+            label: span[0].label.clone(),
         })
     }
 
@@ -471,7 +472,7 @@ impl SnapshotManager {
             .split_once('\t')
             .context("missing tree entry")?;
         if !entry.contains(" blob ") {
-            bail!("Refusing to replace a directory or nested repository: {rel}");
+            bail!("Refusing to replace a directory or nested Git repository: {rel}");
         }
         Ok(Some(entry.to_string()))
     }
@@ -692,7 +693,10 @@ impl SnapshotManager {
         }
 
         if !conflicts.is_empty() {
-            backup.restored_commit = Some(self.stage_and_commit(&shadow, "after forced restore")?);
+            backup.restored_commit = Some(
+                self.capture(&shadow, "after forced restore", MAX_TURN_BYTES)?
+                    .commit,
+            );
             write_atomic_0600(&backup_path, &serde_json::to_vec_pretty(&backup)?)?;
         }
         if selected.is_none() {
@@ -740,13 +744,19 @@ impl SnapshotManager {
         let backup: OverwrittenBackup =
             serde_json::from_str(&raw).context("corrupt overwritten backup metadata")?;
 
-        let now = self.stage_and_commit(&shadow, "before put back")?;
+        let after = backup
+            .restored_commit
+            .as_deref()
+            .context("Incomplete restore. Review your files before restoring.")?;
+        let current = self.capture(&shadow, "before put back", MAX_TURN_BYTES)?;
+        let now = current.commit;
         for rel in &backup.paths {
             validate_safe_rel_path(&self.workdir, rel)?;
-            if let Some(after) = &backup.restored_commit {
-                if self.tree_entry(&shadow, after, rel)? != self.tree_entry(&shadow, &now, rel)? {
-                    bail!("File changed after the rewind: {rel}. Nothing was restored.");
-                }
+            if omitted(&current.ignored, rel) {
+                bail!("Cannot put back an excluded file: {rel}. Nothing was restored.");
+            }
+            if self.tree_entry(&shadow, after, rel)? != self.tree_entry(&shadow, &now, rel)? {
+                bail!("File changed after the rewind: {rel}. Nothing was restored.");
             }
         }
         let mut actions = Vec::new();
@@ -860,7 +870,7 @@ impl SnapshotManager {
             bail!("Missing turn end. Review the diff and restore individual changes in Git.");
         }
         self.check_for_overlap(slice)?;
-        let now_commit = self.stage_and_commit(shadow, "before safe restore")?;
+
         let mut owned_paths = std::collections::BTreeSet::new();
         for entry in slice {
             for (_, rel) in self.changed_paths(shadow, &entry.commit, entry.end.as_deref())? {
@@ -871,18 +881,17 @@ impl SnapshotManager {
             }
         }
 
+        let current = self.capture(shadow, "before safe restore", MAX_TURN_BYTES)?;
+        let now_commit = current.commit;
         let first_commit = &slice[0].commit;
         let mut steps = Vec::new();
 
         for path in owned_paths {
             // Even a forced multi-turn conflict falls back to the earliest snapshot. An
             // ignored path there has no recoverable baseline: absence does not mean deletion.
-            if slice.iter().any(|entry| {
-                entry
-                    .ignored
-                    .iter()
-                    .any(|name| name == &path || (name.ends_with('/') && path.starts_with(name)))
-            }) {
+            if omitted(&current.ignored, &path)
+                || slice.iter().any(|entry| omitted(&entry.ignored, &path))
+            {
                 continue;
             }
             let now_oid = self.tree_entry(shadow, &now_commit, &path)?;
@@ -1089,7 +1098,7 @@ pub fn store_for_workdir(canon_workdir: &Path) -> PathBuf {
 }
 
 fn project_git_common_dir(workdir: &Path) -> Result<PathBuf> {
-    let out = Command::new("git")
+    let out = project_git(workdir)
         .args(["rev-parse", "--git-common-dir"])
         .current_dir(workdir)
         .output()?;
@@ -1103,6 +1112,12 @@ fn project_git_common_dir(workdir: &Path) -> Result<PathBuf> {
     } else {
         Ok(workdir.join(p))
     }
+}
+
+fn omitted(names: &[String], rel: &str) -> bool {
+    names
+        .iter()
+        .any(|name| name == rel || (name.ends_with('/') && rel.starts_with(name)))
 }
 
 fn validate_safe_rel_path(workdir: &Path, rel: &str) -> Result<()> {
@@ -1130,10 +1145,18 @@ fn validate_safe_rel_path(workdir: &Path, rel: &str) -> Result<()> {
             Ok(meta) if current != full && !meta.is_dir() => {
                 bail!("refusing restore through a non-directory: {rel}")
             }
-            Ok(meta)
-                if meta.is_dir() && (current == full || current.join(".git").try_exists()?) =>
-            {
-                bail!("refusing to replace a directory or nested repository: {rel}")
+            Ok(meta) if meta.is_dir() => {
+                match fs::symlink_metadata(current.join(".git")) {
+                    Ok(_) => bail!(
+                        "Cannot restore files: nested Git repository at {}.",
+                        current.display()
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                if current == full {
+                    bail!("Refusing to replace a directory: {rel}");
+                }
             }
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
             _ => {}

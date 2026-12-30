@@ -101,7 +101,7 @@ mod tests {
         String::from_utf8_lossy(&buf).to_string()
     }
 
-    fn env_lock() -> &'static AsyncMutex<()> {
+    pub(crate) fn env_lock() -> &'static AsyncMutex<()> {
         static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| AsyncMutex::new(()))
     }

@@ -1,0 +1,278 @@
+use super::*;
+use crate::tests::env_lock;
+
+fn fixture() -> Result<(tempfile::TempDir, SnapshotManager)> {
+    let tmp = tempfile::tempdir()?;
+    let root = fs::canonicalize(tmp.path())?;
+    std::env::set_var("FREEHAND_HOME", root.join("home"));
+    let work = root.join("project");
+    fs::create_dir(&work)?;
+    let snaps = session(&work, "first")?;
+    Ok((tmp, snaps))
+}
+
+fn session(work: &Path, id: &str) -> Result<SnapshotManager> {
+    let session = freehand_home().join("sessions").join(id);
+    fs::create_dir_all(&session)?;
+    fs::write(
+        session.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({"workdir":work}))?,
+    )?;
+    Ok(SnapshotManager::new(work, &session, id))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = project_git(dir)
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@localhost",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn sized(path: &Path, bytes: u64) -> Result<()> {
+    fs::File::create(path)?.set_len(bytes)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_files_reconsider_legacy_exclusions_and_ignore_partial_downloads() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let shadow = s.ensure_repo()?;
+    let exclude = shadow.join("info/exclude");
+    fs::write(
+        &exclude,
+        format!(
+            "# local\n{}/data\n/private\n",
+            fs::read_to_string(&exclude)?
+        ),
+    )?;
+    fs::write(s.workdir.join(".gitignore"), "private\n")?;
+    for name in ["private", "one.part", "two.CRDownload", "three.download"] {
+        fs::write(s.workdir.join(name), "partial")?;
+    }
+    sized(&s.workdir.join("data"), 10 * MIB)?;
+    sized(&s.workdir.join("large"), 10 * MIB + 1)?;
+    let before = s.checkpoint("initial")?.unwrap();
+    assert!(fs::read_to_string(exclude)?.starts_with("# local\n"));
+    let paths = s.run_git(&shadow, &["ls-tree", "--name-only", &before.commit])?;
+    assert_eq!(paths, b".gitignore\ndata\n");
+    fs::write(s.workdir.join("data"), "changed")?;
+    fs::write(s.workdir.join("large"), "small again")?;
+    s.finish_checkpoint()?;
+    assert_eq!(s.diff_commits(None, None)?.files.len(), 1);
+    s.undo(true)?;
+    assert_eq!(fs::metadata(s.workdir.join("data"))?.len(), 10 * MIB);
+    assert_eq!(fs::read_to_string(s.workdir.join("large"))?, "small again");
+    Ok(())
+}
+
+#[tokio::test]
+async fn growth_is_not_deletion_or_permission_to_overwrite_a_file() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    for name in ["during", "later", "note"] {
+        fs::write(s.workdir.join(name), "original")?;
+    }
+    s.checkpoint("grow")?;
+    sized(&s.workdir.join("during"), 10 * MIB + 1)?;
+    for name in ["later", "note"] {
+        fs::write(s.workdir.join(name), "edited")?;
+    }
+    let (_, end) = s.finish_checkpoint()?.unwrap();
+    let diff = s.diff_commits(None, None)?;
+    assert_eq!(diff.files.len(), 2);
+    assert!(!diff.patch.contains("during"));
+    assert!(s
+        .read_blob(s.shadow_git.as_ref().unwrap(), &end, "during")
+        .is_none());
+    sized(&s.workdir.join("later"), 10 * MIB + 2)?;
+    assert!(s
+        .revert_specific_files(&["later".into(), "during".into()])?
+        .files
+        .is_empty());
+    assert_eq!(s.undo(true)?.files.len(), 1);
+    assert_eq!(fs::read_to_string(s.workdir.join("note"))?, "original");
+    for name in ["during", "later"] {
+        assert!(fs::metadata(s.workdir.join(name))?.len() > 10 * MIB);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn budget_shared_across_boundaries_and_partial_checkpoints_cannot_restore() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    for i in 0..10 {
+        sized(&s.workdir.join(format!("data{i}")), 10 * MIB)?;
+    }
+    let file = s.workdir.join("note");
+    fs::write(&file, "too much")?;
+    assert!(s
+        .checkpoint("over")
+        .unwrap_err()
+        .to_string()
+        .contains("budget"));
+    assert!(s.load_entries().is_empty());
+    fs::remove_file(&file)?;
+    let before = s.checkpoint("at limit")?.unwrap();
+    assert_eq!(before.bytes, MAX_TURN_BYTES);
+    fs::write(&file, "edit")?;
+    assert!(s
+        .finish_checkpoint()
+        .unwrap_err()
+        .to_string()
+        .contains("budget"));
+    assert!(s.undo(true).is_err());
+    assert_eq!(fs::read_to_string(&file)?, "edit");
+    assert_eq!(s.checkpoint("retry")?.unwrap().bytes, 4);
+    s.finish_checkpoint()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn borrowed_baseline_respects_scope_ignores_and_leaves_project_index_unchanged() -> Result<()>
+{
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let dir = s.workdir.join("sub");
+    fs::create_dir(&dir)?;
+    git(&s.workdir, &["init", "-q"])?;
+    fs::write(s.workdir.join("outside"), "not here")?;
+    for name in ["kept", "changed", "ignored", "file.download"] {
+        fs::write(dir.join(name), "original")?;
+    }
+    sized(&dir.join("huge"), 11 * MIB)?;
+    git(&s.workdir, &["add", "."])?;
+    git(&s.workdir, &["commit", "-qm", "base"])?;
+    let index = s.workdir.join(".git/index");
+    let previous = fs::read(&index)?;
+    let sub = session(&dir, "subfolder")?;
+    fs::write(dir.join(".gitignore"), "ignored\n")?;
+    fs::write(dir.join("changed"), "new")?;
+    let before = sub.checkpoint("initial")?.unwrap();
+    assert_eq!(before.bytes, 11);
+    let paths = sub.run_git(
+        sub.shadow_git.as_ref().unwrap(),
+        &["ls-tree", "--name-only", &before.commit],
+    )?;
+    assert_eq!(paths, b".gitignore\nchanged\nkept\n");
+    assert_eq!(fs::read(index)?, previous);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_repositories_block_the_entire_plan_but_not_unrelated_selected_files() -> Result<()>
+{
+    let _guard = env_lock().lock().await;
+    for gitfile in [false, true] {
+        let (tmp, s) = fixture()?;
+        let inner = s.workdir.join("inner");
+        fs::create_dir(&inner)?;
+        if gitfile {
+            git(
+                &inner,
+                &[
+                    "init",
+                    "-q",
+                    "--separate-git-dir",
+                    tmp.path().join("external").to_str().unwrap(),
+                ],
+            )?;
+        } else {
+            git(&inner, &["init", "-q"])?;
+        }
+        git(&inner, &["commit", "--allow-empty", "-qm", "initial"])?;
+        let note = s.workdir.join("a");
+        fs::write(&note, "before")?;
+        let before = s.checkpoint("edit both")?.unwrap();
+        fs::write(&note, "after")?;
+        git(&inner, &["commit", "--allow-empty", "-qm", "local"])?;
+        fs::write(inner.join("draft"), "unsaved")?;
+        let head = git(&inner, &["rev-parse", "HEAD"])?;
+        s.finish_checkpoint()?;
+        assert!(s.rewind_preview_commit(&before.commit).is_err());
+        for force in [false, true] {
+            assert!(s
+                .undo(force)
+                .unwrap_err()
+                .to_string()
+                .contains("nested Git repository"));
+            assert_eq!(fs::read_to_string(&note)?, "after");
+        }
+        s.revert_specific_files(&["a".into()])?;
+        assert_eq!(fs::read_to_string(&note)?, "before");
+        assert_eq!(git(&inner, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(fs::read_to_string(inner.join("draft"))?, "unsaved");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncommitted_nested_repo_and_private_store_do_not_disable_outer_undo() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, outer) = fixture()?;
+    let private = outer.workdir.join("private");
+    std::env::set_var("FREEHAND_HOME", &private);
+    let s = session(&outer.workdir, "private")?;
+    let inner = s.workdir.join("unborn");
+    fs::create_dir(&inner)?;
+    git(&inner, &["init", "-q"])?;
+    fs::write(private.join("internal"), "never stage")?;
+    let cp = s.checkpoint("outer")?.unwrap();
+    let paths = s.run_git(
+        s.shadow_git.as_ref().unwrap(),
+        &["ls-tree", "-r", &cp.commit],
+    )?;
+    assert!(paths.is_empty());
+    fs::write(inner.join("draft"), "keep")?;
+    fs::write(s.workdir.join("added"), "outer")?;
+    s.finish_checkpoint()?;
+    assert_eq!(s.undo(false)?.files.len(), 1);
+    assert!(inner.join("draft").exists() && private.join("internal").exists());
+    assert!(!s.workdir.join("added").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_text_patches_are_capped_even_inside_a_multibyte_character() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    s.checkpoint("large diff")?;
+    fs::write(s.workdir.join("notes.md"), "пример\n".repeat(200_000))?;
+    s.finish_checkpoint()?;
+    let report = s.diff_commits(None, None)?;
+    assert!(report.cut && report.patch.len() <= 200_000);
+    assert_eq!(report.files[0].added, 200_000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn protect_old_child_paths_when_a_folder_becomes_a_repo_after_the_turn() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let folder = s.workdir.join("folder");
+    let path = folder.join("child");
+    fs::create_dir(&folder)?;
+    fs::write(&path, "original")?;
+    s.checkpoint("edit")?;
+    fs::write(&path, "agent")?;
+    s.finish_checkpoint()?;
+    git(&folder, &["init", "-q"])?;
+    assert!(s.undo(true).is_err());
+    assert!(s.revert_specific_files(&["folder/child".into()]).is_err());
+    assert_eq!(fs::read_to_string(path)?, "agent");
+    Ok(())
+}

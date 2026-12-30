@@ -2103,19 +2103,7 @@ fn walk_dir_stats(dir: &Path) -> (u64, u64) {
 }
 
 pub fn disk_free_bytes(path: &Path) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
-                #[allow(clippy::unnecessary_cast)]
-                return (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-            }
-        }
-    }
-    50_000_000_000
+    freehand_core::snapshots::disk_free_bytes(path).unwrap_or(0)
 }
 
 // =========================================================================
