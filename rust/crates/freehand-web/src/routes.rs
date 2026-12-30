@@ -138,6 +138,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/mcp", post(handle_mcp))
         // Session POST routes
         .route("/api/sessions/{sid}/message", post(handle_session_message))
+        .route("/api/sessions/{sid}/retry", post(handle_session_retry))
         .route("/api/sessions/{sid}/shell", post(handle_session_shell))
         .route(
             "/api/sessions/{sid}/interrupt",
@@ -2890,6 +2891,31 @@ async fn handle_session_message(
 
     let result = ctrl.send_or_queue_with_images(text, mode, image_data_urls, new_images_to_persist);
     json_ok(json!({ "result": result }))
+}
+
+async fn handle_session_retry(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    let Some(id) = body["retry_id"].as_str() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "missing_id",
+            "Missing failed request id",
+        );
+    };
+    match ctrl.resume_failed(id) {
+        Ok(()) => json_ok(json!({"result":"started"})),
+        Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    }
 }
 
 async fn handle_session_shell(

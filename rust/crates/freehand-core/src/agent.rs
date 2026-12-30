@@ -19,6 +19,7 @@ use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,6 +123,8 @@ pub struct Agent {
     pub snapshots: SnapshotManager,
     steering: Option<Arc<Steering>>,
     ws_disabled: bool,
+    // Keep ownership between the server's admission check and the worker starting the retry.
+    retry_lock: Option<[fs::File; 2]>,
 }
 
 impl Agent {
@@ -135,7 +138,40 @@ impl Agent {
             snapshots,
             steering: None,
             ws_disabled: false,
+            retry_lock: None,
         })
+    }
+
+    fn retry_marker(session: &SessionHandle, transcript_sha: &str, id: &str) -> Result<Value> {
+        let config_sha = Sha256::digest(serde_json::to_vec(&session.config)?);
+        Ok(
+            json!({"id":id, "session":session.id, "turn":session.meta.turn,
+            "transcript":transcript_sha, "config":hex::encode(config_sha)}),
+        )
+    }
+
+    /// A retry must continue the failed provider step, never rewind the user's turn. An old
+    /// button in another window must not submit a different transcript or use a new endpoint.
+    pub fn prepare_retry(dir: &std::path::Path, id: &str) -> Result<Self> {
+        let guard = crate::session::lock_session(dir)?;
+        let session = SessionHandle::load_dir(dir)?;
+        let sha = hex::encode(Sha256::digest(fs::read(
+            TranscriptManager::transcript_path(dir),
+        )?));
+        anyhow::ensure!(
+            !id.is_empty()
+                && session.meta.status == "idle"
+                && session.meta.extra.get("failed_request")
+                    == Some(&Self::retry_marker(&session, &sha, id)?),
+            "This failed request is no longer current."
+        );
+        let mut agent = Self::new(session)?;
+        anyhow::ensure!(
+            !agent.transcript.items.is_empty() && agent.transcript.transcript_sha == sha,
+            "This failed request is no longer current."
+        );
+        agent.retry_lock = Some(guard);
+        Ok(agent)
     }
 
     pub fn reload_snapshots(&mut self) {
@@ -219,7 +255,14 @@ impl Agent {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<TurnResult> {
-        let _guard = crate::session::lock_session(&self.session.dir)?;
+        let resuming = self.retry_lock.is_some();
+        let _guard = match self.retry_lock.take() {
+            Some(guard) => {
+                anyhow::ensure!(user_input.is_none(), "Cannot append a message on retry");
+                guard
+            }
+            None => crate::session::lock_session(&self.session.dir)?,
+        };
         let turn_started = Instant::now();
         let emit = |ev: AgentEvent| {
             if let Some(tx) = &events_tx {
@@ -246,6 +289,14 @@ impl Agent {
 
         // 2. Take shadow-git pre-turn snapshot and push user message
         let mut checkpoint_commit = None;
+        if resuming {
+            // File edits made while offline are not changes made by the resumed agent.
+            if let Ok(Some(cp)) = self.snapshots.checkpoint("Try again") {
+                checkpoint_commit = Some(cp.commit);
+            }
+            self.session
+                .append_journal("turn_resume", self.session.meta.turn, json!({}));
+        }
         if let Some(input) = user_input {
             if let Ok(Some(cp)) = self.snapshots.checkpoint(&input.text) {
                 checkpoint_commit = Some(cp.commit);
@@ -302,8 +353,9 @@ impl Agent {
             });
         }
 
+        self.session.meta.extra.remove("failed_request");
         self.session.meta.status = "running".into();
-        let _ = self.session.save_meta();
+        self.session.save_meta()?;
 
         let current_user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
@@ -732,7 +784,19 @@ impl Agent {
 
         let elapsed_s = turn_started.elapsed().as_secs_f64();
         self.session.meta.status = "idle".into();
-        let _ = self.session.save_meta();
+        // Only a clean stop at a model boundary is resumable. A tool execution or storage
+        // failure returns early, without a marker. Refusals and interruptions are terminal.
+        let mut retry_id = None;
+        if end_status == "error" && !self.transcript.items.is_empty() {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let marker = Self::retry_marker(&self.session, &self.transcript.transcript_sha, &id)?;
+            self.session
+                .meta
+                .extra
+                .insert("failed_request".into(), marker);
+            retry_id = Some(id);
+        }
+        self.session.save_meta()?;
 
         if !self.session.config.interactive && !final_reply.is_empty() {
             let _ = fs::write(self.session.dir.join("log").join("result.md"), &final_reply);
@@ -743,6 +807,7 @@ impl Agent {
             self.session.meta.turn,
             json!({
                 "status": end_status,
+                "retry_id": retry_id,
                 "summary": final_reply,
                 "elapsed_s": elapsed_s,
             }),

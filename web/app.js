@@ -1812,8 +1812,7 @@ function showEvent(ev) {
         view.turnStart = Date.now();
         setState({ ...view.state, busy: true, stopping: false });
       }
-      if (!ev.queued) {                               // the one "Try again" sends, and only the newest failure has it
-        view.asked = { n: ev.n, text: ev.text };
+      if (!ev.queued) {
         (view.replayRoot || log).querySelectorAll(".again").forEach((b) => b.remove());
         if (!view.replaying) setChanges(null);        // a new message: nothing has changed since it yet
       }
@@ -1888,6 +1887,14 @@ function showEvent(ev) {
       if (!view.replaying && view.state) {
         view.state.usage = ev.usage;
         hint();
+      }
+      break;
+    case "turn_resume":
+      (view.replayRoot || log).querySelectorAll(".again").forEach((b) => b.remove());
+      if (!view.replaying && view.state) {
+        view.turnStart = Date.now();
+        setState({ ...view.state, busy: true, stopping: false, retry_id: null });
+        working("retrying");
       }
       break;
     case "model_call":
@@ -2068,12 +2075,11 @@ function showEvent(ev) {
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
         const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
-        if (ev.status === "error" && view.asked) {      // as ChatGPT has it: the same message once more
+        if (ev.status === "error" && ev.retry_id) {
           const again = el("button", "link again", "Try again");
           again.type = "button";
-          again.title = "Rewind the conversation to before your last message and send it again";
-          const { n, text: asked } = view.asked;
-          again.addEventListener("click", () => tryAgain(n, asked));
+          again.title = "Retry the failed request with the conversation and tool results intact";
+          again.addEventListener("click", () => tryAgain(ev.retry_id));
           receipt.append(again);
         }
       }
@@ -2204,7 +2210,7 @@ function scheduleWindow() {
 function replay(history, busy, root) {
   Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
     tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
-    sent: [], asked: null, clock: 0 });
+    sent: [], clock: 0 });
   const last = history.at(-1);
   const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
@@ -5962,32 +5968,12 @@ function putBack(id) {
   };
 }
 
-// "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
-// message's images. Not sent, the words and images go to the input.
-const tryAgain = guard(async (n, text) => {
+// Do not rewind: earlier commands in this turn may already have changed the worktree.
+const tryAgain = guard(async (id) => {
   if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
-  const id = view.session, load = sessionLoad;
-  const current = () => view.session === id && sessionLoad === load;
-  const done = await api(at("rewind"), { n, what: "conversation" });
-  if (!current()) return;
-  drawHistory(done.history);
-  setState(done.state);
-  const pictures = done.pictures || [];
-  view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
-  const sentState = view.state;
-  try {
-    await api(at("message"), { text, pictures });
-  } catch (err) {
-    if (!current()) return;
-    view.sentPics = null;
-    restoreUserMessage(text);                        // rewound but not sent: keep its files out of the editable text
-    await attachStored(pictures);
-    throw err;
-  }
-  if (!current()) return;
-  view.turnStart = Date.now();
-  if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false });
-  input.focus();
+  const load = sessionLoad;
+  await api(at("retry"), { retry_id: id });
+  if (sessionLoad === load) input.focus();
 });
 
 const branch = guard(async (n) => {

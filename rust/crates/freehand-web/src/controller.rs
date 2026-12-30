@@ -254,7 +254,7 @@ impl SessionController {
         } else {
             let this = Arc::clone(self);
             tokio::spawn(async move {
-                this.run_worker_loop().await;
+                this.run_worker_loop(None).await;
             });
             "started"
         }
@@ -314,71 +314,87 @@ impl SessionController {
         self.emit(json!({ "type": "returned", "texts": texts, "images": images }));
     }
 
-    async fn run_worker_loop(self: Arc<Self>) {
+    pub fn resume_failed(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        anyhow::ensure!(
+            !g.busy && g.queue.is_empty(),
+            "Session is currently running"
+        );
+        let agent = Agent::prepare_retry(&g.session.dir, id)?;
+        g.session = agent.session.clone();
+        g.busy = true;
+        g.stopping = false;
+        g.since = now_unix();
+        g.steering = Some(Arc::default());
+        g.doing = Some(json!({"kind":"retrying"}));
+        self.emit_locked(&mut g, json!({"type":"turn_resume"}));
+        tokio::spawn(Arc::clone(self).run_worker_loop(Some(agent)));
+        Ok(())
+    }
+
+    async fn run_worker_loop(self: Arc<Self>, mut resume: Option<Agent>) {
         let _wguard = self.worker_lock.lock().await;
         let mut last_problem: Option<String> = None;
 
         loop {
-            let (next_msg, queue_still_nonempty) = {
-                let mut guard = self.inner.lock().unwrap();
-                match guard.queue.pop_front() {
-                    Some(m) => {
-                        for raw_bytes in &m.pending_raw_images {
-                            let _ = store_session_image(&guard.session.dir, raw_bytes);
-                        }
-                        let tok = CancellationToken::new();
-                        guard.cancel = Some(tok.clone());
-                        guard.stopping = false;
-                        guard.since = now_unix();
-                        guard.said.clear();
-                        let has_more = !guard.queue.is_empty();
-                        let inbox = guard.steering.get_or_insert_with(Default::default).clone();
-                        (Some((m, guard.session.clone(), tok, inbox)), has_more)
+            let (next, sess_snapshot, cancel_tok, inbox, has_more) = {
+                let mut g = self.inner.lock().unwrap();
+                // A manual retry uses the existing transcript. It must not consume queued messages.
+                let next = if resume.is_some() {
+                    None
+                } else if let Some(msg) = g.queue.pop_front() {
+                    for raw_bytes in &msg.pending_raw_images {
+                        let _ = store_session_image(&g.session.dir, raw_bytes);
                     }
-                    None => {
-                        guard.busy = false;
-                        guard.stopping = false;
-                        guard.cancel = None;
-                        guard.steering = None;
-                        guard.doing = None;
-                        guard.retry = None;
-                        guard.said.clear();
-                        (None, false)
-                    }
-                }
+                    Some(msg)
+                } else {
+                    g.busy = false;
+                    g.stopping = false;
+                    g.cancel = None;
+                    g.steering = None;
+                    g.doing = None;
+                    g.retry = None;
+                    g.said.clear();
+                    break;
+                };
+                let tok = CancellationToken::new();
+                g.cancel = Some(tok.clone());
+                g.stopping = false;
+                g.since = now_unix();
+                g.said.clear();
+                let inbox = g.steering.get_or_insert_with(Default::default).clone();
+                (next, g.session.clone(), tok, inbox, !g.queue.is_empty())
             };
 
-            let Some((msg, sess_snapshot, cancel_tok, inbox)) = next_msg else {
-                break;
-            };
-
-            if queue_still_nonempty {
+            if has_more {
                 self.queue_changed();
             }
 
-            let mut agent = match Agent::new(sess_snapshot) {
+            let mut agent = match resume.take().map_or_else(|| Agent::new(sess_snapshot), Ok) {
                 Ok(a) => a,
                 Err(e) => {
                     last_problem = Some(e.to_string());
-                    self.inner.lock().unwrap().queue.push_front(msg);
+                    if let Some(msg) = next {
+                        self.inner.lock().unwrap().queue.push_front(msg);
+                    }
                     self.return_waiting();
                     break;
                 }
             };
-
+            let queue_id = next.as_ref().map(|m| m.id.clone());
             agent.set_steering(inbox);
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
             let ctrl_for_events = Arc::clone(&self);
             let relay = tokio::spawn(async move {
                 while let Some(aev) = ev_rx.recv().await {
-                    ctrl_for_events.handle_turn_event(aev, Some(&msg.id));
+                    ctrl_for_events.handle_turn_event(aev, queue_id.as_deref());
                 }
             });
 
             let turn_res = agent
                 .run_turn(
-                    Some(UserTurnInput {
+                    next.map(|msg| UserTurnInput {
                         text: msg.text,
                         image_data_urls: msg.image_data_urls,
                     }),
@@ -705,6 +721,7 @@ impl SessionController {
                 let st = self.state_json();
                 self.emit(json!({
                     "type": "turn_end",
+                    "retry_id": st["retry_id"],
                     "status": status,
                     "summary": summary,
                     "elapsed_s": elapsed_s,
@@ -1126,6 +1143,7 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
         "project": s.record.project,
         "stopping": inner.stopping,
         "retry": inner.retry,
+        "retry_id": s.meta.extra.get("failed_request").and_then(|v| v["id"].as_str()),
         "transport_notice": inner.transport_notice,
         "elsewhere": false,
         "pinned": s.record.pinned,
@@ -1757,9 +1775,11 @@ fn parse_journal(
                     "at": at,
                 }));
             }
+            "turn_resume" => events.push(json!({"type":"turn_resume", "at":at})),
             "turn_end" => {
                 events.push(json!({
                     "type": "turn_end",
+                    "retry_id": v.get("retry_id"),
                     "status": v.get("status").and_then(|s| s.as_str()).unwrap_or("replied"),
                     "summary": v.get("summary").and_then(|s| s.as_str()).unwrap_or(""),
                     "elapsed_s": v.get("elapsed_s").and_then(|f| f.as_f64()).unwrap_or(0.0),

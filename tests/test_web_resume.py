@@ -1,0 +1,78 @@
+"""Manual retry resumes a failed request, not the whole user turn."""
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
+    requests = []
+
+    class Responses(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            if len(requests) == 2:
+                self.send_error(400, 'test failure')
+                return
+            if len(requests) == 1:
+                item = dict(type='function_call', call_id='once', name='bash',
+                            arguments=json.dumps(dict(command='printf x >> ran')))
+            else:
+                item = dict(type='message', role='assistant', content=[dict(type='output_text', text='Recovered')])
+            event = dict(type='response.completed', response=dict(output=[item]))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            sid = page.create_session()
+            folder = page.home / 'sessions' / sid
+            config_file = folder / 'config.json'
+            config = json.loads(config_file.read_text())
+            config.update(api_base=f'http://127.0.0.1:{server.server_port}/v1', mid_turn_steering=False)
+            config_file.write_text(json.dumps(config))
+            page.eval(f'openSession("{sid}")')
+            page.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
+            page.eval("setInput('Run once'); void send()")
+            page.wait_for("!view.state.busy && Boolean(document.querySelector('.receipt .again'))")
+            assert len(requests) == 2
+            retry_id = page.eval('view.state.retry_id')
+            assert retry_id
+            # The action must survive journal replay and not reuse a stale tab's button.
+            page.eval(f'openSession("{sid}")')
+            page.wait_for("!view.state.busy && Boolean(document.querySelector('.receipt .again'))")
+            transcript = folder / 'transcript.json'
+            if changed:
+                modified = json.loads(transcript.read_text())
+                modified['items'].append(dict(role='user', content='external edit'))
+                transcript.write_text(json.dumps(modified))
+            page.tab.locator('.receipt .again').click()
+            if changed:
+                page.wait_for("document.body.innerText.includes('no longer current')")
+                assert len(requests) == 2
+                assert json.loads(transcript.read_text()) == modified
+            else:
+                page.wait_for("!view.state.busy && document.querySelector('#log').innerText.includes('Recovered')")
+                assert len(requests) == 3
+                assert requests[1] == requests[2]
+                assert page.eval("!document.querySelector('.receipt .again')")
+                stale = json.dumps(dict(retry_id=retry_id))
+                error = page.eval(f'api(at("retry"), {stale}).then(() => "unexpected success", e => e.message)')
+                assert 'no longer current' in error
+                assert len(requests) == 3
+                assert len(json.loads((folder / 'messages.json').read_text())) == 1
+                events = [json.loads(row) for row in (folder / 'log/journal.jsonl').read_text().splitlines()]
+                assert [e['kind'] for e in events].count('user') == 1
+            assert Path(page.project, 'ran').read_text() == 'x'
+            assert not page.exceptions
+        finally:
+            server.shutdown()
