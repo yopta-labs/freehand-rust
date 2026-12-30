@@ -5,6 +5,7 @@ mod limits;
 pub mod pty_terminal;
 pub mod routes;
 pub mod security;
+mod selection;
 pub mod sqlite_state;
 mod updates;
 pub mod workbench;

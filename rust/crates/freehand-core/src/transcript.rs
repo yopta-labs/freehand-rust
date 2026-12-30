@@ -571,7 +571,7 @@ impl TranscriptManager {
     }
 }
 
-fn tool_result(provider: &str, call_id: &str, output: &str) -> Value {
+pub(crate) fn tool_result(provider: &str, call_id: &str, output: &str) -> Value {
     match provider {
         "openai-responses" | "azure" => {
             json!({
@@ -622,7 +622,7 @@ fn missing_outputs(items: &[Value]) -> Result<Vec<(usize, String)>> {
     Ok(missing)
 }
 
-fn validate_tool_pairs(items: &[Value]) -> Result<()> {
+pub(crate) fn validate_tool_pairs(items: &[Value]) -> Result<()> {
     anyhow::ensure!(
         missing_outputs(items)?.is_empty(),
         "tool call without a result"
@@ -731,7 +731,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn parse_data_url(url: &str) -> Option<(String, String)> {
+pub(crate) fn parse_data_url(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(";base64,")?;
     Some((meta.to_string(), data.to_string()))

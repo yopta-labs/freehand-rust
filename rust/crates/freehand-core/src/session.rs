@@ -483,6 +483,34 @@ impl SessionHandle {
         Err(anyhow!("no previous session found in {}", canon.display()))
     }
 
+    /// Update the session only at a turn boundary. In particular, never redirect an active request.
+    pub fn set_connection(&mut self, mut config: SessionConfig, changed: bool) -> Result<()> {
+        let _guard = lock_session(&self.dir)?;
+        let saved = Self::load_dir(&self.dir)?;
+        anyhow::ensure!(
+            serde_json::to_value(&saved.config)? == serde_json::to_value(&self.config)?,
+            "Session settings changed. Reload this chat before sending."
+        );
+        if changed {
+            let mut tm = crate::transcript::TranscriptManager::load_or_init(&self.dir)?;
+            tm.repair_tool_pairs(&self.config.provider, self.meta.turn)?;
+            crate::handoff::for_connection(
+                &config.provider,
+                tm.materialize_for_wire(),
+                tm.items.len(),
+            )?;
+            config
+                .extra
+                .insert("handoff_items".into(), json!(tm.items.len()));
+        }
+        write_atomic_0600(
+            &self.dir.join("config.json"),
+            &serde_json::to_vec_pretty(&config)?,
+        )?;
+        self.config = config;
+        Ok(())
+    }
+
     pub fn save_config(&self) -> Result<()> {
         write_atomic_0600(
             &self.dir.join("config.json"),

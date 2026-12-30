@@ -100,22 +100,7 @@ pub const ADVANCED_KEYS: &[&str] = &[
     "prompt_cache_key",
 ];
 
-pub const CONNECTION_KEYS: &[&str] = &[
-    "provider",
-    "model",
-    "api_base",
-    "api_key_env",
-    "auth",
-    "reasoning_effort",
-    "gateway",
-    "request_extra",
-    "context_window",
-    "max_output_tokens",
-    "image_max_bytes",
-    "model_options",
-    "service_tier",
-    "prompt_cache_key",
-];
+pub const CONNECTION_KEYS: &[&str] = freehand_core::config::CONNECTION_CONFIG_KEYS;
 
 pub fn resolve_inside_root(
     base_root: &Path,

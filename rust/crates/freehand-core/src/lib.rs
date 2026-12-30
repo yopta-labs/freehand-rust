@@ -6,6 +6,7 @@ pub mod cloud_providers;
 pub mod compaction;
 pub mod config;
 pub mod export;
+mod handoff;
 pub mod hooks;
 pub mod mcp;
 pub mod oauth;

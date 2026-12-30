@@ -194,6 +194,15 @@ impl Agent {
         inbox.drain(true).into_iter().map(|msg| msg.text).collect()
     }
 
+    fn handoff_items(&self) -> usize {
+        self.session
+            .config
+            .extra
+            .get("handoff_items")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize
+    }
+
     fn has_updates(&self) -> bool {
         self.steering.as_ref().is_some_and(|s| s.has_pending())
     }
@@ -310,6 +319,13 @@ impl Agent {
                 emit(AgentEvent::Title { title });
             }
 
+            if self.handoff_items() > self.transcript.items.len() {
+                self.session
+                    .config
+                    .extra
+                    .insert("handoff_items".into(), json!(self.transcript.items.len()));
+                self.session.save_config()?;
+            }
             let is_fresh = self.transcript.items.is_empty();
             let wire_user_text = if is_fresh {
                 let workdir = PathBuf::from(&self.session.config.workdir);
@@ -439,7 +455,11 @@ impl Agent {
                 self.session.config.progress_updates,
             );
             let tool_spec = bash_tool_spec(&current_user, self.session.config.interactive);
-            let wire_items = self.transcript.materialize_for_wire();
+            let wire_items = crate::handoff::for_connection(
+                &self.session.config.provider,
+                self.transcript.materialize_for_wire(),
+                self.handoff_items(),
+            )?;
 
             let next_turn_no = self.session.meta.turn + 1;
             emit(AgentEvent::ModelCall { turn: next_turn_no });
@@ -986,6 +1006,15 @@ impl Agent {
         self.transcript.items = replacement;
         self.transcript.edited_pending = true;
         self.transcript.save(false)?;
+        if self.handoff_items() > 0 {
+            // Compaction replaces a prefix with one summary item. Never split the live tool batch.
+            let remaining = self.handoff_items().saturating_sub(prepared.cut_index);
+            self.session.config.extra.insert(
+                "handoff_items".into(),
+                json!(if remaining == 0 { 0 } else { remaining + 1 }),
+            );
+            self.session.save_config()?;
+        }
 
         let tokens_after = self.transcript.estimated_tokens();
         self.session.meta.last_context_tokens = tokens_after;

@@ -1401,7 +1401,7 @@ async fn handle_session_models(
     };
     let sess_cfg = {
         let g = ctrl.inner.lock().unwrap();
-        g.session.config.clone()
+        g.pending.as_ref().unwrap_or(&g.session.config).clone()
     };
     let conn_id = sess_cfg
         .extra
@@ -2889,8 +2889,16 @@ async fn handle_session_message(
         text = "(see the image)".into();
     }
 
-    let result = ctrl.send_or_queue_with_images(text, mode, image_data_urls, new_images_to_persist);
-    json_ok(json!({ "result": result }))
+    match ctrl.send_or_queue_with_images(
+        text,
+        mode,
+        image_data_urls,
+        new_images_to_persist,
+        body["models_scope"].as_str(),
+    ) {
+        Ok(result) => json_ok(json!({ "result": result })),
+        Err(err) => api_error(StatusCode::CONFLICT, "refused", err.to_string()),
+    }
 }
 
 async fn handle_session_retry(
@@ -3464,21 +3472,39 @@ async fn handle_session_config(
     if let Some(key) = body.get("key").and_then(|k| k.as_str()) {
         {
             let mut g = ctrl.inner.lock().unwrap();
+            if matches!(key, "model" | "connection" | "reasoning_effort") {
+                let current = g.pending.as_ref().unwrap_or(&g.session.config);
+                if body["from_scope"]
+                    .as_str()
+                    .is_some_and(|v| v != crate::selection::scope(current))
+                {
+                    return api_error(
+                        StatusCode::CONFLICT,
+                        "refused",
+                        "The current connection changed. Reload this chat.",
+                    );
+                }
+                let next = match crate::selection::configure(current, key, &body) {
+                    Ok(cfg) => cfg,
+                    Err(err) => return api_error(StatusCode::CONFLICT, "refused", err.to_string()),
+                };
+                if g.busy {
+                    g.pending = Some(next);
+                } else {
+                    let changed = crate::selection::scope(&g.session.config)
+                        != crate::selection::scope(&next);
+                    if let Err(err) = g.session.set_connection(next, changed) {
+                        return api_error(StatusCode::CONFLICT, "refused", err.to_string());
+                    }
+                    g.pending = None;
+                }
+                drop(g);
+                ctrl.invalidate_suggestion();
+                let state = ctrl.state_json();
+                ctrl.emit(json!({"type":"queue_changed","state":state}));
+                return json_ok(json!({"state":state}));
+            }
             match key {
-                "model" => {
-                    if let Some(m) = body.get("value").and_then(|v| v.as_str()) {
-                        g.session.config.model = m.to_string();
-                        let md = lookup_model_metadata(m);
-                        if let Some(cw) = md.context_window {
-                            g.session.config.context_window = Some(cw);
-                        }
-                    }
-                }
-                "reasoning_effort" => {
-                    if let Some(e) = body.get("value").and_then(|v| v.as_str()) {
-                        g.session.config.reasoning_effort = e.to_string();
-                    }
-                }
                 "progress_updates" => {
                     if let Some(b) = body.get("value").and_then(|v| v.as_bool()) {
                         g.session.config.progress_updates = b;

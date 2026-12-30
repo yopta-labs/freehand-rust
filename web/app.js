@@ -4676,6 +4676,10 @@ function waitingNode(entry) {
   details.addEventListener("toggle", label);
   details.append(summary);
   const body = el("div", "queue-body", message.text);
+  if (entry.model) {
+    const name = view.overview?.connection_names?.[entry.connection] || entry.connection;
+    body.prepend(el("div", "raw", [name, entry.model, entry.reasoning_effort].filter(Boolean).join(" · ")));
+  }
   if (message.files.length) body.append(sentFileList(message.files));
   if (entry.images?.length) {
     const pics = el("div", "pics");
@@ -4841,6 +4845,7 @@ async function send(mode = "steer") {
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
+    body.models_scope = sentState?.busy && mode === "steer" ? sentState.models_scope : modelsScope();
     const { result } = await api(at("message"), body);
     if (view.session !== sentSession) return;
     if (result === "queued") {
@@ -5057,7 +5062,8 @@ const chooseNext = (key, value, scope) => {
 const fetchModels = () => (view.session ? api(at("models"))
   : api(withCwd("/api/models")).then((got) => ({ ...got, current: nextModel().model })));
 
-const modelsScope = () => (view.session ? view.state : view.overview)?.models_scope;
+const modelsScope = () => view.session ? view.state?.pending?.models_scope || view.state?.models_scope
+  : view.overview?.models_scope;
 const modelsContext = () => JSON.stringify([view.session, modelsScope()]);
 
 function syncModels() {
@@ -5100,7 +5106,7 @@ function prefetchModels() {
 
 const modelNow = () => (view.state ? view.state.pending?.model || view.state.model : nextModel().model);
 
-const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
+const pickerConnection = () => (view.state ? view.state.pending?.connection || view.state.connection : view.overview?.connection) || "current";
 const pickerName = () => view.overview?.connection_names?.[pickerConnection()]
   || (view.state || view.overview)?.service || "";
 // Fall back to the original shared favorites until a connection first writes its own list.
@@ -5122,7 +5128,7 @@ async function chooseModel(picked) {
     if (fitted !== before) chooseNext("reasoning_effort", fitted);
     toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
   } else if (picked !== modelNow() || view.state.pending?.model) {
-    setState((await api(at("config"), { key: "model", value: picked })).state);
+    setState((await api(at("config"), { key: "model", value: picked, from_scope: modelsScope() })).state);
     toast((view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`)
       + (view.state.busy ? "" : effortChange(before, picked)));
   }
@@ -5134,6 +5140,20 @@ async function chooseModel(picked) {
 // one request; the server sets only the model on the stored profile, so edits made elsewhere are never overwritten.
 async function chooseConnectionModel(source, model) {
   const connection = source.profile;
+  if (view.session) {
+    const sid = view.session, from = modelsScope();
+    const target = `${connection.name} · ${model}`;
+    const translated = (s) => window.freehandI18n?.translate(s) || s;
+    const warning = translated("The next task will share this chat’s history, tool results and images with:");
+    const sure = await confirmDialog("Switch connection for this chat?", `${warning}\n${target}`, "Switch connection");
+    if (!sure || sid !== view.session || from !== modelsScope()) return;
+    const { state } = await api(at("config"), { key: "connection", value: source.id, model,
+      models_scope: source.scope, from_scope: from });
+    if (sid !== view.session) return;
+    setState(state);
+    if (state.busy) toast("Ctrl+Enter queues the next task. Enter still updates the running task.");
+    return;
+  }
   const hasDefault = Boolean(connection.config.model || connection.default_model);
   await api("/api/workbench/connection", { operation: "activate", id: connection.id,
     ...(hasDefault ? {} : { model }) });
@@ -5152,7 +5172,7 @@ async function chooseConnectionModel(source, model) {
 
 async function setEffort(effort) {
   if (!view.session) chooseNext("reasoning_effort", effort);
-  else setState((await api(at("config"), { key: "reasoning_effort", value: effort })).state);
+  else setState((await api(at("config"), { key: "reasoning_effort", value: effort, from_scope: modelsScope() })).state);
 }
 const effortNow = () => (view.state ? view.state.pending?.reasoning_effort || view.state.reasoning_effort
   : nextModel().reasoning_effort);
@@ -5388,7 +5408,7 @@ function pickModelAndEffort() {
     source.loading = true;
     try {
       const data = await fetchConnectionModels(source.id);
-      Object.assign(source, { models: data.models || [], current: data.current, efforts: data.efforts });
+      Object.assign(source, { models: data.models || [], scope: data.models_scope, current: data.current, efforts: data.efforts });
     } catch (err) { source.error = err.message; }
     source.loading = false;
     if (pop.isConnected && (query() || source === browsing)) onDiscovery();
@@ -5428,7 +5448,7 @@ function pickModelAndEffort() {
       button.setAttribute("role", "menuitemradio");
       button.setAttribute("aria-checked", String(source === browsing));
       button.append(el("span", "picker-label raw", source.name));
-      if (source.id === pickerConnection()) button.append(el("span", "picker-note", "Default"));
+      if (source.id === pickerConnection()) button.append(el("span", "picker-note", view.session ? "Current" : "Default"));
       else if (source.setup) button.append(el("span", "picker-note", "Sign in"));
       if (source === browsing) button.append(icon("check"));
       button.addEventListener("click", source.setup ? manage : () => {
@@ -5474,11 +5494,11 @@ function pickModelAndEffort() {
   prefetchModels().then(() => {
     if (pop.isConnected && initial.id === pickerConnection()) updateActive(initial);
   });
-  if (!view.session) {
+  {
     api("/api/workbench/connections").then(({ items, active }) => {
-      if (!pop.isConnected || active !== initial.id || items.length < 2) return;
+      if (!pop.isConnected || (!view.session && active !== initial.id) || items.length < 2) return;
       for (const profile of items) {
-        if (profile.id === active) {
+        if (profile.id === initial.id) {
           initial.profile = profile;
           initial.name = profile.name;
         } else {
