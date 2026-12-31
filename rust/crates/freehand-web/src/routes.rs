@@ -1006,6 +1006,10 @@ async fn handle_get_session(
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
 
+    if let Some(id) = q.get("send_id") {
+        let accepted = uuid::Uuid::parse_str(id).is_ok_and(|id| ctrl.accepted_send(id));
+        return json_ok(json!({"accepted":accepted}));
+    }
     let mode = q.get("history").map(|s| s.as_str());
     if let Some(reference) = q.get("tool_output") {
         let dir = ctrl.inner.lock().unwrap().session.dir.clone();
@@ -2820,14 +2824,23 @@ async fn handle_session_message(
         text = "(see the image)".into();
     }
 
+    let send_id = body["send_id"]
+        .as_str()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok());
     match ctrl.send_or_queue_with_images(
         text,
         mode,
         image_data_urls,
         new_images_to_persist,
         body["models_scope"].as_str(),
+        send_id,
     ) {
-        Ok(result) => json_ok(json!({ "result": result })),
+        Ok(result) => {
+            if let Some(id) = send_id {
+                ctrl.emit(json!({"type":"message_accepted", "send_id":id, "result":result}));
+            }
+            json_ok(json!({ "result": result }))
+        }
         Err(err) => api_error(StatusCode::CONFLICT, "refused", err.to_string()),
     }
 }

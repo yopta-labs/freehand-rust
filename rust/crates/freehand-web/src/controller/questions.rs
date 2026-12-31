@@ -229,7 +229,7 @@ impl SessionController {
             let msg = QueuedMessage::answer(text, Selection::new(target));
             // Keep the form and answers on screen if the outbox write fails.
             g.check_outbox()?;
-            g.admit(msg)?;
+            g.admit(msg, None)?;
         }
         let group = g.questions.remove(index);
         self.questions_changed(&mut g);

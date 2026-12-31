@@ -4,7 +4,7 @@
   const nativeRemove = Storage.prototype.removeItem;
   const known = (key) => key.startsWith("freehand.") || ["folded", "next", "noside"].includes(key);
   const dictionary = new Set(["freehand.commitDrafts", "freehand.drafts",
-    "freehand.draftImages", "freehand.draftFiles", "freehand.seen"]);
+    "freehand.draftImages", "freehand.draftFiles", "freehand.pendingSends", "freehand.seen"]);
   const saved = window.freehandSavedState || {};
   const values = { ...saved };
   let pending = {}, timer = 0, flight = null, sending = null, lastError = "", seq = 0;

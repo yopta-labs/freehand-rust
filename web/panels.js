@@ -134,12 +134,12 @@
     try {
       const [s, sc] = await Promise.all([get("git-summary", pr ? {} : { pr: "0" }),
         scriptsFor === key ? Promise.resolve({ items: scripts }) : get("scripts")]);
-      if (id !== summaryReq) return;
+      if (id !== summaryReq || key !== placeKey()) return;
       summary = s; summaryFor = key;
       // A background refresh must not replace scripts just saved through the workspace menu.
       if (revision === scriptsRevision) { scripts = sc.items || []; scriptsFor = key; }
     } catch {
-      if (id !== summaryReq) return;
+      if (id !== summaryReq || key !== placeKey()) return;
       summary = null;
     }
     drawAll();
@@ -230,6 +230,7 @@
 
   // ---- project scripts ----------------------------------------------------------------------------------------------
   async function editScripts() {
+    const key = placeKey();
     let items = scripts.map((s) => ({ ...s }));
     const saved = await openDialog((box, done) => {
       const list = el("div", "script-list");
@@ -268,8 +269,10 @@
       if (!items.length) items.push({ name: "", command: "", setup: false });
       draw();
     }, "wide scripts");
-    if (!saved) return;
-    scripts = (await post("scripts", { items: saved })).items;
+    if (!saved || key !== placeKey()) return;
+    const result = await post("scripts", { items: saved });
+    if (key !== placeKey()) return;
+    scripts = result.items;
     scriptsRevision++;
     scriptsFor = placeKey();
     drawHeader();
@@ -428,13 +431,17 @@
     ]);
   });
   // what a new conversation is created with: its worktree, then the person's setup scripts in it
-  window.freehandNewSession = () => (view.nextWorktree && view.cwd ? { worktree: view.nextWorktree } : {});
-  addEventListener("freehand-session-created", (event) => {
-    if (!event.detail.worktree) return;
-    view.nextWorktree = null;
-    const setup = scripts.filter((s) => s.setup);
-    setTimeout(() => guard(async () => { for (const s of setup) await terminal.start(s.command, s.name); })(), 300);
-  });
+  async function prepareSetup(worktree) {
+    // The source project and destination session can both differ from the visible chat by the time setup runs.
+    const setup = (await get("scripts")).items.filter((s) => s.setup);
+    return (sid) => {
+      if (view.nextWorktree === worktree) view.nextWorktree = null;
+      if (!setup.length) return;
+      setTimeout(guard(async () => {
+        for (const s of setup) await terminal.start(s.command, s.name, sid);
+      }), 300);
+    };
+  }
 
   // ---- the side panel's tabs ----------------------------------------------------------------------------------------
   const TABS = [["changes", "Changes", "改动"], ["files", "Files", "文件"], ["git", "Git", "Git"],
@@ -598,13 +605,13 @@
       const found = await get("terminals", { session: sid });
       if (!live(version, sid)) return;
       list = found.items;
-      if (!list.length) { await start(null, null, version); return; }
+      if (!list.length) { await start(); return; }
       if (!current || !list.some((t) => t.id === current.id)) choose(list[0]); else drawTermTabs();
     }
-    async function start(command, label, version = revision) {
-      if (!view.session) { return show(); }
-      const sid = view.session;
-      if (dock.hidden) { dock.hidden = false; layout(); }
+    async function start(command, label, sid = view.session) {
+      if (!sid) return show();
+      const version = revision;
+      if (sid === view.session && dock.hidden) { dock.hidden = false; layout(); }
       let pending = command ? null : starting.get(sid);
       if (!pending) {
         pending = post("terminal", { action: "start", session: sid,
@@ -723,6 +730,6 @@
     drawHeader();
   });
   addEventListener("focus", () => soon(100));
-  window.freehandPanels = { drawTabs, openPanel, togglePanel, terminal, refresh, summary: () => summary };
+  window.freehandPanels = { drawTabs, openPanel, togglePanel, terminal, refresh, prepareSetup, summary: () => summary };
   drawAll();
 })();

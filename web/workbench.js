@@ -26,8 +26,9 @@
   let selected = "files";
   // a commit message being written outlives the Git panel being drawn again (a stage, an unstage, a refresh), one per
   // repository; it is let go once committed
-  const commitDrafts = recall("freehand.commitDrafts", {});
+  const commitMessage = root => recall("freehand.commitDrafts", {})[root] || "";
   function saveCommitDraft(root, message) {
+    const commitDrafts = recall("freehand.commitDrafts", {});
     if (message) commitDrafts[root] = message;
     else delete commitDrafts[root];
     keep("freehand.commitDrafts", commitDrafts);
@@ -561,27 +562,30 @@
             : tr("This folder is empty.", "此文件夹为空。"), "lede empty"));
         }
       };
+      let folderRequest = 0;
       const load = async () => {
+        const id = ++folderRequest;
         const data = await request("files", { root, path: folder }, sid);
-        if (!active(body)) return;
-        folder = data.folder;
-        filesAt.set(sid, { folder, root, order, mode });
-        items = data.items;
+        if (id !== folderRequest || !active(body)) return;
+        let listing = data.items;
         if (mode === "changed") {
           const changes = await api(`/api/sessions/${sid}/changes`);
-          const paths = new Set(changes.files.map((f) => pathKey(joinPath(data.root, f.path))));
-          items = items.filter((f) => f.directory || paths.has(pathKey(f.path)));
+          if (id !== folderRequest || !active(body)) return;
+          const paths = new Set(changes.files.map((f) => pathKey(f.path)));
+          listing = listing.filter((f) => f.directory || paths.has(pathKey(f.path)));
         }
-        // the folder as the steps from the top one, each a way back up
+        folder = data.folder;
+        filesAt.set(sid, { folder, root, order, mode });
+        items = listing;
+        // The files endpoint returns paths relative to the selected root, including the breadcrumb targets.
         const steps = [];
-        const relative = pathKey(folder).startsWith(pathKey(data.root)) ? pathKey(folder).slice(data.root.length) : "";
-        const inside = relative.split("/").filter(Boolean);
+        const inside = folder.split("/").filter(Boolean);
         const top = root === "session" ? tr("Conversation data", "会话数据") : baseName(data.root) || data.root;
         [top, ...inside].forEach((name, i) => {
-          const target = joinPath(data.root, inside.slice(0, i).join("/"));
+          const target = inside.slice(0, i).join("/") || ".";
           if (i) steps.push(el("span", "crumb-sep", "/"));
           const step = button(name, () => { folder = target; return load(); }, "crumb");
-          step.title = target;
+          step.title = i ? joinPath(data.root, target) : data.root;
           step.disabled = i === inside.length;
           steps.push(step);
         });
@@ -640,10 +644,10 @@
       const data = await request("git", {}, sid);
       if (!active(body)) return;
       const content = el("div", "git-content"), tabs = el("div", "wb-tabs");
-      const refresh = () => open("git");
+      const refresh = () => { if (active(body) && sid === view.session) return open("git"); };
       const op = async (action, extra = {}) => {
         const result = await post("git", { action, ...extra }, sid);
-        if (action === "commit" && commitDrafts[data.root] === extra.message) saveCommitDraft(data.root, "");
+        if (action === "commit" && commitMessage(data.root) === extra.message) saveCommitDraft(data.root, "");
         if (result.output) toast(result.output.slice(-300));
         if (result.path) {
           await addProject(result.path);
@@ -680,6 +684,7 @@
       const heading = row(summary, more);
       heading.classList.add("git-heading");
       body.replaceChildren(heading, tabs, content);
+      let patchRequest = 0;
       const views = {
         Changes() {
           const chosen = new Set(), list = el("div", "git-files"), patch = el("div", "git-patch diff");
@@ -687,12 +692,12 @@
           selection.hidden = true;
           selection.classList.add("git-selection");
           patch.tabIndex = 0;
-          const detail = el("div", "wb-review"), selected = { path: "", staged: false };
+          const detail = el("div", "wb-review");
           const show = async (file, staged) => {
-            selected.path = file.path; selected.staged = staged;
+            const id = ++patchRequest;
             const diff = await request("git-diff", { path: file.path, staged: staged ? "1" : "0",
               untracked: file.index === "?" ? "1" : "0" }, sid);
-            if (!active(body)) return;
+            if (id !== patchRequest || !active(list)) return;
             // coloured as the conversation's diffs are, and opened with the file rather than below the fold
             patch.innerHTML = diff.patch ? diffHtml(diff.patch) : "";
             if (!diff.patch) patch.textContent = tr("No textual difference.", "没有文本差异。");
@@ -726,7 +731,7 @@
           if (!data.files.length) list.append(panelEmpty("checkCircle", tr("Nothing to commit", "没有可提交的内容"),
             tr("Working tree clean", "工作区干净")));
           const message = field("Commit message");
-          message.input.value = commitDrafts[data.root] || "";
+          message.input.value = commitMessage(data.root);
           message.input.addEventListener("input", () => saveCommitDraft(data.root, message.input.value));
           const selectedPaths = () => {
             if (!chosen.size) throw new Error("Select files first.");
@@ -758,7 +763,9 @@
           const detail = el("pre", "git-patch");
           for (const line of data.log.split("\n").filter(Boolean)) {
             content.append(button(line, async () => {
+              const id = ++patchRequest;
               const found = await request("git-commit", { commit: line.split("\t")[0] }, sid);
+              if (id !== patchRequest || !active(detail)) return;
               detail.textContent = found.patch + (found.cut ? "\n[Truncated]" : "");
             }, "commit-row"));
           }

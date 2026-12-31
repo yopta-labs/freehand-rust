@@ -3225,6 +3225,8 @@ function setStopping(on) {
   drawStopping();
 }
 function setState(state) {
+  // Settings, title and other HTTP responses may outlive the session's stream.
+  if (state?.id && state.id !== view.session) return;
   const prev = view.state;
   if (state && prev && prev.id === state.id && prev.questions_seq > state.questions_seq) {
     state = { ...state, questions: prev.questions, questions_seq: prev.questions_seq };
@@ -4310,17 +4312,19 @@ function stopListening() {
 }
 
 // What is typed (and the images attached) belongs to the session it was typed in, a new session included: switching
-// keeps it there and brings back the other one's. The text outlives a reload (localStorage), the images do not.
-const drafts = (() => { try { return JSON.parse(localStorage.getItem("freehand.drafts") || "{}"); } catch { return {}; } })();
+// keeps it there and brings back the other one's, even after a reload.
+const drafts = recall("freehand.drafts", {});
 const draftImages = recall("freehand.draftImages", {}), draftFiles = recall("freehand.draftFiles", {});
-for (const images of Object.values(draftImages)) {
+function restoreImageURLs(images) {
   for (const image of images) {
     const mime = image.mime || (/\.png$/i.test(image.name) ? "image/png" : "image/jpeg");
     image.url = `data:${mime};base64,${image.data}`;
   }
 }
+Object.values(draftImages).forEach(restoreImageURLs);
 const draftKey = () => view.session || `new:${view.cwd || ""}`;
-let draftTimer = 0;
+let draftTimer = 0, draftReady = false;
+const remoteDrafts = new Map();
 const draftsTouched = new Set();                      // only these are this tab's to write: another tab has its own
 // The same for attachments. Their lists change in place, and a file's preview is added to it later, so what tells is a
 // copy of them as this tab last loaded or saved them.
@@ -4328,11 +4332,11 @@ const copyAttachments = (all) => Object.fromEntries(
   Object.entries(all).map(([key, list]) => [key, list.map((item) => ({ ...item }))]));
 const attachmentsSaved = { "freehand.draftImages": copyAttachments(draftImages),
                            "freehand.draftFiles": copyAttachments(draftFiles) };
+const sameAttachments = (a = [], b = []) => a.length === b.length
+  && a.every((item, i) => Object.keys({ ...item, ...b[i] }).every((k) => item[k] === b[i][k]));
 function saveAttachments(name, all) {
   const before = attachmentsSaved[name], now = copyAttachments(all);
-  const same = (a = [], b = []) => a.length === b.length
-    && a.every((item, i) => Object.keys({ ...item, ...b[i] }).every((k) => item[k] === b[i][k]));
-  const changed = Object.keys({ ...before, ...now }).filter((key) => !same(before[key], now[key]));
+  const changed = Object.keys({ ...before, ...now }).filter((key) => !sameAttachments(before[key], now[key]));
   attachmentsSaved[name] = now;
   if (!changed.length) return;
   const stored = recall(name, {});
@@ -4343,7 +4347,10 @@ function saveDrafts() {
   clearTimeout(draftTimer);
   try {
     const stored = JSON.parse(localStorage.getItem("freehand.drafts") || "{}");
-    for (const key of draftsTouched) { if (key in drafts) stored[key] = drafts[key]; else delete stored[key]; }
+    for (const key of draftsTouched) {
+      delete stored[key];  // Evict the least recently edited drafts, not the earliest created ones.
+      if (key in drafts) stored[key] = drafts[key];
+    }
     draftsTouched.clear();
     const keys = Object.keys(stored);
     for (const key of keys.slice(0, Math.max(0, keys.length - 40))) delete stored[key];   // bounded
@@ -4352,20 +4359,50 @@ function saveDrafts() {
     saveAttachments("freehand.draftFiles", draftFiles);
   } catch { /* full or private */ }
 }
-addEventListener("storage", (event) => {               // typed in another tab: known here, for a switch to it
-  if (event.key !== "freehand.drafts") return;
+function importDraft(name, key, value) {
+  if (name === "freehand.drafts") {
+    if (draftsTouched.has(key)) return;
+    if (value) drafts[key] = value; else delete drafts[key];
+    return;
+  }
+  const all = name === "freehand.draftImages" ? draftImages : draftFiles;
+  const saved = attachmentsSaved[name];
+  // In-flight reads own these arrays until completion, including after switching away.
+  if (attachmentReads.some(r => r.key === key && !r.error) || !sameAttachments(all[key], saved[key])) return;
+  if (all === draftImages) {
+    for (const image of all[key] || []) if (image.url?.startsWith("blob:")) URL.revokeObjectURL(image.url);
+    if (value) restoreImageURLs(value);
+  }
+  if (value?.length) {
+    all[key] = value;
+    saved[key] = value.map(item => ({ ...item }));
+  } else {
+    delete all[key];
+    delete saved[key];
+  }
+}
+addEventListener("storage", (event) => {
+  const name = event.key;
+  if (name !== "freehand.drafts" && !Object.hasOwn(attachmentsSaved, name)) return;
   try {
-    const stored = JSON.parse(event.newValue || "{}");
-    for (const key of Object.keys(drafts)) if (!(key in stored) && !draftsTouched.has(key)) delete drafts[key];
-    for (const [key, text] of Object.entries(stored)) {
-      if (!draftsTouched.has(key) && key !== draftKey()) drafts[key] = text;
+    const before = JSON.parse(event.oldValue || "{}"), after = JSON.parse(event.newValue || "{}");
+    for (const key of Object.keys({ ...before, ...after })) {
+      if (name === "freehand.drafts" ? before[key] === after[key] : sameAttachments(before[key], after[key])) continue;
+      if (key === draftKey()) {
+        // Never replace a live editor. Read the latest value on return, not a stale event payload.
+        if (!remoteDrafts.has(key)) remoteDrafts.set(key, new Set());
+        remoteDrafts.get(key).add(name);
+      } else importDraft(name, key, after[key]);
     }
-    if (view.overview) drawSessions();               // a pen may have come or gone
+    if (view.overview) drawSessions();
   } catch { /* not ours to read */ }
 });
 // a reload or a closed window within the wait would lose the last words typed
 addEventListener("pagehide", saveDrafts);
 function keepDraft() {
+  // Opening the last chat on startup does not mean the user cleared the new conversation draft.
+  if (!draftReady && !input.value && !view.images.length && !view.files.length) return;
+  draftReady = true;
   window.freehandSuggestions?.draftChanged();
   const key = draftKey(), had = hasDraft(key);
   if ((drafts[key] || "") !== input.value) draftsTouched.add(key);
@@ -4383,6 +4420,9 @@ function bringDraft() {
   view.voice?.cancel();
   hidePopup();
   const key = draftKey();
+  draftReady = true;
+  for (const name of remoteDrafts.get(key) || []) importDraft(name, key, recall(name, {})[key]);
+  remoteDrafts.delete(key);
   backlog.at = -1;
   input.value = drafts[key] || "";
   view.images = draftImages[key] || [];
@@ -4507,6 +4547,10 @@ async function openSession(id, carry = false, onOpen) {
         return;
       }
       const ev = JSON.parse(message.data);
+      if (ev.type === "message_accepted") {
+        if (pendingSend?.id === ev.send_id && pendingSend.key === id) pendingSend.accept(ev);
+        return;
+      }
       if (ev.type === "question_drafts") {
         questionCards.report(id, ev.check);
         return;
@@ -4557,13 +4601,15 @@ function watchServer(id, stream) {
 }
 
 async function createSession() {
-  const extra = window.freehandNewSession?.() || {};      // a worktree of its own, chosen under the message
+  const target = locationBody(), worktree = target.cwd && view.nextWorktree;
+  const body = worktree ? { ...target, worktree } : target;
+  const setup = worktree ? await window.freehandPanels.prepareSetup(worktree) : null;
   const made = (id) => {
-    dispatchEvent(new CustomEvent("freehand-session-created", { detail: { id, ...extra } }));
+    setup?.(id);
     return id;
   };
   try {
-    return made((await api("/api/sessions", { ...locationBody(), ...extra })).id);
+    return made((await api("/api/sessions", body)).id);
   } catch (err) {
     if (err.code !== "needs_trust") throw err;
     // the folder on a line of its own, where it can be read, and what trusting it does and does not mean
@@ -4577,8 +4623,8 @@ async function createSession() {
       { value: true, label: "Yes, I trust this folder", detail: "Its AGENTS.md and project skills are loaded" },
       { value: false, label: "No", detail: "Its AGENTS.md and project skills are left out" }]);
     if (trusted === null) return null;
-    await api("/api/trust", { cwd: view.cwd, trusted });
-    return made((await api("/api/sessions", { ...locationBody(), ...extra })).id);
+    await api("/api/trust", { cwd: target.cwd, trusted });
+    return made((await api("/api/sessions", body)).id);
   }
 }
 
@@ -5144,6 +5190,49 @@ function syncWaiting(state) {
   syncOutbox();
 }
 
+// Keep the outgoing message separate from edits made while the local service is accepting it. A chat's
+// next draft may belong to another window; the receipt must only ever remove this particular submission.
+const SEND_BACKUPS = "freehand.pendingSends";
+let pendingSend = null;
+function saveSubmission(id, record) {
+  const all = recall(SEND_BACKUPS, {});
+  if (record) all[id] = record; else delete all[id];
+  keep(SEND_BACKUPS, all);
+}
+function prependSubmission({ key, text, files, images }) {
+  if (text) {
+    drafts[key] = [text, drafts[key]].filter(Boolean).join("\n\n");
+    draftsTouched.add(key);
+  }
+  if (images.length) (draftImages[key] ||= []).unshift(...images);
+  if (files.length) (draftFiles[key] ||= []).unshift(...files);
+}
+async function wasAccepted(key, id) {
+  if (key.startsWith("new:")) return false;
+  try {
+    const result = await api(`/api/sessions/${encodeURIComponent(key)}?send_id=${encodeURIComponent(id)}`);
+    return result.accepted === true;
+  } catch { return false; }  // Prefer returning a draft for review to dropping an uncertain message.
+}
+async function recoverSubmissions() {
+  // Opening a second tab while the sender is still alive isn't a crash. Never retry a send automatically.
+  for (const id of Object.keys(recall(SEND_BACKUPS, {})).reverse()) {
+    const restore = async () => {
+      const record = recall(SEND_BACKUPS, {})[id];
+      if (typeof record?.key !== "string" || typeof record.text !== "string"
+        || !Array.isArray(record.images) || !Array.isArray(record.files)) return;
+      if (!(await wasAccepted(record.key, id))) {
+        restoreImageURLs(record.images);
+        prependSubmission(record);
+      }
+      saveSubmission(id, null);
+      saveDrafts();
+    };
+    if (navigator.locks) await navigator.locks.request(id, { ifAvailable: true }, lock => lock && restore());
+    else await restore();
+  }
+}
+
 async function send(mode = "steer") {
   if (view.sending || view.voice) return;             // prevent duplicate turns on rapid double-Enter
   if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
@@ -5198,39 +5287,54 @@ async function send(mode = "steer") {
   }
   view.sending = true;
   view.sentAt = Date.now();
-  const images = view.images, files = view.files;
-  let key = draftKey();
+  const id = crypto.randomUUID();
+  const record = { key: draftKey(), text: input.value, images: view.images, files: view.files };
+  const { images, files } = record;
+  let unlock;
+  const held = new Promise(resolve => { unlock = resolve; });
+  navigator.locks?.request(id, () => held).catch(() => {});
+  const backup = () => saveSubmission(id, { ...record, images: images.map(({ url, ...image }) => image) });
   const giveBack = () => {
-    if (draftKey() === key) {
+    if (draftKey() === record.key) {
       view.images.unshift(...images);
       view.files.unshift(...files);
-      if (text) putInInput(text);
+      if (record.text) putInInput(record.text);
       drawThumbs();
-      return;
+    } else {
+      prependSubmission(record);
+      if (view.overview) drawSessions();
     }
-    // Navigation must not put a failed message into another conversation's composer.
-    if (text) {
-      drafts[key] = text + (drafts[key] ? "\n\n" + drafts[key] : "");
-      draftsTouched.add(key);
-    }
-    if (images.length) (draftImages[key] ||= []).unshift(...images);
-    if (files.length) (draftFiles[key] ||= []).unshift(...files);
-    saveDrafts();
-    if (view.overview) drawSessions();
   };
+  backup();
   input.value = "";
   view.images = [];
   view.files = [];
   drawThumbs();
   grow();
+  saveDrafts();
+  let accepted = false;
   try {
-    if (!(await ensureSession((id) => { key = id; }))) { giveBack(); return; }
+    if (!(await ensureSession(sid => { record.key = sid; backup(); }))) return;
+    const sentSession = view.session, sentState = view.state, sentLoad = sessionLoad;
+    const body = { mode, send_id: id, text: withFiles(text, files),
+      images: images.map(({ name, data }) => ({ name, data })) };
+    body.models_scope = sentState?.busy && mode === "steer" ? sentState.models_scope : modelsScope();
+    // Persist the hand-off from the editable draft before the service can acknowledge this message.
+    saveDrafts();
+    await window.freehandStorage.flush();
+    if (sentLoad !== sessionLoad || view.session !== sentSession) return;
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
-    const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
-    const sentSession = view.session, sentState = view.state, sentLoad = sessionLoad;
-    body.models_scope = sentState?.busy && mode === "steer" ? sentState.models_scope : modelsScope();
-    const { result } = await api(at("message"), body);
+    const receipt = new Promise(accept => { pendingSend = { id, key: sentSession, accept }; });
+    const post = api(at("message"), body).catch(async err => {
+      // A transport error is not proof of rejection. The stream may have closed on navigation, too.
+      if (!err.httpStatus && pendingSend?.id === id && await wasAccepted(sentSession, id)) {
+        return { result: "accepted" };
+      }
+      throw err;
+    });
+    const { result } = await Promise.race([post, receipt]);
+    accepted = true;
     // Ownership changes only on acknowledgement. Failed sends still need their draft previews.
     for (const { url } of images) {
       if (!url?.startsWith("blob:")) continue;
@@ -5238,6 +5342,7 @@ async function send(mode = "steer") {
       else sentImageURLs.add(url);
     }
     if (sentLoad !== sessionLoad || view.session !== sentSession) return;
+    if (result === "accepted") { view.sentPics = null; return; }
     if (result === "queued") {
       view.sentPics = null;
       // New services publish the authoritative queue over SSE, including to other tabs. Never add a
@@ -5255,12 +5360,16 @@ async function send(mode = "steer") {
       view.relist = true;                             // and again once it is on disk: see model_call
     }
   } catch (err) {
-    view.sentPics = null;
-    giveBack();
+    if (draftKey() === record.key) view.sentPics = null;
     notice(err.message);
     if (/freehand login/.test(err.message)) connect("chatgpt");
   } finally {
+    pendingSend = null;
     view.sending = false;
+    unlock();
+    if (!accepted) giveBack();
+    saveSubmission(id, null);
+    saveDrafts();
   }
 }
 
@@ -5542,7 +5651,10 @@ async function chooseModel(picked) {
     if (fitted !== before) chooseNext("reasoning_effort", fitted);
     toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
   } else if (picked !== modelNow() || view.state.pending?.model) {
-    setState((await api(at("config"), { key: "model", value: picked, from_scope: modelsScope() })).state);
+    const load = sessionLoad;
+    const { state } = await api(at("config"), { key: "model", value: picked, from_scope: modelsScope() });
+    if (load !== sessionLoad) return;
+    setState(state);
     toast((view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`)
       + (view.state.busy ? "" : effortChange(before, picked)));
   }
@@ -6183,7 +6295,9 @@ function drawChanges(preserve = true) {
 const undo = guard(async () => {
   if (!view.session || !view.state) { toast("no session yet"); return; }
   if (view.state.busy) { toast("this waits until the model is done"); return; }
+  const load = sessionLoad;
   const data = await api(at("changes"));
+  if (load !== sessionLoad) return;
   if (data.off) { notice(data.off); return; }
   if (!data.files.length) { toast("no file has changed since your last message"); return; }
   const verbs = { A: "remove ", M: "restore", D: "restore" };
@@ -6193,8 +6307,9 @@ const undo = guard(async () => {
   const about = `The files go back to how they were before “${data.label}”. `
     + "The model is told with your next message.";
   const sure = await confirmDialog("Undo these changes?", about, "Yes, restore these files", { extra: listing });
-  if (!sure) return;
+  if (!sure || load !== sessionLoad) return;
   const done = await api(at("undo"), {});
+  if (load !== sessionLoad) return;
   setState(done.state);
   toast(`${plural(done.files.length, "file")} restored`);
   await refreshChanged();
@@ -8163,6 +8278,7 @@ window.addEventListener("hashchange", () => {
   const initialLoad = sessionLoad;
   const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");             // read now: a first message sent meanwhile sets the hash too
   try {
+    await recoverSubmissions();
     // the folder last looked at (a server kept in the background was started in some other one)
     const last = (() => { try { return localStorage.getItem("freehand.cwd"); } catch { return null; } })();
     const saved = desktop?.lastFolder ? await desktop.lastFolder() : desktop ? null : undefined;

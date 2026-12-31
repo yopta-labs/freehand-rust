@@ -2700,6 +2700,8 @@ pub fn git_commit_patch_json(cwd: &Path, commit: &str) -> Result<Value, Workbenc
     let mut patch = run_git_checked(
         &root,
         &[
+            "-c",
+            "core.quotePath=false",
             "show",
             "--no-ext-diff",
             "--no-textconv",
@@ -2748,6 +2750,8 @@ pub fn git_diff_file_json(
         }
     } else {
         let mut args = vec![
+            "-c",
+            "core.quotePath=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",

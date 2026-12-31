@@ -27,6 +27,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub(crate) const CHATGPT_PLAN: &str = "ChatGPT plan";
 const RING_BUFFER_MAX: usize = 500;
@@ -113,7 +114,7 @@ impl ControllerInner {
         Ok(())
     }
 
-    fn admit(&mut self, msg: QueuedMessage) -> anyhow::Result<()> {
+    fn admit(&mut self, msg: QueuedMessage, send_id: Option<Uuid>) -> anyhow::Result<()> {
         let busy = self.busy;
         let live = busy && msg.mode == "steer" && self.steering.is_some();
         // The worker can have closed the inbox but not yet selected the next task.
@@ -128,7 +129,7 @@ impl ControllerInner {
             target.len()
         };
         target.insert(index, msg);
-        if let Err(e) = self.save_waiting() {
+        if let Err(e) = self.write_waiting(send_id) {
             if live {
                 self.live_steers.remove(index);
             } else {
@@ -168,12 +169,17 @@ impl ControllerInner {
     }
 
     fn save_waiting(&mut self) -> anyhow::Result<()> {
+        self.write_waiting(None)
+    }
+
+    fn write_waiting(&mut self, send_id: Option<Uuid>) -> anyhow::Result<()> {
         self.outbox.write(
             self.claimed
                 .iter()
                 .chain(&self.live_steers)
                 .chain(&self.queue)
                 .collect(),
+            send_id,
         )
     }
 
@@ -320,8 +326,12 @@ impl SessionController {
                 new_images.push(("image".to_string(), bytes));
             }
         }
-        self.send_or_queue_with_images(text, mode, image_data_urls, new_images, None)
+        self.send_or_queue_with_images(text, mode, image_data_urls, new_images, None, None)
             .unwrap()
+    }
+
+    pub(crate) fn accepted_send(&self, id: Uuid) -> bool {
+        self.inner.lock().unwrap().outbox.accepted(id)
     }
 
     pub fn send_or_queue_with_images(
@@ -331,9 +341,13 @@ impl SessionController {
         image_data_urls: Vec<String>,
         new_images_to_persist: Vec<(String, Vec<u8>)>,
         expected_scope: Option<&str>,
+        send_id: Option<Uuid>,
     ) -> anyhow::Result<&'static str> {
         let queued = {
             let mut guard = self.inner.lock().unwrap();
+            if send_id.is_some_and(|id| guard.outbox.accepted(id)) {
+                return Ok("accepted");
+            }
             guard.check_outbox()?;
             let busy = guard.busy;
             let selected = guard.pending.as_ref().unwrap_or(&guard.session.config);
@@ -372,7 +386,7 @@ impl SessionController {
                     .push(json!({"name":name,"picture":picture,"sha256":digest}));
                 msg.pending_raw_images.push(bytes);
             }
-            guard.admit(msg)?;
+            guard.admit(msg, send_id)?;
             busy
         };
         Ok(self.dispatch(queued))
@@ -2550,7 +2564,7 @@ mod tests {
         ctrl.send_or_queue("same".into(), "steer".into(), vec![]);
         ctrl.send_or_queue("same".into(), "queue".into(), vec![]);
         assert!(stale
-            .send_or_queue_with_images("other".into(), "queue".into(), vec![], vec![], None)
+            .send_or_queue_with_images("other".into(), "queue".into(), vec![], vec![], None, None)
             .is_err());
         assert!(stale.inner.lock().unwrap().queue.is_empty());
         let state = ctrl.state_json();
@@ -2579,6 +2593,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_receipt_is_atomic_with_queue_and_survives_consumption() -> anyhow::Result<()> {
+        let _guard = crate::tests::env_lock().lock().await;
+        let dir = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", dir.path());
+        let handle = SessionHandle::create(freehand_core::session::CreateSessionOpts {
+            no_project: true,
+            ..Default::default()
+        })?;
+        let ctrl = SessionController::try_new(handle.clone())?;
+        ctrl.inner.lock().unwrap().busy = true;
+        let submit = |c: &Arc<SessionController>, id| {
+            c.send_or_queue_with_images(
+                "same".into(),
+                "queue".into(),
+                vec![],
+                vec![],
+                None,
+                Some(id),
+            )
+        };
+        let id = Uuid::new_v4();
+        assert_eq!(submit(&ctrl, id)?, "queued");
+        assert_eq!(submit(&ctrl, id)?, "accepted");
+        assert_eq!(submit(&ctrl, Uuid::new_v4())?, "queued");
+        let state = ctrl.state_json();
+        assert_eq!(state["queued"], json!(["same", "same"]));
+        let queue_id = &state["queued_messages"][0]["id"];
+        handle.append_journal("user", 1, json!({"queue_id":queue_id,"text":"same"}));
+        let recovered = SessionController::try_new(handle)?;
+        assert!(recovered.accepted_send(id));
+        assert_eq!(submit(&recovered, id)?, "accepted");
+        assert_eq!(recovered.state_json()["queued"], json!(["same"]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn disk_failure_before_enqueue_does_not_deliver_live_update() -> anyhow::Result<()> {
         let _guard = crate::tests::env_lock().lock().await;
         let dir = tempfile::tempdir()?;
@@ -2594,10 +2644,19 @@ mod tests {
             g.busy = true;
             g.steering = Some(agent.attach_steer_channel());
         }
+        let id = Uuid::new_v4();
         fs::create_dir(handle.dir.join(".state/outbox.json"))?;
         assert!(ctrl
-            .send_or_queue_with_images("never".into(), "steer".into(), vec![], vec![], None)
+            .send_or_queue_with_images(
+                "never".into(),
+                "steer".into(),
+                vec![],
+                vec![],
+                None,
+                Some(id)
+            )
             .is_err());
+        assert!(!ctrl.accepted_send(id));
         assert!(agent.take_pending_steers().is_empty());
         assert_eq!(ctrl.state_json()["queued"], json!([]));
         Ok(())

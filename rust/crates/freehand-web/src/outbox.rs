@@ -10,18 +10,25 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use uuid::Uuid;
+
+// Recent browser submissions, not queue ids: an interrupted POST can outlive its queue entry.
+const RECEIPT_LIMIT: usize = 64;
 
 #[derive(Deserialize)]
 struct Saved {
     session: String,
     revision: String,
     messages: VecDeque<QueuedMessage>,
+    #[serde(default)]
+    accepted: VecDeque<Uuid>,
 }
 
 pub(crate) struct Outbox {
     path: PathBuf,
     session: String,
     revision: Option<String>,
+    accepted: VecDeque<Uuid>,
     pub recovered: bool,
 }
 
@@ -31,12 +38,14 @@ impl Outbox {
             path: session.dir.join(".state/outbox.json"),
             session: session.id.clone(),
             revision: None,
+            accepted: VecDeque::new(),
             recovered: false,
         };
         let Some(mut saved) = this.read()? else {
             return Ok((this, VecDeque::new()));
         };
         this.revision = Some(saved.revision);
+        this.accepted = saved.accepted;
         let messages = &mut saved.messages;
         if !messages.is_empty() {
             #[derive(Deserialize)]
@@ -79,7 +88,11 @@ impl Outbox {
         Ok(Some(saved))
     }
 
-    pub fn write(&mut self, messages: Vec<&QueuedMessage>) -> Result<()> {
+    pub fn accepted(&self, id: Uuid) -> bool {
+        self.accepted.contains(&id)
+    }
+
+    pub fn write(&mut self, messages: Vec<&QueuedMessage>, send_id: Option<Uuid>) -> Result<()> {
         let state = self.path.parent().unwrap();
         ensure!(
             fs::symlink_metadata(state)?.is_dir(),
@@ -103,14 +116,23 @@ impl Outbox {
             session: &'a str,
             revision: &'a str,
             messages: Vec<&'a QueuedMessage>,
+            accepted: &'a VecDeque<Uuid>,
+        }
+        // A failed write must not acknowledge the submission, even in the live controller.
+        let mut accepted = self.accepted.clone();
+        if let Some(id) = send_id {
+            accepted.push_front(id);
+            accepted.truncate(RECEIPT_LIMIT);
         }
         let doc = Snapshot {
+            accepted: &accepted,
             session: &self.session,
             revision: &rev,
             messages,
         };
         write_atomic_0600(&self.path, &serde_json::to_vec(&doc)?)?;
         self.revision = Some(rev);
+        self.accepted = accepted;
         Ok(())
     }
 }
