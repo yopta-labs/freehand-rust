@@ -12,7 +12,7 @@ fn estimates_only_new_content_and_discounts_images_and_opaque_fields() {
     let tools = json!([{"name":"bash"}]);
     let size = RequestSize::new(&cfg, "text", &tools);
     let mut items = vec![json!({"content":"ёжик", "signature":"x".repeat(8000)})];
-    let saved = size.checkpoint(&items, 345);
+    let saved = json!({"request":size.request,"tokens":345,"count":1,"prefix":fingerprint(&items)});
     items.push(json!({"type":"input_image","image_url":"x".repeat(9000)}));
     assert_eq!(size.estimate(&items, Some(&saved)), 1545);
     assert_eq!(size.estimate(&items, None), 1203);
@@ -84,7 +84,12 @@ async fn scripted_agent(
                     };
                     let msg =
                         json!({"role":"assistant","type":"message","content":[{"text":text}]});
-                    let event = json!({"type":"response.completed","response":{"output":[msg]}});
+                    let mut event =
+                        json!({"type":"response.completed","response":{"output":[msg]}});
+                    if reply == "measured" {
+                        event["response"]["usage"] =
+                            json!({"input_tokens":120566,"output_tokens":1});
+                    }
                     (200, "text/event-stream", format!("data: {event}\n\n"))
                 }
             };
@@ -209,6 +214,48 @@ async fn rejected_checkpoint_restores_unsummarized_history_with_steering_and_blo
             requests[1]["input"][2]["content"][0]["text"],
             "late message"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn enabling_threshold_after_restart_uses_only_the_measured_prefix() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    for edit in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let replies: &[&str] = if edit {
+            &["measured", "done"]
+        } else {
+            &["measured", "summary", "done"]
+        };
+        let (mut agent, server) = scripted_agent(tmp.path(), replies).await?;
+        agent.session.config.compaction = None;
+        agent.session.save_config()?;
+        let result = agent.run_turn(None, None, CancellationToken::new()).await?;
+        assert_eq!(result.status, "replied");
+        let mut next = Agent::new(SessionHandle::load_dir(&agent.session.dir)?)?;
+        assert_eq!(next.session.meta.last_context_tokens, 120566);
+        next.session.config.compaction = Some(json!({
+            "enabled":true, "threshold_tokens":80000, "keep_recent_tokens":1
+        }));
+        if edit {
+            next.transcript.items[1]["content"] = json!("other");
+            next.transcript.save(true)?;
+        }
+        let user = crate::agent::UserTurnInput {
+            text: "verify".into(),
+            image_data_urls: vec![],
+        };
+        let result = next
+            .run_turn(Some(user), None, CancellationToken::new())
+            .await?;
+        assert_eq!(result.final_reply, "done");
+        // Missing usage must not carry a previous measurement over a different request.
+        assert!(!next.session.meta.extra.contains_key("compaction_usage"));
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), server).await??;
+        assert!(requests[0]["tools"].is_array());
+        assert_eq!(requests[1]["tools"].is_null(), !edit);
+        assert!(requests.last().unwrap()["tools"].is_array());
     }
     Ok(())
 }

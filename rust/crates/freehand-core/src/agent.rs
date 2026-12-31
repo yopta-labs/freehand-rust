@@ -490,8 +490,10 @@ impl Agent {
             let comp_settings = resolve_compaction_settings(cfg);
             let threshold =
                 effective_compaction_threshold(cfg, &comp_settings, cfg.compaction.is_some());
-            let sizing = threshold.map(|_| RequestSize::new(cfg, &system_prompt, &tool_spec));
-            if let (Some(limit), Some(size)) = (threshold, &sizing) {
+            // The threshold can be enabled between turns, including after a restart.
+            // Record usage independently, but only validate a prefix when a limit applies.
+            let size = RequestSize::new(cfg, &system_prompt, &tool_spec);
+            if let Some(limit) = threshold {
                 let tokens = size.estimate(
                     &self.transcript.items,
                     self.session.meta.extra.get("compaction_usage"),
@@ -722,10 +724,10 @@ impl Agent {
                 0 => self.transcript.estimated_tokens(),
                 tokens => tokens,
             };
-            if let Some(size) = sizing.filter(|_| turn_out.context_input_tokens > 0) {
+            if turn_out.context_input_tokens > 0 {
                 self.session.meta.extra.insert(
                     "compaction_usage".into(),
-                    size.checkpoint(&self.transcript.items, turn_out.context_input_tokens),
+                    size.checkpoint(&self.transcript, turn_out.context_input_tokens),
                 );
             } else {
                 self.session.meta.extra.remove("compaction_usage");

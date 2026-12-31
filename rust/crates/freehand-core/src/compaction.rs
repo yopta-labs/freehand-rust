@@ -1,5 +1,6 @@
 use crate::config::{write_atomic_0600, SessionConfig};
 use crate::providers::ProviderError;
+use crate::transcript::{canonical_sha, TranscriptManager};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -242,8 +243,11 @@ impl RequestSize {
         }
     }
 
-    pub fn checkpoint(&self, items: &[Value], tokens: u64) -> Value {
-        json!({"request": self.request, "tokens":tokens, "count":items.len(), "prefix":fingerprint(items)})
+    pub fn checkpoint(&self, transcript: &TranscriptManager, tokens: u64) -> Value {
+        json!({
+            "request": self.request, "tokens": tokens, "count": transcript.items.len(),
+            "transcript_sha": transcript.checkpoint_sha(),
+        })
     }
 
     pub fn estimate(&self, items: &[Value], checkpoint: Option<&Value>) -> u64 {
@@ -253,7 +257,11 @@ impl RequestSize {
             if tokens > 0
                 && count <= items.len()
                 && saved["request"] == self.request
-                && saved["prefix"] == fingerprint(&items[..count])
+                && match saved.get("transcript_sha") {
+                    Some(sha) => sha == &canonical_sha(&items[..count]),
+                    // Older sessions hashed the compact array without its transcript envelope.
+                    None => saved["prefix"] == fingerprint(&items[..count]),
+                }
             {
                 return tokens.saturating_add(estimate_history(&items[count..]));
             }

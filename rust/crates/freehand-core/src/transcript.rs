@@ -122,6 +122,16 @@ impl TranscriptManager {
         Ok(())
     }
 
+    /// Reuse the digest from save/save_append only for a complete canonical snapshot.
+    /// A retry can instead start from foreign JSON or an unsaved recovery note.
+    pub(crate) fn checkpoint_sha(&self) -> String {
+        if self.canonical_len != 0 && self.saved_len == self.items.len() {
+            self.transcript_sha.clone()
+        } else {
+            canonical_sha(&self.items)
+        }
+    }
+
     /// Only for callers that appended to the saved prefix. Rewrites (edits, rewind,
     /// compaction) always use save(), as does the first save of a foreign JSON file.
     pub(crate) fn save_append(&mut self, good: bool) -> Result<()> {
@@ -751,13 +761,20 @@ fn clone_snapshot(path: &Path) -> Option<tempfile::NamedTempFile> {
     }
 }
 
+// Borrow the slice: json! would first copy the entire history into a new DOM.
+#[derive(Serialize)]
+struct Envelope<'a> {
+    items: &'a [Value],
+}
+
 fn transcript_bytes(items: &[Value]) -> Result<Vec<u8>> {
-    // Serialize the borrowed slice: json! would first copy the entire history into a new DOM.
-    #[derive(Serialize)]
-    struct Envelope<'a> {
-        items: &'a [Value],
-    }
     Ok(serde_json::to_vec_pretty(&Envelope { items })?)
+}
+
+pub(crate) fn canonical_sha(items: &[Value]) -> String {
+    let mut hash = Sha256::new();
+    serde_json::to_writer_pretty(&mut hash, &Envelope { items }).expect("JSON transcript");
+    hex::encode(hash.finalize())
 }
 
 fn matches_snapshot(path: &Path, bytes: &[u8]) -> bool {
@@ -1405,6 +1422,27 @@ mod incremental_tests {
                 now.elapsed()
             );
             assert_eq!(fs::read(&path)?, transcript_bytes(&tm.items)?);
+
+            let config = crate::config::SessionConfig::default();
+            let prompt = crate::prompt::compose_session_prompt_file(true, true);
+            let tools = json!([crate::bash::bash_tool_spec("bench", true)]);
+            let sizing = || crate::compaction::RequestSize::new(&config, &prompt, &tools);
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                std::hint::black_box(sizing().checkpoint(&tm, tokens));
+            }
+            let checkpoint = start.elapsed() / 1000;
+            let size = sizing();
+            let saved = size.checkpoint(&tm, tokens);
+            tm.push_user_message("openai-responses", "next", &[]);
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                assert!(size.estimate(&tm.items, Some(&saved)) > tokens);
+            }
+            eprintln!(
+                "usage checkpoint: {checkpoint:?}, enabled prefix check: {:?}",
+                start.elapsed() / 20
+            );
         }
         Ok(())
     }
