@@ -27,7 +27,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 urlencoding.workspace = true
 uuid.workspace = true
 

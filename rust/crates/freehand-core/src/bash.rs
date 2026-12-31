@@ -1,3 +1,4 @@
+use crate::shell_group::ShellGroup;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -180,16 +181,11 @@ pub async fn execute_bash_with_policy(
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-
     let started = Instant::now();
+    let group = ShellGroup::prepare(&mut cmd)?;
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed spawning `{shell_bin} -lc` in {}", workdir.display()))?;
-    let child_pid = child.id();
 
     // Live file tailer for streaming terminal chunks to TUI / Web SSE
     let mut read_offset = header_len;
@@ -206,21 +202,18 @@ pub async fn execute_bash_with_policy(
             res = child.wait() => {
                 if let Ok(status) = res {
                     exit_code = status.code();
+                    group.finish().await;
                 }
                 break;
             }
             _ = &mut timeout_sleep => {
                 timed_out = true;
-                kill_process_group(child_pid);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                group.terminate(&mut child).await;
                 break;
             }
             _ = cancel.cancelled() => {
                 interrupted = true;
-                kill_process_group(child_pid);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                group.terminate(&mut child).await;
                 break;
             }
             _ = ticker.tick() => {
@@ -280,15 +273,12 @@ pub async fn execute_bash_with_policy(
     })
 }
 
-fn kill_process_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(p) = pid {
-        unsafe {
-            let _ = libc::killpg(p as libc::pid_t, libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
+/// Capture a local shell command, also covering cancellation by the surrounding HTTP task.
+pub async fn shell_output(mut cmd: Command) -> std::io::Result<std::process::Output> {
+    let group = ShellGroup::prepare(&mut cmd)?;
+    let result = cmd.output().await?;
+    group.finish().await;
+    Ok(result)
 }
 
 fn poll_new_output(path: &Path, offset: &mut u64) -> Option<String> {

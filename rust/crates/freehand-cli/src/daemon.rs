@@ -378,7 +378,7 @@ pub async fn run_web_daemon(cwd: PathBuf, port: u16) -> Result<()> {
             if active {
                 idle_since = Instant::now();
             } else if idle_since.elapsed().as_secs_f64() >= idle_limit_s {
-                RunningWebServer::shutdown_state(&watch_state);
+                RunningWebServer::shutdown_and_wait(&watch_state).await;
                 break;
             }
         }
@@ -392,14 +392,14 @@ pub async fn run_web_daemon(cwd: PathBuf, port: u16) -> Result<()> {
         if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
             tokio::spawn(async move {
                 sigterm.recv().await;
-                RunningWebServer::shutdown_state(&term_state);
+                RunningWebServer::shutdown_and_wait(&term_state).await;
             });
         }
     }
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            RunningWebServer::shutdown_state(&sig_state);
+            RunningWebServer::shutdown_and_wait(&sig_state).await;
         }
         res = srv.wait() => {
             let _ = res;

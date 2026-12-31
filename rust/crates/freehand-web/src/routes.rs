@@ -2254,9 +2254,7 @@ async fn handle_shutdown(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
             "A session is currently running",
         );
     }
-    if let Some(tx) = st.shutdown_tx.lock().unwrap().take() {
-        let _ = tx.send(());
-    }
+    crate::RunningWebServer::shutdown_and_wait(&st).await;
     json_ok(json!({ "ok": true }))
 }
 

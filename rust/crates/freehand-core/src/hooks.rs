@@ -152,33 +152,21 @@ pub async fn run_single_hook(
         }
     }
 
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-
+    let group = crate::shell_group::ShellGroup::prepare(&mut cmd)?;
     let mut child = cmd.spawn()?;
-    let child_pid = child.id();
-
     let timeout_dur = Duration::from_secs_f64(spec.timeout_s.clamp(1.0, MAX_HOOK_TIMEOUT_S));
     let mut timed_out = false;
     let mut exit_code = None;
 
     match tokio::time::timeout(timeout_dur, child.wait()).await {
         Ok(Ok(status)) => {
+            group.finish().await;
             exit_code = status.code();
         }
         Ok(Err(e)) => return Err(e),
         Err(_) => {
             timed_out = true;
-            #[cfg(unix)]
-            if let Some(p) = child_pid {
-                unsafe {
-                    let _ = libc::killpg(p as libc::pid_t, libc::SIGKILL);
-                }
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            group.terminate(&mut child).await;
         }
     }
 

@@ -1920,7 +1920,9 @@ fn main() {
         .expect("error building Freehand Tauri v2 desktop app")
         .run(move |_app_handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                freehand_web::RunningWebServer::shutdown_state(&srv_state);
+                tauri::async_runtime::block_on(freehand_web::RunningWebServer::shutdown_and_wait(
+                    &srv_state,
+                ));
             }
         });
 }

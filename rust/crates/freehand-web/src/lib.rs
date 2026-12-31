@@ -59,7 +59,13 @@ impl RunningWebServer {
         self.server_task.await?
     }
 
+    pub async fn shutdown_and_wait(state: &Arc<AppState>) {
+        Self::shutdown_state(state);
+        state.hub.wait_for_workers().await;
+    }
+
     pub fn shutdown_state(state: &Arc<AppState>) {
+        state.hub.stop_workers();
         if let Some(h) = state.oauth_flow.lock().unwrap().take() {
             h.cancel();
         }

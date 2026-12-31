@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import os
 import select
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
@@ -77,10 +78,14 @@ def open_page(tmp_path, browser):
                 ui.navigate(url)
                 return ui
 
-            def restart():
+            def restart(*, graceful=False):
                 nonlocal server, url
-                server.kill()
-                server.wait(timeout=5)
+                if graceful:
+                    server.send_signal(signal.SIGINT)
+                    assert server.wait(timeout=5) == 0
+                else:
+                    server.kill()
+                    server.wait(timeout=5)
                 server, url = start()
                 ui.navigate(url)
 

@@ -264,3 +264,69 @@ def test_queued_settings_fit_narrow_windows_and_ignore_late_receipts(page):
     assert not page.tab.locator('.queue-levels, .queue-more').count()
     assert page.tab.locator('#outbox .queued:visible').get_attribute('data-id') == '2'
     assert not page.exceptions
+
+
+@pytest.mark.parametrize('stop', ['escape', 'shutdown', 'crash'])
+def test_active_shell_group_stops_but_completed_nohup_and_pending_queue_survive(page, stop):
+    project = Path(page.project)
+    calls = []
+    # Both scripts wait for a gate opened only after the interruption. The first is detached
+    # by a completed tool call; the second runs in a grandchild, not the shell we spawned.
+    script = ('for i in {1..300}; do if test -f release; then touch "$1"; exit; fi; sleep .05; done')
+    commands = [f"nohup bash -c '{script}' _ detached >log.txt 2>&1 &",
+                f"bash -c 'touch started; {script}' _ late & wait"]
+
+    class Responses(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            calls.append(1)
+            output = [dict(type='function_call', name='bash', call_id=f'run{i}',
+                           arguments=json.dumps(dict(command=cmd))) for i, cmd in enumerate(commands)]
+            event = dict(type='response.completed', response=dict(output=output if len(calls) == 1 else []))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
+
+    def wait_for(filename):
+        deadline = time.monotonic() + 8
+        while not (project / filename).exists():
+            assert time.monotonic() < deadline, filename
+            time.sleep(.05)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            sid = page.create_session()
+            cfg = page.home / 'sessions' / sid / 'config.json'
+            data = json.loads(cfg.read_text())
+            data.update(api_base=f'http://127.0.0.1:{server.server_port}/v1', mid_turn_steering=False)
+            cfg.write_text(json.dumps(data))
+            page.eval(f'openSession("{sid}")')
+            page.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
+            page.eval("setInput('start'); send()")
+            wait_for('started')
+            page.eval("setInput('later'); send('queue')")
+            page.wait_for('view.waiting.length === 1 && !view.sending')
+            pending = page.eval('view.waiting[0].dataset.id')
+            if stop == 'escape':
+                page.tab.locator('#input').press('Escape')
+                page.wait_for('!view.state.busy && !view.waiting.length')
+                assert page.tab.locator('#input').input_value() == 'later'
+            else:
+                page.restart(graceful=stop == 'shutdown')
+                page.eval(f'openSession("{sid}")')
+                page.wait_for('view.waiting.length === 1 && !view.state.busy')
+                assert page.eval('view.waiting[0].dataset.id') == pending
+                assert page.tab.locator('#outbox .delivery').text_content() == 'Recovered'
+            (project / 'release').touch()
+            wait_for('detached')
+            time.sleep(.3)
+            assert not (project / 'late').exists()
+            assert len(calls) == 1
+        finally:
+            (project / 'release').touch()
+            server.shutdown()

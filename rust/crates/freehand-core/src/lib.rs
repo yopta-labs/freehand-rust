@@ -19,6 +19,7 @@ pub mod reply_images;
 mod request;
 pub mod runtime_settings;
 pub mod session;
+mod shell_group;
 pub mod snapshots;
 pub mod stats_gc;
 pub mod steering;

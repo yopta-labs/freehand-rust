@@ -27,6 +27,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 pub(crate) const CHATGPT_PLAN: &str = "ChatGPT plan";
@@ -220,7 +221,14 @@ impl ControllerInner {
     }
 }
 
+#[derive(Clone, Default)]
+struct Workers {
+    shutdown: CancellationToken,
+    active: TaskTracker,
+}
+
 pub struct SessionController {
+    workers: Workers,
     pub id: String,
     pub inner: Mutex<ControllerInner>,
     pub broadcast_tx: broadcast::Sender<SequencedEvent>,
@@ -228,7 +236,12 @@ pub struct SessionController {
 }
 
 impl SessionController {
+    #[cfg(test)]
     fn try_new(session: SessionHandle) -> anyhow::Result<Arc<Self>> {
+        Self::with_workers(session, Workers::default())
+    }
+
+    fn with_workers(session: SessionHandle, workers: Workers) -> anyhow::Result<Arc<Self>> {
         let (outbox, queue) = crate::outbox::Outbox::load(&session)?;
         let id = session.id.clone();
         let suggestion_turn = fs::read_to_string(session.dir.join(".state").join("workbench.json"))
@@ -247,6 +260,7 @@ impl SessionController {
 
         let (broadcast_tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
+            workers,
             id,
             inner: Mutex::new(ControllerInner {
                 last_access: std::time::Instant::now(),
@@ -364,6 +378,10 @@ impl SessionController {
             if send_id.is_some_and(|id| guard.outbox.accepted(id)) {
                 return Ok("accepted");
             }
+            anyhow::ensure!(
+                !self.workers.shutdown.is_cancelled(),
+                "Server is shutting down"
+            );
             guard.check_outbox()?;
             let busy = guard.busy;
             let selected = guard.pending.as_ref().unwrap_or(&guard.session.config);
@@ -550,6 +568,11 @@ impl SessionController {
             g.steering = None;
             g.cancel = None;
             g.clear_questions();
+            // Esc returns drafts to a live editor. At shutdown the only consumer left
+            // is the next process, so leave unconfirmed messages in the durable outbox.
+            if self.workers.shutdown.is_cancelled() {
+                return;
+            }
             let mut messages = std::mem::take(&mut g.live_steers);
             messages.append(&mut g.queue);
             if let Some(msg) = g.claimed.take() {
@@ -597,12 +620,18 @@ impl SessionController {
     }
 
     async fn run_worker_loop(self: Arc<Self>, mut resume: Option<Agent>) {
+        let _active = self.workers.active.token();
         let _wguard = self.worker_lock.lock().await;
         let mut last_problem: Option<String> = None;
 
         loop {
             let (next, sess_snapshot, cancel_tok, inbox, has_more) = {
                 let mut g = self.inner.lock().unwrap();
+                if self.workers.shutdown.is_cancelled() {
+                    g.busy = false;
+                    g.cancel = None;
+                    break;
+                }
                 // A manual retry uses the existing transcript. It must not consume queued messages.
                 let next = if resume.is_some() {
                     None
@@ -643,7 +672,7 @@ impl SessionController {
                     g.clear_questions();
                     self.questions_changed(&mut g);
                 }
-                let tok = CancellationToken::new();
+                let tok = self.workers.shutdown.child_token();
                 g.cancel = Some(tok.clone());
                 g.stopping = false;
                 g.since = now_unix();
@@ -1073,6 +1102,7 @@ impl SessionController {
     }
 
     pub async fn run_local_shell(&self, command: &str, share: bool) -> Value {
+        let _active = self.workers.active.token();
         self.invalidate_suggestion();
         self.emit(json!({
             "type": "shell_start",
@@ -1100,16 +1130,20 @@ impl SessionController {
             &session_dir,
             policy.as_ref(),
         ) {
-            Ok(()) => tokio::time::timeout(
-                std::time::Duration::from_secs(timeout.clamp(1, 86400)),
+            Ok(()) => {
                 cmd.arg(command)
                     .current_dir(&workdir)
                     .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+                    .kill_on_drop(true);
+                tokio::select! {
+                    biased;
+                    _ = self.workers.shutdown.cancelled() => Err(std::io::ErrorKind::Interrupted.into()),
+                    out = tokio::time::timeout(
+                        Duration::from_secs(timeout.clamp(1, 86400)),
+                        freehand_core::bash::shell_output(cmd),
+                    ) => out.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+                }
+            }
             Err(err) => Err(std::io::Error::other(err.to_string())),
         };
 
@@ -2415,12 +2449,24 @@ pub(crate) fn history_window(
 
 #[derive(Default)]
 pub struct ControllerHub {
+    workers: Workers,
     controllers: Mutex<HashMap<String, Arc<SessionController>>>,
 }
 
 const MAX_IDLE_CONTROLLERS: usize = 8;
 
 impl ControllerHub {
+    pub(crate) fn stop_workers(&self) {
+        self.workers.shutdown.cancel();
+        self.workers.active.close();
+    }
+
+    pub(crate) async fn wait_for_workers(&self) {
+        // A stalled hook or provider must not prevent exit. Shell groups have their
+        // own crash fallback if a worker cannot acknowledge cancellation in time.
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.workers.active.wait()).await;
+    }
+
     fn trim(map: &mut HashMap<String, Arc<SessionController>>, current: &str) {
         if map.len() <= MAX_IDLE_CONTROLLERS {
             return;
@@ -2469,7 +2515,7 @@ impl ControllerHub {
         if handle.id != sid {
             anyhow::bail!("Session not found");
         }
-        let ctrl = SessionController::try_new(handle)?;
+        let ctrl = SessionController::with_workers(handle, self.workers.clone())?;
         map.insert(ctrl.id.clone(), Arc::clone(&ctrl));
         Self::trim(&mut map, sid);
         Ok(ctrl)
@@ -2478,7 +2524,7 @@ impl ControllerHub {
     pub fn insert(&self, handle: SessionHandle) -> anyhow::Result<Arc<SessionController>> {
         let mut map = self.controllers.lock().unwrap();
         let id = handle.id.clone();
-        let ctrl = SessionController::try_new(handle)?;
+        let ctrl = SessionController::with_workers(handle, self.workers.clone())?;
         map.insert(id, Arc::clone(&ctrl));
         Self::trim(&mut map, &ctrl.id);
         Ok(ctrl)

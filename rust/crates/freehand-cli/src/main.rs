@@ -554,7 +554,7 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
             let srv_state = srv.state.clone();
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
-                    freehand_web::RunningWebServer::shutdown_state(&srv_state);
+                    freehand_web::RunningWebServer::shutdown_and_wait(&srv_state).await;
                 }
                 res = srv.wait() => {
                     res?;
