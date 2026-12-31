@@ -10,6 +10,7 @@ import pytest
 @pytest.mark.parametrize('changed', [False, True])
 def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
     requests = []
+    release = threading.Event()
 
     class Responses(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -24,6 +25,8 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
                 item = dict(type='function_call', call_id='once', name='bash',
                             arguments=json.dumps(dict(command='printf x >> ran')))
             else:
+                if not release.wait(20):
+                    return
                 item = dict(type='message', role='assistant', content=[dict(type='output_text', text='Recovered')])
             event = dict(type='response.completed', response=dict(output=[item]))
             self.send_response(200)
@@ -61,7 +64,15 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
                 assert len(requests) == 2
                 assert json.loads(transcript.read_text()) == modified
             else:
+                for reopen in [False, True]:
+                    if reopen:
+                        page.eval(f'openSession("{sid}")')
+                    page.wait_for("view.state?.busy && log.querySelectorAll('.turn.live .shimmer').length === 1",
+                                  timeout=4)
+                    assert page.eval("!log.querySelector('.again, .retry-status') && view.turnStart > 0")
+                release.set()
                 page.wait_for("!view.state.busy && document.querySelector('#log').innerText.includes('Recovered')")
+                assert page.eval("!log.querySelector('.turn.live') && !!log.querySelector('.say .foot')")
                 assert len(requests) == 3
                 assert requests[1] == requests[2]
                 assert page.eval("!document.querySelector('.receipt .again')")
@@ -75,6 +86,7 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
             assert Path(page.project, 'ran').read_text() == 'x'
             assert not page.exceptions
         finally:
+            release.set()
             server.shutdown()
 
 

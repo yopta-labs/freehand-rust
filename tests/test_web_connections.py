@@ -209,3 +209,89 @@ def test_general_limits_do_not_replace_a_named_connection_with_flat_defaults(pag
         saved = json.loads(settings.read_text())
         assert saved['connections']['local']['config'] == profile
         assert saved['max_cost_usd'] == 1
+
+
+def test_gateway_protocol_editor_keeps_json_and_rejects_invalid_rules(page):
+    _open_current(page)
+    page.tab.get_by_text('Advanced settings', exact=True).first.click(timeout=5000)
+    page.tab.get_by_text('Endpoint and authentication', exact=True).first.click(timeout=5000)
+    raw = page.tab.get_by_label('Gateway (JSON)', exact=True)
+    gw = dict(api_base='http://127.0.0.1:1/v1', model_providers={'private-*': 'openai-chat'})
+    raw.fill(json.dumps(gw), timeout=5000)
+    model = page.tab.get_by_label('Gateway model ID or prefix')
+    api = page.tab.get_by_label('Gateway model protocol')
+    model.fill('private-one')
+    api.select_option('anthropic')
+    gw['model_providers']['private-one'] = 'anthropic'
+    assert json.loads(raw.input_value()) == gw
+    page.tab.locator('.gateway-routes button').filter(has_text='private-*').click()
+    assert api.input_value() == 'openai-chat'
+    api.select_option('')
+    del gw['model_providers']['private-*']
+    assert json.loads(raw.input_value()) == gw
+    page.tab.get_by_role('button', name='Save', exact=True).last.click(timeout=5000)
+    page.wait_for('api("/api/workbench/advanced").then(r=>r.values.gateway?.model_providers?.["private-one"])')
+    assert _profile(page)['config']['gateway'] == gw
+    assert page.eval('''api("/api/workbench/advanced", {values:{gateway:{api_base:"http://127.0.0.1:1/v1",
+        model_providers:{"*bad":"openai-chat"}}}}).then(()=>false,()=>true)''')
+    assert _profile(page)['config']['gateway'] == gw
+
+
+def test_live_gateway_switch_keeps_byok_bill_and_reply_image_out_of_model_input(page):
+    import base64
+    from pathlib import Path
+    calls = []
+    gif = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+    image = Path(page.project, 'plot.gif')
+    image.write_bytes(base64.b64decode(gif))
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            calls.append((self.path, request))
+            if self.path.endswith('/chat/completions'):
+                delta = dict(content='Result: ![chart](plot.gif)')
+                usage = dict(prompt_tokens=21, completion_tokens=7, cost=0.25, is_byok=True,
+                             cost_details=dict(upstream_inference_cost=0.75))
+                chunks = [json.dumps(dict(choices=[dict(delta=delta, finish_reason='stop')], usage=usage)), '[DONE]']
+            else:
+                msg = dict(type='message', role='assistant', content=[dict(type='output_text', text='Switched')])
+                chunks = [json.dumps(dict(type='response.completed', response=dict(output=[msg])))]
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(''.join(f'data: {s}\n\n' for s in chunks).encode())
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            path = page.home / 'config.json'
+            settings = json.loads(path.read_text())
+            settings.update(model='team/Qwen3-Coder', gateway=dict(
+                api_base=f'http://127.0.0.1:{server.server_port}/v1',
+                model_providers={'private-*': 'openai-chat', 'private-best': 'openai-responses'}))
+            path.write_text(json.dumps(settings))
+            sid = page.eval('api("/api/sessions",{}).then(s=>s.id)')
+            page.eval(f'openSession("{sid}")')
+            page.eval("setInput('first'); void send()")
+            page.wait_for('!view.state.busy && log.querySelector("img.md-img[src*=media]")?.naturalWidth === 1')
+            folder = page.home / 'sessions' / sid
+            meta = json.loads((folder / '.state/meta.json').read_text())
+            assert meta['cost_known'] and meta['cost_usd'] == 1.0
+            assert 'reply_images' in (folder / 'log/journal.jsonl').read_text()
+            image.unlink()
+            page.eval("chooseModel('private-best')")
+            page.eval("setInput('second'); void send()")
+            page.wait_for("!view.state.busy && log.innerText.includes('Switched')")
+            assert [(p, r['model']) for p, r in calls] == [
+                ('/v1/chat/completions', 'team/Qwen3-Coder'), ('/v1/responses', 'private-best')]
+            history = json.dumps(calls[-1][1]['input'])
+            assert 'plot.gif' in history and gif not in history and 'reply_images' not in history
+            page.restart()
+            page.eval(f'openSession("{sid}")')
+            page.wait_for('log.querySelector("img.md-img[src*=media]")?.naturalWidth === 1')
+        finally:
+            server.shutdown()

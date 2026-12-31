@@ -45,6 +45,7 @@ pub enum AgentEvent {
     },
     Usage(TokenTotals),
     TextDelta(String),
+    ReplyImages(Value),
     ReasoningDelta(String),
     BlockEnd,
     ToolStart {
@@ -672,11 +673,20 @@ impl Agent {
                 );
             }
             if !turn_out.assistant_text.trim().is_empty() {
-                self.session.append_journal(
-                    "assistant",
-                    self.session.meta.turn,
-                    json!({ "text": turn_out.assistant_text }),
-                );
+                let mut reply = json!({ "text": turn_out.assistant_text });
+                if turn_out.assistant_text.contains("![") {
+                    let images = crate::reply_images::capture(
+                        &self.session.dir,
+                        std::path::Path::new(&self.session.config.workdir),
+                        &turn_out.assistant_text,
+                    );
+                    if images.as_object().is_some_and(|m| !m.is_empty()) {
+                        emit(AgentEvent::ReplyImages(images.clone()));
+                    }
+                    reply["reply_images"] = images;
+                }
+                self.session
+                    .append_journal("assistant", self.session.meta.turn, reply);
                 final_reply = turn_out.assistant_text.clone();
             }
 
@@ -1204,7 +1214,11 @@ impl Agent {
             return;
         }
 
-        if let Some(direct) = usage.direct_cost_usd.filter(|d| *d >= 0. && d.is_finite()) {
+        if let Some(direct) = usage.direct_cost_usd.filter(|d| {
+            *d >= 0.
+                && d.is_finite()
+                && !(usage.is_byok && self.session.config.pricing_per_token.is_some())
+        }) {
             self.session.meta.cost_usd += direct;
         } else if usage.input_tokens == 0 && usage.output_tokens == 0 {
             self.session.meta.cost_known = false;

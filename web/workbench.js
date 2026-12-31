@@ -26,7 +26,12 @@
   let selected = "files";
   // a commit message being written outlives the Git panel being drawn again (a stage, an unstage, a refresh), one per
   // repository; it is let go once committed
-  const commitDrafts = new Map();
+  const commitDrafts = recall("freehand.commitDrafts", {});
+  function saveCommitDraft(root, message) {
+    if (message) commitDrafts[root] = message;
+    else delete commitDrafts[root];
+    keep("freehand.commitDrafts", commitDrafts);
+  }
   const filesAt = new Map();                          // the Files list's folder and options, per conversation
   // pages of the settings window (the workbench draws them there) and the settings tab each is on
   const settingsTab = { workspaces: "workspaces", usage: "usage", trash: "trash",
@@ -638,6 +643,7 @@
       const refresh = () => open("git");
       const op = async (action, extra = {}) => {
         const result = await post("git", { action, ...extra }, sid);
+        if (action === "commit" && commitDrafts[data.root] === extra.message) saveCommitDraft(data.root, "");
         if (result.output) toast(result.output.slice(-300));
         if (result.path) {
           await addProject(result.path);
@@ -720,8 +726,8 @@
           if (!data.files.length) list.append(panelEmpty("checkCircle", tr("Nothing to commit", "没有可提交的内容"),
             tr("Working tree clean", "工作区干净")));
           const message = field("Commit message");
-          message.input.value = commitDrafts.get(data.root) || "";
-          message.input.addEventListener("input", () => commitDrafts.set(data.root, message.input.value));
+          message.input.value = commitDrafts[data.root] || "";
+          message.input.addEventListener("input", () => saveCommitDraft(data.root, message.input.value));
           const selectedPaths = () => {
             if (!chosen.size) throw new Error("Select files first.");
             return [...chosen];
@@ -738,10 +744,7 @@
             button("Commit staged", async () => {
               if (await confirmDialog("Commit staged files?", "Git hooks and signing run as configured. "
                 + "Only the index is committed.", "Commit")) {
-                const said = message.input.value;
-                commitDrafts.delete(data.root);             // before the panel is drawn again around the commit
-                try { await op("commit", { message: said }); }
-                catch (err) { commitDrafts.set(data.root, said); throw err; }
+                await op("commit", { message: message.input.value });
               }
             }));
           if (data.files.some((f) => `${f.index}${f.worktree}`.includes("U")
@@ -2369,6 +2372,48 @@
           "Chat Completions only. For example: {\"temperature\": 0.7}. Not applied to Responses or Anthropic.",
           "仅用于 Chat Completions，例如 {\"temperature\": 0.7}；不作用于 Responses 或 Anthropic。")),
       ];
+      // Edit the same JSON as the advanced field, including hand-written wildcard rules.
+      const routes = el("div", "gateway-routes");
+      const pattern = textBox("", "text", "team/Qwen3-Coder, private-*, *");
+      pattern.setAttribute("aria-label", "Gateway model ID or prefix");
+      const protocol = select([["", tr("Automatic", "自动")], ...["openai-responses", "openai-chat", "anthropic"]
+        .map((key) => [key, protocols[key]])], "");
+      protocol.setAttribute("aria-label", "Gateway model protocol");
+      const rules = el("div");
+      const gateway = () => { try { return JSON.parse(fields.gateway.value); } catch { return null; } };
+      const pickProtocol = () => {
+        const map = gateway()?.model_providers || {}, id = pattern.value.trim();
+        protocol.value = Object.hasOwn(map, id) ? map[id] : "";
+      };
+      const showRoutes = () => {
+        const gw = gateway();
+        routes.hidden = !gw?.api_base;
+        rules.replaceChildren();
+        for (const [id, api] of Object.entries(gw?.model_providers || {})) {
+          rules.append(button(`${id} → ${protocols[api] || api}`, () => {
+            pattern.value = id; pickProtocol(); protocol.focus();
+          }, "quiet-btn"));
+        }
+        pickProtocol();
+      };
+      pattern.addEventListener("input", pickProtocol);
+      protocol.addEventListener("change", () => {
+        const gw = gateway(), id = pattern.value.trim();
+        if (!id || id.slice(0, -1).includes("*")) {
+          pattern.focus(); pickProtocol(); toast(tr("Enter a model ID or prefix*.", "输入模型 ID 或前缀*。")); return;
+        }
+        const map = Object.assign(Object.create(null), gw.model_providers);
+        if (protocol.value) map[id] = protocol.value; else delete map[id];
+        if (Object.keys(map).length) gw.model_providers = map; else delete gw.model_providers;
+        fields.gateway.value = JSON.stringify(gw, null, 2);
+        fields.gateway.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      routes.append(text(tr("Gateway model ID or prefix", "网关模型 ID 或前缀")), row(pattern, protocol), rules,
+        text(tr("Exact ID wins, then longest prefix*. Automatic removes the selected rule.",
+          "完整 ID 优先，其次最长前缀*。自动将移除此规则。")));
+      fields.gateway.addEventListener("input", showRoutes);
+      showRoutes();
+      requestFields.splice(1, 0, routes);
       const modelOptions = el("div", "model-overrides");
       modelOptions.append(el("h4", "", tr("Per-model overrides", "单模型覆盖")), text(tr(
         "Settings for one model ID of this connection. Empty fields use the connection's own.",

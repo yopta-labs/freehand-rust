@@ -1,8 +1,7 @@
 use crate::assets::{lookup_static_asset, render_index_html};
 use crate::controller::{
     build_rich_history, decode_base64_image_payload, describe_service_and_account, image_budget,
-    paginate_session_history, picture_mime_from_filename, ControllerHub, SessionController,
-    CHATGPT_PLAN, MAX_IMAGE_BYTES,
+    picture_mime_from_filename, ControllerHub, SessionController, CHATGPT_PLAN, MAX_IMAGE_BYTES,
 };
 use crate::html_preview::{is_html_file, HtmlPreviewHub};
 use crate::security::{
@@ -98,6 +97,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/mcp/{name}/tools", get(handle_mcp_tools))
         // Session GET routes
         .route("/api/sessions/{sid}", get(handle_get_session))
+        .route("/api/sessions/{sid}/find", post(handle_find))
         .route("/api/sessions/{sid}/events", get(handle_session_events))
         .route(
             "/api/sessions/{sid}/images/{name}",
@@ -955,6 +955,41 @@ async fn handle_files(
     json_ok(json!({ "files": files }))
 }
 
+async fn handle_find(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Some(search) = crate::history_search::Search::new(
+        body["query"].as_str().unwrap_or_default(),
+        body["scope"].as_str().unwrap_or("all"),
+    ) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_search",
+            "Invalid query or scope.",
+        );
+    };
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    let dir = ctrl.inner.lock().unwrap().session.dir.clone();
+    let _cancel_on_disconnect = search.cancel.clone().drop_guard();
+    match tokio::task::spawn_blocking(move || crate::controller::search_journal(&dir, search)).await
+    {
+        Ok(Ok(result)) => json_ok(result),
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "search_failed",
+            "Could not search conversation.",
+        ),
+    }
+}
+
 async fn handle_get_session(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -997,7 +1032,8 @@ async fn handle_get_session(
         )
     };
 
-    let page = match paginate_session_history(&sess_dir, mode, before) {
+    let around = q.get("around").map(|v| v.parse().unwrap_or(usize::MAX));
+    let page = match crate::controller::history_window(&sess_dir, mode, before, around) {
         Ok(p) => p,
         Err((code, err_code, msg)) => return api_error(code, err_code, msg),
     };
@@ -1634,6 +1670,17 @@ async fn handle_raw_file(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
+    if let Some(digest) = q.get("media") {
+        let dir = ctrl.inner.lock().unwrap().session.dir.clone();
+        let Some((bytes, mime)) = freehand_core::reply_images::read(&dir, digest) else {
+            return (StatusCode::NOT_FOUND, "Image missing or changed").into_response();
+        };
+        let mut resp = Response::new(Body::from(bytes));
+        resp.headers_mut()
+            .insert("Content-Type", HeaderValue::from_static(mime));
+        apply_security_headers(resp.headers_mut(), false);
+        return resp;
+    }
     let Some(raw_p) = q.get("path") else {
         return (StatusCode::BAD_REQUEST, "Missing path").into_response();
     };

@@ -89,8 +89,12 @@ def test_last_turn_jump_finishes_when_an_image_loads_mid_scroll(page, position):
       });
     """)
     click(page, '.timeline-mark:last-child')
-    page.wait_for("chart.naturalHeight > 0")
-    page.wait_for("Math.abs(offset() - 16) < 2", timeout=3)
+    # naturalHeight alone can be observed before image decode, layout and the final easing frame.
+    page.wait_for("chart.src !== ''")
+    page.eval("chart.decode()")
+    page.wait_for("chart.offsetHeight > 0 && Math.abs(offset() - 16) < 2", timeout=3)
+    page.eval("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))")
+    assert page.eval("Math.abs(offset() - 16) < 2")
     assert page.eval("document.activeElement === target && !view.stuck")
 
 
@@ -353,22 +357,20 @@ def test_scroll_requests_history_before_the_top_and_keeps_the_reader_visible(pag
 
 def test_large_history_page_is_reused_without_skipping_or_splitting_turns(page):
     sid = long_session(page)
+    # Put queued messages in the real journal: search no longer needs to mount all 32 rows.
+    journal = page.home / 'sessions' / sid / 'log/journal.jsonl'
+    lines = journal.read_text().splitlines()
+    for i in reversed(range(11, 43)):
+        lines.insert(i * 4 + 2, json.dumps(dict(kind='user', text='queued', queued=True)))
+    journal.write_text('\n'.join(lines) + '\n')
     page.eval(f'openSession("{sid}")')
     page.eval("""
         window.requests = 0;
         const original = window.api;
-        window.api = async path => {
-          const data = await original(path);
+        window.api = async (path, ...args) => {
+          const data = await original(path, ...args);
           if (path.includes('&before=') && !requests++) {
-            const expanded = [];
-            for (const ev of data.history) {
-              if (ev.type === "assistant") {
-                expanded.push({ type: "user", text: "queued", queued: true });
-                ev.text += "x".repeat(10000);
-              }
-              expanded.push(ev);
-            }
-            data.history = expanded;
+            for (const ev of data.history) if (ev.type === "assistant") ev.text += "x".repeat(10000);
           }
           return data;
         };
@@ -387,9 +389,12 @@ def test_large_history_page_is_reused_without_skipping_or_splitting_turns(page):
     assert page.eval("[...log.querySelectorAll(TURN_ROWS)].map(n=>Number(n.dataset.n))") == list(range(75))
     assert page.eval("log.querySelectorAll('.virtual-turn').length > 20")
     page.eval("openFind(); $('findtext').value='queued'; findMatches()")
-    page.wait_for("finder.ranges.length === 32")
-    assert page.eval("[...log.querySelectorAll('.you:not(.queued)')].map(n=>Number(n.dataset.n))") == list(range(75))
-    assert page.eval("log.querySelectorAll('.you.queued').length === 32 && view.sent.length === 107")
+    page.wait_for("$('findcount').textContent === '1 of 32'")
+    assert page.eval("[...log.querySelectorAll(TURN_ROWS)].map(n=>Number(n.dataset.n))") == list(range(75))
+    assert page.eval("view.sent.filter(t=>t==='queued').length === 32 && view.sent.length === 107")
+    assert page.eval("log.querySelectorAll('.virtual-turn').length > 20")
+    page.eval('stepMatch(-1)')
+    assert page.eval("$('findcount').textContent === '32 of 32' && finder.ranges[0].toString() === 'queued'")
 
 
 def test_older_turns_prepend_without_moving_the_reader_or_disturbing_a_live_reply(page):

@@ -65,3 +65,33 @@ def test_paste_preserves_link_addresses_without_loading_clipboard_html(page):
         input.dispatchEvent(new ClipboardEvent('paste',{cancelable:true,clipboardData:clip}))''')
     assert page.eval('input.value') == 'prefix: One (https://example.test/one) and Two'
     assert not page.eval('!!window.loaded')
+
+
+def test_old_reply_images_keep_separate_versions_after_restart_and_in_export(page):
+    import base64
+    from pathlib import Path
+    original = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+    changed = 'R0lGODlhAgABAIAAAAAAAP///ywAAAAAAgABAAACAgQKADs='
+    path = Path(page.project, 'chart.gif')
+    path.write_bytes(base64.b64decode(original))
+    turn = [dict(kind='user', text='Plot'), dict(kind='assistant', text='![chart](chart.gif)'),
+            dict(kind='turn_end', status='replied')]
+    sid = page.create_session(turn)
+    folder = page.home / 'sessions' / sid
+    page.eval(f'openSession("{sid}")')
+    page.wait_for('log.querySelector("img.md-img")?.naturalWidth === 1')
+    path.write_bytes(base64.b64decode(changed))
+    with (folder / 'log/journal.jsonl').open('a') as log:
+        for item in turn:
+            print(json.dumps(item), file=log)
+    page.restart()
+    page.eval(f'openSession("{sid}")')
+    widths = '[...log.querySelectorAll("img.md-img")].map(i=>i.naturalWidth).join() === "1,2"'
+    page.wait_for(widths)
+    path.unlink()
+    page.tab.reload()
+    page.wait_for('typeof view !== "undefined" && !!view.state && ' + widths)
+    html = page.eval('fetch(at("export"),{headers:freehandAuthHeaders()}).then(r=>r.text())')
+    assert 'data:image/gif;base64,' + original in html
+    assert 'data:image/gif;base64,' + changed in html
+    assert json.loads((folder / 'transcript.json').read_text()) == []

@@ -307,6 +307,13 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 #findbar[hidden] { display: none; }
 #findtext { width: 220px; min-width: 0; border: 0; outline: 0; background: none; color: var(--ink); font: inherit;
             font-size: 13px; padding: 4px 6px; }
+#findscope { min-width: 80px; max-width: 165px; font: inherit; font-size: 13px; padding: 3px;
+             color: var(--ink); background: var(--raised); border: 1px solid var(--hair); border-radius: 6px; }
+@media (max-width: 640px) {
+  #findbar { flex-wrap: wrap; }
+  #findtext { flex-basis: 100%; }
+  #findscope { flex: 1; }
+}
 #findcount { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; min-width: 44px;
              text-align: right; }
 ::highlight(find) { background: color-mix(in srgb, var(--amber) 35%, transparent); color: inherit; }

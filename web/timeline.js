@@ -54,7 +54,7 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     const turn = turns[index];
     if (!turn) return;
     hide();
-    if (!turn.node && !await loadThrough(index)) return;
+    if ((!turn.node || turn.node.remote) && !await loadThrough(index)) return;
     const node = mountTurn(turn.node?.isConnected ? turn.node :
       log.querySelector(`.you[data-n="${index}"],.virtual-turn[data-n="${index}"]`));
     if (!node) return;

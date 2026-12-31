@@ -43,9 +43,28 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub direct_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub is_byok: bool,
 }
 
 impl TokenUsage {
+    fn chat_cost(&mut self, usage: &Value) {
+        if usage.get("cost").is_none() && usage.get("is_byok").is_none() {
+            return;
+        }
+        self.is_byok = usage["is_byok"] == true;
+        let dollars = |v: &Value| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
+        let fee = dollars(&usage["cost"]);
+        // BYOK reports the router fee, not the bill. Fall back to token pricing if the split is incomplete.
+        self.direct_cost_usd = if self.is_byok {
+            dollars(&usage["cost_details"]["upstream_inference_cost"])
+                .map(|cost| cost + fee.unwrap_or_default())
+                .filter(|total| total.is_finite())
+        } else {
+            fee
+        };
+    }
+
     // WS steering chains can have several response boundaries. Bill all reported tokens, use only
     // the final input as context, and never present a partial cache counter as a complete hit rate.
     pub(crate) fn add_response(&mut self, response: &Value) -> u64 {
@@ -1180,9 +1199,7 @@ pub(crate) async fn parse_openai_chat_sse_response(
                     .or_else(|| u.get("output_tokens"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(usage.output_tokens);
-                if let Some(c) = u.get("cost").and_then(|v| v.as_f64()) {
-                    usage.direct_cost_usd = Some(c);
-                }
+                usage.chat_cost(u);
             }
             let Some(choice) = ev
                 .get("choices")
@@ -1611,7 +1628,7 @@ impl AnthStreamAccumulator {
             cached_tokens: self.cache_read,
             cache_write_tokens: self.cache_create,
             output_tokens: self.out_tok,
-            direct_cost_usd: None,
+            ..Default::default()
         };
 
         Ok(ProviderTurnOutput {
@@ -1806,6 +1823,25 @@ impl SseLineParser {
         }
         out
     }
+}
+
+#[test]
+fn chat_router_cost_never_counts_a_byok_fee_as_the_bill() {
+    let mut usage = TokenUsage::default();
+    for (byok, cost, expected) in [
+        (true, json!(0.75), Some(1.0)),
+        (false, json!(0.75), Some(0.25)),
+        (true, Value::Null, None),
+        (true, json!(-1), None),
+        (true, json!(0), Some(0.25)),
+    ] {
+        usage.chat_cost(
+            &json!({"cost":0.25,"is_byok":byok,"cost_details":{"upstream_inference_cost":cost}}),
+        );
+        assert_eq!(usage.direct_cost_usd, expected);
+    }
+    usage.chat_cost(&json!({"is_byok":true,"cost_details":{"upstream_inference_cost":0.8}}));
+    assert_eq!(usage.direct_cost_usd, Some(0.8));
 }
 
 #[cfg(test)]

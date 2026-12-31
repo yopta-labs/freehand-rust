@@ -700,6 +700,9 @@ impl SessionController {
                     "delta": delta,
                 }));
             }
+            AgentEvent::ReplyImages(images) => {
+                self.emit(json!({"type":"reply_images", "images":images}));
+            }
             AgentEvent::BlockEnd => {
                 self.emit(json!({ "type": "block_end" }));
             }
@@ -1672,8 +1675,14 @@ fn parse_journal(
     start: Option<&TurnBoundary>,
     base: usize,
     lazy: bool,
+    mut search: Option<&mut crate::history_search::Search>,
 ) -> Vec<Value> {
-    let stored_imgs = list_stored_image_names(session_dir);
+    let stored_imgs = if search.is_some() {
+        Vec::new()
+    } else {
+        list_stored_image_names(session_dir)
+    };
+    let skip_outputs = search.as_ref().is_some_and(|s| !s.outputs());
     let mut img_cursor = start.map_or(0, |t| t.image_idx);
     let mut events: Vec<Value> = Vec::new();
     let mut turns: Vec<usize> = Vec::new();
@@ -1682,6 +1691,13 @@ fn parse_journal(
     let mut reader = reader;
     let mut buf = Vec::new();
     loop {
+        // Reuse replay semantics (legacy commands, checkpoints and rewinds) without accumulating history.
+        if let Some(find) = search.as_mut() {
+            if find.cancel.is_cancelled() {
+                return Vec::new();
+            }
+            events.drain(..).for_each(|event| find.visit(event));
+        }
         buf.clear();
         let Ok(n) = reader.read_until(b'\n', &mut buf) else {
             break;
@@ -1716,6 +1732,10 @@ fn parse_journal(
         }
 
         let mut add_output = |mut event: Value, output: &str, legacy: bool| {
+            if skip_outputs {
+                events.push(event);
+                return;
+            }
             if lazy
                 && n <= MAX_LAZY_LINE
                 && (output.len() >= 4096 || (legacy && !output.is_empty()))
@@ -1742,7 +1762,7 @@ fn parse_journal(
                     .unwrap_or(false);
                 let img_cnt = v.get("images").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
                 let mut pics = Vec::new();
-                for _ in 0..img_cnt {
+                for _ in 0..img_cnt.min(stored_imgs.len()) {
                     if let Some(name) = stored_imgs.get(img_cursor) {
                         pics.push(name.clone());
                     }
@@ -1785,6 +1805,9 @@ fn parse_journal(
             "rewind" => {
                 let keep_users = v.get("users").and_then(|u| u.as_u64()).unwrap_or(0) as usize;
                 let keep_users = keep_users.saturating_sub(base);
+                if let Some(find) = search.as_mut() {
+                    find.rewind(keep_users);
+                }
                 if keep_users < turns.len() {
                     let cut_ev_idx = turns[keep_users];
                     events.truncate(cut_ev_idx);
@@ -1806,6 +1829,9 @@ fn parse_journal(
                 if !t.is_empty() {
                     events.push(json!({
                         "type": "assistant",
+                        "reply_images": if search.is_none() {
+                            freehand_core::reply_images::for_event(session_dir, line_offset, &v)
+                        } else {Value::Null},
                         "text": t,
                         "at": at,
                     }));
@@ -2023,12 +2049,29 @@ fn parse_journal(
         }));
     }
 
+    if let Some(find) = search {
+        events.drain(..).for_each(|event| find.visit(event));
+    }
     events
+}
+
+pub(crate) fn search_journal(
+    dir: &Path,
+    mut search: crate::history_search::Search,
+) -> std::io::Result<Value> {
+    match fs::File::open(dir.join("log/journal.jsonl")) {
+        Ok(file) => {
+            parse_journal(dir, BufReader::new(file), None, 0, false, Some(&mut search));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    Ok(search.results())
 }
 
 pub fn build_rich_history(session_dir: &Path) -> Vec<Value> {
     fs::File::open(session_dir.join("log/journal.jsonl"))
-        .map(|file| parse_journal(session_dir, BufReader::new(file), None, 0, false))
+        .map(|file| parse_journal(session_dir, BufReader::new(file), None, 0, false, None))
         .unwrap_or_default()
 }
 
@@ -2050,6 +2093,15 @@ pub fn paginate_session_history(
     session_dir: &Path,
     mode: Option<&str>,
     before: Option<&str>,
+) -> Result<Value, (StatusCode, &'static str, &'static str)> {
+    history_window(session_dir, mode, before, None)
+}
+
+pub(crate) fn history_window(
+    session_dir: &Path,
+    mode: Option<&str>,
+    before: Option<&str>,
+    around: Option<usize>,
 ) -> Result<Value, (StatusCode, &'static str, &'static str)> {
     let before_clean = before.map(|s| s.trim()).filter(|s| !s.is_empty());
 
@@ -2106,6 +2158,42 @@ pub fn paginate_session_history(
         }));
     }
 
+    if let Some(n) = around {
+        if n >= end_turn || before_clean.is_none() || effective_mode != "window" {
+            return Err((
+                StatusCode::CONFLICT,
+                "history_changed",
+                "Conversation changed. Reopen it.",
+            ));
+        }
+        // A random seek must not replay all intervening pages or a potentially live last turn.
+        let mut start = n;
+        let mut end = n + 1;
+        while start > n.saturating_sub(4)
+            && turns[end].offset - turns[start - 1].offset <= PAGE_MAX_BYTES
+        {
+            start -= 1;
+        }
+        while end < (n + 5).min(end_turn)
+            && turns[end + 1].offset - turns[start].offset <= PAGE_MAX_BYTES
+        {
+            end += 1;
+        }
+        let first = &turns[start];
+        file.seek(SeekFrom::Start(first.offset as u64))
+            .map_err(|_| {
+                (
+                    StatusCode::CONFLICT,
+                    "history_changed",
+                    "Conversation changed. Reopen it.",
+                )
+            })?;
+        let reader = BufReader::new(file.take((turns[end].offset - first.offset) as u64));
+        return Ok(
+            json!({"history":parse_journal(session_dir,reader,Some(first),start,true,None)}),
+        );
+    }
+
     let mut first_turn = end_turn.saturating_sub(1);
     let min_turn = end_turn.saturating_sub(PAGE_MAX_TURNS);
     while first_turn > min_turn {
@@ -2134,6 +2222,7 @@ pub fn paginate_session_history(
         start,
         first_turn,
         effective_mode != "recent",
+        None,
     );
     let older = if first_turn > 0 {
         Value::String(format!("{first_turn}:{}", turns[first_turn].offset))

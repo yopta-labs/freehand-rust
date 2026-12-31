@@ -1,4 +1,15 @@
 export default {
+  "Tool results": "Результаты команд",
+  "Model replies": "Ответы модели",
+  "Your messages": "Мои сообщения",
+  "Conversation only": "Только переписка",
+  "All messages and tools": "Всё, включая работу",
+  "Search scope": "Область поиска",
+  "Gateway model ID or prefix": "ID модели или префикс на шлюзе",
+  "Gateway model protocol": "Протокол модели на шлюзе",
+  "Enter a model ID or prefix*.": "Введите ID модели или префикс*.",
+  "Exact ID wins, then longest prefix*. Automatic removes the selected rule.":
+    "Сначала точный ID, затем самый длинный префикс*. Автоматический выбор удаляет это правило.",
   "Turn performance": "Время и токены",
   "Request preparation": "Подготовка запроса",
   "Provider round trips": "Запросы к провайдеру",

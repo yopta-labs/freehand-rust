@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Freehand Rust — config.json",
+  "description": "User settings in FREEHAND_HOME. Unknown extension settings are preserved.",
+  "type": "object",
+  "allOf": [{"$ref": "#/$defs/connection"}],
+  "properties": {
+    "$schema": {"type": "string"},
+    "active_connection": {"type": ["string", "null"]},
+    "connections": {"type": "object", "additionalProperties": {"$ref": "#/$defs/profile"}},
+    "projects": {"type": "object", "additionalProperties": {"type": ["boolean", "string"]}},
+    "model_catalog_url": {"type": ["string", "null"]},
+    "web_theme": {"type": ["string", "null"]},
+    "show_thinking": {"type": ["string", "null"]},
+    "notify": {"enum": ["system", "bell", "off", true, false, null]},
+    "progress_updates": {"type": ["boolean", "null"]},
+    "next_question": {"type": ["boolean", "null"]},
+    "instruction_fallbacks": {"anyOf": [{"$ref": "#/$defs/strings"}, {"type": "null"}]},
+    "request_max_retries": {"$ref": "#/$defs/retries"},
+    "stream_max_retries": {"$ref": "#/$defs/retries"},
+    "unbounded_connection_retries": {"type": ["boolean", "null"]},
+    "retry_budget_s": {"type": ["number", "null"], "minimum": 0},
+    "bash_timeout_s": {"type": ["integer", "null"], "minimum": 1, "maximum": 86400},
+    "tool_output_max_chars": {"$ref": "#/$defs/positive"},
+    "max_turns": {"$ref": "#/$defs/positive"},
+    "max_cost_usd": {"type": ["number", "null"], "minimum": 0},
+    "shell_environment_policy": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "inherit": {"enum": ["all", "core", "none", null]},
+        "ignore_default_excludes": {"type": ["boolean", "null"]},
+        "exclude": {"$ref": "#/$defs/strings"},
+        "include_only": {"$ref": "#/$defs/strings"},
+        "set": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean", "null"]}}
+      }
+    },
+    "mcp_servers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/mcp"}},
+    "hooks": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [{"$ref": "#/$defs/hook"}, {"type": "array", "items": {"$ref": "#/$defs/hook"}}]
+      }
+    }
+  },
+  "$defs": {
+    "retries": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295},
+    "positive": {"type": ["integer", "null"], "minimum": 1},
+    "price": {"type": "number", "minimum": 0},
+    "strings": {"type": "array", "items": {"type": "string"}},
+    "stringMap": {"type": "object", "additionalProperties": {"type": "string"}},
+    "profile": {
+      "type": "object",
+      "required": ["config"],
+      "properties": {
+        "name": {"type": "string"},
+        "config": {"$ref": "#/$defs/connection"},
+        "models": {"$ref": "#/$defs/strings", "uniqueItems": true, "maxItems": 1000},
+        "last_models": {"$ref": "#/$defs/strings"},
+        "icon": {"type": "object", "properties": {"text": {"type": "string"}, "color": {"type": "string"}}}
+      }
+    },
+    "connection": {
+      "type": "object",
+      "allOf": [{"$ref": "#/$defs/modelOptions"}],
+      "properties": {
+        "provider": {
+          "enum": ["openai-responses", "openai-chat", "anthropic", "copilot", "bedrock", "bedrock-openai",
+                   "azure", "azure-claude", "vertex", "vertex-claude", null]
+        },
+        "model": {"type": ["string", "null"]},
+        "api_base": {"type": ["string", "null"]},
+        "api_key_env": {"type": ["string", "null"], "description": "Environment variable name, not a key."},
+        "auth": {"enum": ["auto", "chatgpt", "api_key", "google", "none", null]},
+        "region": {"type": ["string", "null"]},
+        "azure_mode": {"enum": ["chat", "responses", null]},
+        "gateway": {"$ref": "#/$defs/gateway"},
+        "model_options": {"type": ["object", "null"], "additionalProperties": {"$ref": "#/$defs/modelOptions"}},
+        "model_defaults": {"$ref": "#/$defs/modelOptions"},
+        "mid_turn_steering": {"enum": [true, false, "on", "off", "true", "false", "auto", null]},
+        "prompt_cache_key": {"type": ["boolean", "null"]},
+        "stream_idle_timeout_ms": {"type": ["integer", "null"], "minimum": 1, "maximum": 86400000},
+        "compaction": {
+          "anyOf": [
+            {"type": ["boolean", "null"]},
+            {
+              "$ref": "#/$defs/budget",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "model_overrides": {"type": "object", "additionalProperties": {"$ref": "#/$defs/budget"}}
+              }
+            }
+          ]
+        },
+        "pricing_per_token": {
+          "type": ["object", "null"], "required": ["input", "output"],
+          "properties": {
+            "input": {"$ref": "#/$defs/price"}, "output": {"$ref": "#/$defs/price"},
+            "cached_input": {"$ref": "#/$defs/price"}, "cache_write": {"$ref": "#/$defs/price"}
+          }
+        }
+      },
+      "if": {"required": ["gateway"], "properties": {"gateway": {"type": "object"}}},
+      "then": {"properties": {"auth": {"not": {"enum": ["chatgpt", "google"]}}}}
+    },
+    "modelOptions": {
+      "type": "object",
+      "properties": {
+        "reasoning_effort": {"type": ["string", "null"], "pattern": "\\S"},
+        "service_tier": {"type": ["string", "null"], "pattern": "\\S"},
+        "context_window": {"$ref": "#/$defs/positive"},
+        "max_output_tokens": {"$ref": "#/$defs/positive"},
+        "image_max_bytes": {"$ref": "#/$defs/positive"},
+        "request_extra": {
+          "type": ["object", "null"],
+          "propertyNames": {"not": {"enum": ["model", "messages", "input", "stream", "tools"]}}
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "threshold_tokens": {"$ref": "#/$defs/positive"},
+        "reserve_tokens": {"type": "integer", "minimum": 0},
+        "keep_recent_tokens": {"type": "integer", "minimum": 0}
+      }
+    },
+    "gatewayURL": {
+      "type": "string", "format": "uri",
+      "pattern": "^(https://[^/@?#\\s]+|http://(localhost|127(?:\\.[0-9]+){3}|\\[::1\\])(:[0-9]+)?)(/[^?#\\s]*)?$"
+    },
+    "gateway": {
+      "type": ["object", "null"], "required": ["api_base"], "additionalProperties": false,
+      "properties": {
+        "api_base": {"$ref": "#/$defs/gatewayURL"},
+        "anthropic_api_base": {"$ref": "#/$defs/gatewayURL"},
+        "api_key_env": {"type": ["string", "null"]},
+        "accounts": {"type": "object", "propertyNames": {"pattern": "[^-]"},
+                     "additionalProperties": {"type": "string", "minLength": 1}},
+        "model_providers": {
+          "type": "object",
+          "description": "Exact model ID, then longest prefix ending in *, then automatic family detection.",
+          "propertyNames": {"minLength": 1, "maxLength": 1000, "pattern": "^(?!\\s)(?!.*\\s$)[^*]*\\*?$"},
+          "additionalProperties": {"enum": ["openai-responses", "openai-chat", "anthropic"]}
+        }
+      }
+    },
+    "mcp": {
+      "type": "object", "oneOf": [{"required": ["command"]}, {"required": ["url"]}],
+      "properties": {
+        "command": {"type": "string", "minLength": 1}, "args": {"$ref": "#/$defs/strings"},
+        "env": {"$ref": "#/$defs/stringMap"}, "cwd": {"type": "string"},
+        "persistent": {"type": "boolean"}, "idle_s": {"type": "integer", "minimum": 0},
+        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "url": {"type": "string", "format": "uri"}, "headers": {"$ref": "#/$defs/stringMap"},
+        "oauth": {"type": "object", "properties": {
+          "client_id": {"type": "string"}, "scope": {"type": "string"}, "issuer": {"type": "string"}
+        }}
+      }
+    },
+    "hook": {
+      "anyOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "object", "required": ["command"], "properties": {
+          "command": {"type": "string", "minLength": 1}, "timeout_s": {"type": "number", "minimum": 1, "maximum": 120}
+        }}
+      ]
+    }
+  }
+}

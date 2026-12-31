@@ -115,10 +115,11 @@ const readResponse = async (response) => {
   return data;
 };
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const headers = { ...window.freehandAuthHeaders() };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const options = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) };
+  if (signal) options.signal = signal;
   let response;
   try {
     response = await fetch(path, options);
@@ -868,7 +869,7 @@ function rememberBlock(block) {
 
 function closeBlocks(now = false) {
   if (view.text) {
-    rememberBlock({ type: "assistant", text: view.text.raw });
+    rememberBlock({ type: "assistant", text: view.text.raw, reply_images: view.text.node.replyImages });
     view.text.node.dataset.raw = view.text.raw;       // its copy button has it all while the rest flows in
     closePaced(view.text, now);
   }
@@ -911,7 +912,10 @@ function liveDescription() {
 }
 
 function liveLabel() {
-  return view.state?.stopping ? "Stopping…" : liveDescription() || "Working";
+  if (view.state?.stopping) return "Stopping…";
+  if (view.retry) return "Retrying…";
+  const phase = { thinking: "Thinking", writing: "Writing a reply", retrying: "Retrying…" }[view.label];
+  return liveDescription() || phase || "Working";
 }
 
 function addTool(name, args) {
@@ -1056,6 +1060,7 @@ function foldLive() {
   if (view.replaying) return;
   const nodes = [];
   for (let n = log.lastElementChild; n && !n.matches(".you"); n = n.previousElementSibling) {
+    if (n.matches(".receipt.err")) break;
     if (n.matches(".turn:not(.live)")) return;
     if (n !== view.working) nodes.unshift(n);
   }
@@ -1069,6 +1074,8 @@ function foldLive() {
 function ensureLive() {
   if (view.replaying) return;
   for (let n = log.lastElementChild; n && !n.matches(".you"); n = n.previousElementSibling) {
+    // A resumed request reuses the same user message. The failed attempt's work is already settled.
+    if (n.matches(".receipt.err")) break;
     if (n.matches(".turn")) return;                   // there already, or the turn is over
   }
   const box = el("details", "turn live");
@@ -1172,6 +1179,12 @@ function foldTurn(end = view.clock, stats = null) {
   let start = null;                                   // the message that started the turn
   for (let n = root.lastElementChild; n && !n.matches(".turn:not(.live)"); n = n.previousElementSibling) {
     if (n === view.working) continue;
+    if (n.matches(".receipt.err")) {
+      last ||= nodes;
+      start = [...root.querySelectorAll(".you:not(.queued)")].at(-1);
+      foldRun(nodes, Math.max(0, end - Number(n.dataset.at || end)) / 1000);
+      break;
+    }
     if (!n.matches(".you")) { nodes.unshift(n); continue; }
     // The trailing Working line moves or disappears. Anchor only a visible answer that survives the fold.
     if (!last && !stick && !view.replaying) {
@@ -1683,6 +1696,12 @@ function showPictures(pictures, at) {
   }, "picture").finally(() => cleanup());
 }
 
+function replyImageURL(node, path) {
+  const digest = node.replyImages?.[path];
+  const query = typeof digest === "string" ? `media=${encodeURIComponent(digest)}` : `path=${encodeURIComponent(path)}`;
+  return authURL(`/api/sessions/${view.session}/file?${query}`);
+}
+
 function bindReplyImages(node) {
   for (const img of node.querySelectorAll("img.md-img:not([src])")) {
     if (!view.session) { img.replaceWith(img.alt || img.dataset.path); continue; }
@@ -1700,7 +1719,7 @@ function bindReplyImages(node) {
       fallback.dataset.alt = img.alt;
       img.replaceWith(fallback);
     }, { once: true });
-    img.src = authURL(`/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`);
+    img.src = replyImageURL(node, img.dataset.path);
   }
 }
 
@@ -1717,7 +1736,11 @@ function fillSay(node, text) {
   node.prepend(button);
   return node;
 }
-const sayNode = (text, cls = "say") => fillSay(el("div", cls), text);
+function sayNode(text, cls = "say", replyImages) {
+  const node = el("div", cls);
+  node.replyImages = replyImages;
+  return fillSay(node, text);
+}
 
 function clockTime(ms) {
   const d = new Date(ms);
@@ -1854,7 +1877,7 @@ function show(ev) {
   if (ev.type === "user" || JOURNAL_ONLY.has(ev.type)) view.recording = null;
   showEvent(ev);
   const busy = atWork(view.state);
-  if ((ev.type === "user" || ev.type === "model_call") && (busy || ev.type === "model_call")) ensureLive();
+  if (ev.type === "model_call" || (ev.type === "user" || ev.type === "turn_resume") && busy) ensureLive();
   if (FOLDS_LIVE.has(ev.type) && busy) foldLive();
 }
 
@@ -1893,6 +1916,7 @@ function showEvent(ev) {
       if (view.sentPics && !ev.queued && !ev.pics) { ev = { ...ev, pics: view.sentPics }; view.sentPics = null; }
       if (!ev.queued) {
         foldTurn(before);
+        view.label = "";
         view.workDescription = "";
       }
       if (!ev.queued && !view.replaying && view.state && !view.state.busy) {   // sent from another tab
@@ -1985,7 +2009,10 @@ function showEvent(ev) {
       (view.replayRoot || log).querySelectorAll(".again").forEach((b) => b.remove());
       if (!view.replaying && view.state) {
         view.turnStart = Date.now();
-        setState({ ...view.state, busy: true, stopping: false, retry_id: null });
+        view.workDescription = "";
+        view.retry = null;
+        drawRetry();
+        setState({ ...view.state, busy: true, since: view.turnStart / 1000, stopping: false, retry_id: null });
         working("retrying");
       }
       break;
@@ -2009,11 +2036,20 @@ function showEvent(ev) {
       feed(view.text, ev.delta);
       working("writing");
       break;
+    case "reply_images":
+      if (view.text) {
+        const node = view.text.node;
+        node.replyImages = ev.images;
+        for (const img of node.querySelectorAll("img.md-img")) {
+          if (ev.images[img.dataset.path]) img.src = replyImageURL(node, img.dataset.path);
+        }
+      }
+      break;
     case "assistant":
       closeBlocks();
       endGroup();
       rememberBlock({ type: "assistant", text: ev.text, cut: ev.cut });
-      add(sayNode(ev.text, ev.cut ? "say cut" : "say"));
+      add(sayNode(ev.text, ev.cut ? "say cut" : "say", ev.reply_images));
       break;
     case "reasoning":
     case "thought":
@@ -2193,6 +2229,7 @@ function showEvent(ev) {
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
         const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
+        receipt.dataset.at = view.clock;
         if (ev.status === "error" && ev.retry_id) {
           const again = el("button", "link again", "Try again");
           again.type = "button";
@@ -2281,7 +2318,7 @@ function renderChars(ev) {
 
 // Keep the initial render small too. A single fenced reply can expand to thousands of highlight spans.
 function visibleTail(items, turns) {
-  if (!turns.length || !$('findbar').hidden) return 0;
+  if (!turns.length) return 0;
   if (turns.length <= WINDOW_TURNS && view.historyChars <= WINDOW_CHARS) return 0;
   let chars = 0, start = turns.length - 1;
   for (let i = items.length - 1; i >= 0; i--) {
@@ -2302,6 +2339,54 @@ function turnSpacer(events, height) {
   node.setAttribute("aria-hidden", "true");
   return node;
 }
+// A search jump can skip hundreds of pages. Reuse timeline previews as unhydrated virtual rows;
+// the original cursor still serves Up-arrow recall, independently of the order we visit turns.
+function sparseHistory() {
+  const earlier = log.querySelector('.earlier');
+  if (!earlier) return;
+  const anchor = earlier.nextElementSibling, top = anchor.getBoundingClientRect().top;
+  view.sparse = { cursor: earlier.cursor, pending: null };
+  const fragment = document.createDocumentFragment();
+  earlier.previews.forEach(({text, at}, n) => {
+    const row = turnSpacer([{ type: 'user', text, at, n }], 300);
+    row.remote = true;
+    fragment.append(row);
+  });
+  earlier.replaceWith(fragment);
+  log.scrollTop += anchor.getBoundingClientRect().top - top;
+  lastScrollTop = log.scrollTop;
+}
+
+async function hydrateWindow(row) {
+  const sparse = view.sparse, load = sessionLoad;
+  const current = () => load === sessionLoad && sparse === view.sparse && row.isConnected;
+  while (sparse.pending && current()) await sparse.pending;
+  if (!current() || !row.remote) return current();
+  const path = `/api/sessions/${view.session}?history=window&before=${encodeURIComponent(sparse.cursor)}`;
+  const fetchWindow = async () => {
+    try {
+      const page = await api(`${path}&around=${row.dataset.n}`);
+      if (!current()) return false;
+      let slot = null;
+      for (const event of page.history) {
+        if (event.type === 'user' && !event.queued) {
+          const node = log.querySelector(`.virtual-turn[data-n="${event.n}"]`);
+          slot = node?.remote ? node : null;
+          if (slot) { slot.remote = false; slot.events = []; }
+        }
+        if (slot) slot.events.push(event);
+      }
+      if (row.remote) throw new Error('Conversation changed. Reopen it.');
+      scheduleWindow();
+      return true;
+    } catch (error) {
+      if (current()) { sparse.failed = true; toast(error.message); }
+      return false;
+    } finally { sparse.pending = null; }
+  };
+  return sparse.pending = fetchWindow();
+}
+
 function mountTurn(node) {
   if (!node?.matches(".virtual-turn")) return node;
   const fragment = olderFragment(node.events, false), first = fragment.firstElementChild;
@@ -2313,9 +2398,9 @@ function scheduleWindow() {
   windowFrame = requestAnimationFrame(() => {
     windowFrame = 0;
     const heavy = view.historyChars > WINDOW_CHARS;
-    if (!$('findbar').hidden || (!heavy && log.childElementCount < WINDOW_TURNS)) return;
+    if (!view.sparse && !heavy && log.childElementCount < WINDOW_TURNS) return;
     const rows = [...log.querySelectorAll(TURN_ROWS)];
-    if (!heavy && rows.length <= WINDOW_TURNS) return;
+    if (!view.sparse && !heavy && rows.length <= WINDOW_TURNS) return;
     const selection = getSelection();
     if (!selection.isCollapsed && log.contains(selection.anchorNode)) return;
     const bounds = log.getBoundingClientRect(), margin = Math.max(1000, bounds.height * 2);
@@ -2326,11 +2411,13 @@ function scheduleWindow() {
     let changed = false;
     for (let i = 0; i < rows.length - 1; i++) {
       const row = rows[i];
-      if (!row.events) continue;
+      if (!row.events || row === finder.row) continue;
       // Separate the load and eviction boundaries so small scroll reversals don't rebuild code blocks.
       const pad = row.matches(".virtual-turn") ? margin : margin * 1.5;
       if (tops[i + 1] > bounds.top - pad && tops[i] < bounds.bottom + pad) {
-        if (row.matches(".virtual-turn")) { rows[i] = mountTurn(row); changed = true; }
+        if (row.remote) {
+          if (!view.sparse.pending && !view.sparse.failed) void hydrateWindow(row);
+        } else if (row.matches(".virtual-turn")) { rows[i] = mountTurn(row); changed = true; }
         continue;
       }
       if (row.matches(".virtual-turn")) continue;
@@ -2354,7 +2441,7 @@ function scheduleWindow() {
 }
 
 function replay(history, busy, root) {
-  Object.assign(view, { replayRoot: root, replaying: true, recording: null, retry: null,
+  Object.assign(view, { replayRoot: root, replaying: true, recording: null, retry: null, label: "",
     callNodes: new Set(), text: null,
     tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
     sent: [], clock: 0 });
@@ -2477,6 +2564,10 @@ async function loadThrough(n, wanted = () => true) {
   const load = sessionLoad;
   while (load === sessionLoad && wanted()) {
     const earlier = log.querySelector(".earlier");
+    if (view.sparse) {
+      const row = log.querySelector(`.virtual-turn[data-n="${n}"]`);
+      return row?.remote ? hydrateWindow(row) : true;
+    }
     if (!earlier || earlier.previews.length <= n) return true;
     if (!await earlier.loadPage(true)) break;
   }
@@ -2484,6 +2575,7 @@ async function loadThrough(n, wanted = () => true) {
 }
 
 function drawHistory(history, busy = false, older = null, previews = []) {
+  view.sparse = null;
   clearHighlights();
   backlog.at = -1;
   clearTimeout(view.retryTimer);
@@ -4270,7 +4362,7 @@ function clearSession(loading = false) {
   keep("freehand.lastSession", "");
   stopListening();
   clearTimeout(view.retryTimer);
-  Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
+  Object.assign(view, { sparse: null, retry: null, callNodes: new Set(), session: null, stream: null,
     text: null, tool: null, group: null, recording: null, waiting: [],
     userMessages: new Set(), sent: [], historyChars: 0, workDescription: "" });
   bringDraft();
@@ -4290,6 +4382,7 @@ function clearSession(loading = false) {
 function drawOpening(data) {
   setState(null);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
+  view.label = data.state?.doing?.kind;
   setState(data.state);
   if (data.said) {                                    // the reply being written: what there is of it is simply there
     show({ type: "text", delta: data.said });
@@ -4489,7 +4582,8 @@ function backlogStep(older) {
   if (older && backlog.at < 0 && before) return false;
   if (older ? before.includes("\n") : backlog.at < 0 || after.includes("\n")) return false;
   if (backlog.at < 0) {
-    backlog = { at: -1, draft: input.value, cursor: log.querySelector(".earlier")?.cursor, list: [] };
+    backlog = { at: -1, draft: input.value, cursor: view.sparse?.cursor || log.querySelector(".earlier")?.cursor,
+      list: [] };
     appendSent(backlog, view.sent);
   }
   const next = backlog.at + (older ? 1 : -1);
@@ -7733,9 +7827,10 @@ document.addEventListener("keydown", (event) => {
 // ---- find in the conversation -------------------------------------------------------------------------------------
 // The desktop app has no find of its own; the browser's does not open folded work. Matches are marked with the CSS
 // highlight API, so the page itself is not changed, and a match in folded work opens its fold.
-const finder = { ranges: [], at: -1 };
+const finder = { ranges: [], at: -1, total: 0 };
 // Search through inline Markdown, but never join separate paragraphs, lines or messages.
-function findTextRanges(query) {
+const HIGHLIGHT_PAGE = 200;
+function findTextRanges(query, roots = [log], skip = 0, counter = null) {
   const inline = new Set(["STRONG", "EM", "DEL", "CODE", "A", "SPAN"]);
   const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
   const nodes = [], ranges = [];
@@ -7744,7 +7839,10 @@ function findTextRanges(query) {
     if (!text) return;
     // Matches are ordered. Walk the original nodes once to map both ends of each highlight.
     let at = 0, offset = 0;
-    for (let match; (match = pattern.exec(text));) {
+    for (let match; (counter || ranges.length < HIGHLIGHT_PAGE) && (match = pattern.exec(text));) {
+      if (counter) counter.total++;
+      if (skip > 0) { skip--; continue; }
+      if (ranges.length >= HIGHLIGHT_PAGE) continue;
       const end = match.index + match[0].length;
       const range = new Range();
       while (offset + nodes[at].length <= match.index) offset += nodes[at++].length;
@@ -7772,38 +7870,114 @@ function findTextRanges(query) {
       }
     }
   }
-  visit(log);
-  flush();
+  for (const root of roots) {
+    if (!counter && ranges.length >= HIGHLIGHT_PAGE) break;
+    visit(root);
+    flush();
+  }
   return ranges;
 }
+const findFields = { user: ".you", assistant: ".say", command: '.step[data-kind="tool"]', output: ".tool-output" };
+function fieldRoots(field, node) {
+  if (!node) return [];
+  if (field === "command") return [...node.querySelectorAll(".cmd, .raw-command")];
+  if (field === "user") return [node.querySelector(".text") || node];
+  return [node];
+}
+function localMatches(query, scope) {
+  const selector = scope === "chat" ? ".you, .say" : findFields[scope];
+  const roots = scope === "all" ? [log] : [...log.querySelectorAll(selector)].flatMap(node =>
+    fieldRoots(node.matches(".you") ? "user" : scope, node));
+  const skip = Math.floor(finder.position / HIGHLIGHT_PAGE) * HIGHLIGHT_PAGE;
+  finder.at = finder.position - skip;
+  finder.total = 0;
+  finder.ranges = findTextRanges(query, roots, skip, finder);
+}
+function resetFinder() {
+  clearTimeout(finder.timer);
+  finder.request?.abort();
+  Object.assign(finder, { request: null, revealed: [], ranges: [], hits: null,
+    position: 0, total: 0, at: 0, row: null });
+  if (window.CSS && CSS.highlights) { CSS.highlights.delete('find'); CSS.highlights.delete('find-here'); }
+}
 async function findMatches() {
-  const q = $("findtext").value;
-  finder.ranges = [];
-  if (q && log.querySelector(".earlier")) {
-    // The next conversation may have already finished searching for the very same query.
-    const pending = finder.ranges;
-    $("findcount").textContent = "Loading…";
-    const wanted = () => !$("findbar").hidden && $("findtext").value === q;
-    if (!await loadThrough(0, wanted)) {
-      if (finder.ranges === pending && wanted()) $("findcount").textContent = "";
-      return;
-    }
-    if (finder.ranges !== pending || !wanted()) return;
+  const query = $('findtext').value, scope = $('findscope').value;
+  resetFinder();
+  if (!query) { showMatch(); return; }
+  // When the whole conversation is already visible, search the actual rendered text, including live edits.
+  const remote = view.session && (view.sparse || view.historyChars > WINDOW_CHARS
+    || log.querySelector('.earlier, .virtual-turn, [data-deferred]'));
+  if (!remote) {
+    if (!view.session) for (const row of log.querySelectorAll('.virtual-turn')) mountTurn(row);
+    localMatches(query, scope);
+    showMatch();
+    return;
   }
-  if (q) {
-    const pending = finder.ranges;
-    for (const row of log.querySelectorAll(":scope > .virtual-turn")) mountTurn(row);
-    const lazy = [...log.querySelectorAll(".tool-output")].filter(node => node.loadOutput);
-    // Search is the only operation that needs the content of all collapsed tools.
-    if (lazy.length) $("findcount").textContent = "Loading…";
-    for (let i = 0; i < lazy.length; i += 4) {
-      await Promise.all(lazy.slice(i, i + 4).map(node => node.loadOutput?.()));
-      if (finder.ranges !== pending || $("findbar").hidden || $("findtext").value !== q) return;
+  const request = finder.request = new AbortController(), load = sessionLoad;
+  const current = () => load === sessionLoad && finder.request === request && !$('findbar').hidden;
+  $('findcount').textContent = 'Loading…';
+  try {
+    const result = await api(at('find'), { query, scope }, request.signal);
+    if (!current()) return;
+    finder.hits = result.hits;
+    // A provider can still be writing the last message; it isn't a journal event yet.
+    if (view.text?.node.isConnected && ['all', 'chat', 'assistant'].includes(scope)) {
+      const counter = { total: 0 };
+      findTextRanges(query, [view.text.node], 0, counter);
+      if (counter.total) finder.hits.push({ live: view.text.node, field: "assistant", count: counter.total });
     }
-    finder.ranges = findTextRanges(q);
+    for (const hit of finder.hits) { hit.start = finder.total; finder.total += hit.count; }
+    await revealHit();
+  } catch (err) {
+    if (current()) { $('findcount').textContent = ''; toast(err.message); }
   }
-  finder.at = finder.ranges.length ? Math.min(Math.max(finder.at, 0), finder.ranges.length - 1) : -1;
+}
+async function revealHit() {
+  const { position, hits, request } = finder, load = sessionLoad;
+  const current = () => load === sessionLoad && finder.request === request && position === finder.position;
+  const hit = hits.find(h => position < h.start + h.count);
+  if (!hit) { showMatch(); return; }
+  let field = hit.live;
+  if (!field) {
+    if (hit.n < (log.querySelector('.earlier')?.previews.length || 0)) sparseHistory();
+    let row = log.querySelector(`.you[data-n="${hit.n}"], .virtual-turn[data-n="${hit.n}"]`);
+    if (row?.remote) {
+      const ready = await hydrateWindow(row);
+      if (!current()) return;
+      if (!ready) { $('findcount').textContent = ''; return; }
+      row = log.querySelector(`.you[data-n="${hit.n}"], .virtual-turn[data-n="${hit.n}"]`);
+    }
+    if (row !== finder.row) {
+      // Do not pin every visited result in memory. Never collapse work opened by the reader.
+      for (const details of finder.revealed) details.open = false;
+      finder.revealed.length = 0;
+    }
+    finder.row = row = mountTurn(row);
+    const blocks = [], selector = findFields[hit.field];
+    for (let node = row; node; node = node.nextElementSibling) {
+      if (node !== row && node.matches('.you:not(.queued), .virtual-turn')) break;
+      if (node.matches(selector)) blocks.push(node);
+      blocks.push(...node.querySelectorAll(selector));
+    }
+    field = blocks[hit.index];
+    if (hit.field === 'output' && field?.loadOutput) {
+      await field.loadOutput();
+      if (!current()) return;
+    }
+  }
+  // Millions of identical characters need a count, not millions of live DOM Range objects.
+  const index = position - hit.start, skip = Math.floor(index / HIGHLIGHT_PAGE) * HIGHLIGHT_PAGE;
+  finder.ranges = findTextRanges($("findtext").value, fieldRoots(hit.field, field), skip);
+  finder.at = index - skip;
+  if (!finder.ranges[finder.at] && field) {
+    // Markdown can render different punctuation than the journal. Keep navigation usable in that case.
+    for (let parent = field; parent && parent !== log; parent = parent.parentElement) {
+      if (parent.tagName === 'DETAILS') parent.open = true;
+    }
+    field.scrollIntoView({block:'center'});
+  }
   showMatch();
+  scheduleWindow();
 }
 function showMatch() {
   const marks = window.CSS && CSS.highlights;
@@ -7812,11 +7986,19 @@ function showMatch() {
     marks.set("find", new Highlight(...finder.ranges));
     if (here) marks.set("find-here", new Highlight(here)); else marks.delete("find-here");
   }
-  $("findcount").textContent = !$("findtext").value ? "" : here ? `${finder.at + 1} of ${finder.ranges.length}`
+  $("findcount").textContent = !$("findtext").value ? "" : finder.total ? `${finder.position + 1} of ${finder.total}`
     : "none";
   if (!here) return;
   for (let n = here.startContainer.parentElement; n && n !== log; n = n.parentElement) {
-    if (n.tagName === "DETAILS" && !n.open) n.open = true;
+    if (n.tagName === "DETAILS" && !n.open) {
+      // A matched command in a visible summary does not require the deferred output below it.
+      if (n.matches(".step") && n.querySelector("[data-deferred]")
+          && n.firstElementChild.contains(here.startContainer)) {
+        continue;
+      }
+      n.open = true;
+      if (finder.hits) finder.revealed.push(n);
+    }
   }
   // A match can sit deep inside command output, itself inside the bounded work panel. Centre the text, not
   // its containing <pre>, from the innermost scrollport out so it is visible through every clipping edge.
@@ -7836,15 +8018,16 @@ function showMatch() {
   syncLatest();
 }
 function stepMatch(by) {
-  if (!finder.ranges.length) return findMatches();
-  finder.at = (finder.at + by + finder.ranges.length) % finder.ranges.length;
+  if (!finder.total) return findMatches();
+  finder.position = (finder.position + by + finder.total) % finder.total;
+  if (finder.hits) return revealHit();
+  if (finder.total > HIGHLIGHT_PAGE) localMatches($("findtext").value, $("findscope").value);
+  else finder.at = finder.position;
   showMatch();
 }
-// The messages were replaced, so the matches point into the old ones.
 function findAgain() {
-  finder.ranges = [];
-  finder.at = 0;
-  if (!$("findbar").hidden) findMatches();
+  resetFinder();
+  if (!$("findbar").hidden) return findMatches();
 }
 function openFind() {
   $("findbar").hidden = false;
@@ -7855,11 +8038,14 @@ function openFind() {
 function closeFind() {
   $("findbar").hidden = true;
   scheduleWindow();
-  finder.ranges = [];
-  if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
+  resetFinder();
   input.focus();
 }
-$("findtext").addEventListener("input", () => { finder.at = 0; findMatches(); });
+$("findscope").addEventListener("change", findAgain);
+$("findtext").addEventListener("input", () => {
+  resetFinder();
+  finder.timer = setTimeout(findMatches, 100);
+});
 $("findtext").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
   if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeFind(); }
@@ -7872,7 +8058,7 @@ document.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   if (!mod || event.altKey) return;
   const key = event.key.toLowerCase();
-  if (key === "f" && !event.shiftKey && (desktop || !$("findbar").hidden
+  if (key === "f" && !event.shiftKey && (desktop || view.session || !$("findbar").hidden
       || log.querySelector(".earlier, .virtual-turn, .tool-output[data-deferred]"))) {
     event.preventDefault();
     openFind();  // native browser search cannot see unloaded turns

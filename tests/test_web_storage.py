@@ -62,3 +62,37 @@ def test_snapshot_limit_warns_once_and_preserves_chat(page, boundary):
             assert warning.count() == 1 and 'откат файлов недоступен' in warning.inner_text()
         finally:
             server.shutdown()
+
+
+def test_git_commit_draft_survives_server_restart_and_clears_after_success(page):
+    import subprocess
+
+    def git(*args):
+        subprocess.run(['git', *args], cwd=page.project, check=True, capture_output=True)
+
+    git('init')
+    git('config', 'user.name', 'Local Test')
+    git('config', 'user.email', 'local@example.invalid')
+    git('config', 'commit.gpgsign', 'false')
+    (Path(page.project) / 'one').write_text('first')
+    git('add', 'one')
+    (Path(page.project) / 'two').write_text('not staged')
+    sid = page.create_session()
+
+    def editor():
+        page.eval(f'openSession("{sid}")')
+        page.eval('freehandWorkbench.open("git")')
+        field = page.tab.locator('.git-content input:not([type=checkbox])')
+        field.wait_for(timeout=5000)
+        return field
+
+    editor().fill('Пример сообщения')
+    assert page.eval('freehandStorage.flush()')
+    page.restart()
+    assert editor().input_value() == 'Пример сообщения'
+    page.tab.get_by_text('Commit staged', exact=True).click(timeout=4000)
+    page.tab.locator('dialog[open] .ink').last.click(timeout=4000)
+    page.wait_for('document.querySelector(".git-content input:not([type=checkbox])")?.value === ""')
+    assert page.eval('freehandStorage.flush()')
+    page.restart()
+    assert editor().input_value() == ''

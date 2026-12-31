@@ -184,3 +184,59 @@ def test_replaying_older_page_does_not_replace_recording_or_recycle_steered_turn
         show({type:'user',queued:true,live:true,text:'update'});show({type:'text',delta:'After'});
         show({type:'turn_end',status:'done'})''')
     assert page.eval('!log.querySelector(".you[data-n=\\"8\\"]").events && !!log.querySelector(".queued")')
+
+
+def test_scoped_journal_search_seeks_old_turns_and_only_fetches_selected_output(page):
+    events = []
+    for n in range(256):
+        events.extend([
+            dict(kind='user', text='needle' if n == 122 else f'Turn {n}'),
+            dict(kind='tool', name='bash', args={'command': 'echo needle' if n == 55 else 'echo'}, ok=True,
+                 output='x' * 15625 + ('needle' if n in (33, 187) else '')),
+            dict(kind='assistant', text='**Needle** in a haystack' if n == 0 else f'Reply {n}'),
+            dict(kind='turn_end', status='replied'),
+        ])
+    sid = page.create_session(events)
+    page.eval('''window.origFetch=fetch;window.outputs=0;window.pages=0;
+        fetch=(...args)=>{const u=String(args[0]); if(u.includes('tool_output=')) outputs++;
+          if(u.includes('history=window')) pages++; return origFetch(...args);}''')
+    page.eval(f'openSession("{sid}")')
+    page.tab.keyboard.press('Control+f')
+    page.tab.select_option('#findscope', 'assistant')
+    page.tab.fill('#findtext', 'needle in a haystack')
+    page.wait_for("$('findcount').textContent === '1 of 1'")
+    assert page.eval('finder.ranges[0].toString()') == 'Needle in a haystack'
+    assert page.eval('outputs === 0 && pages <= 3 && log.querySelectorAll(".you").length < 60')
+    page.tab.fill('#findtext', 'needle')
+    for scope, total, n in [('chat', 2, 0), ('all', 5, 0), ('user', 1, 122), ('command', 1, 55), ('output', 2, 33)]:
+        page.tab.select_option('#findscope', scope)
+        page.wait_for(f"$('findcount').textContent === '1 of {total}' && finder.row?.dataset.n === '{n}'")
+        assert page.eval('finder.ranges[0].toString().toLowerCase()') == 'needle'
+        assert page.eval('outputs') == int(scope == 'output')
+    page.tab.press('#findtext', 'Enter')
+    page.wait_for("$('findcount').textContent === '2 of 2' && finder.row.dataset.n === '187'")
+    assert page.eval('outputs === 2 && finder.ranges[0].toString() === "needle"')
+    page.tab.press('#findtext', 'Escape')
+    page.eval('toBottom()')
+    page.wait_for('fromBottom()<3 && log.querySelectorAll(".you").length < 60')
+    assert page.eval('log.querySelectorAll(TURN_ROWS).length === 256')
+    page.eval("setInput('',0); for(let n=0;n<34;n++) backlogStep(true)")
+    page.wait_for("input.value === 'Turn 222'")
+
+
+def test_many_hits_keep_the_full_count_and_only_one_page_of_highlights(page):
+    sid = page.create_session([dict(kind='user', text='example'),
+                               dict(kind='assistant', text='ж' * 3101),
+                               dict(kind='tool', name='bash', args={'command': 'example'}, output='ю' * 5000)])
+    for query, n in [('ж', 3101), ('ю', 5000)]:
+        if query == 'ж':
+            page.eval("drawHistory([{type:'user',text:'example',n:0},{type:'assistant',text:'ж'.repeat(3101)}])")
+        else:
+            page.eval(f'openSession("{sid}")')
+        page.eval(f"openFind(); $('findtext').value='{query}'; findMatches()")
+        assert page.eval('finder.total') == n
+        assert page.eval('finder.ranges.length') <= 200
+        page.eval('stepMatch(-1)')
+        assert page.eval('finder.ranges[finder.at].startOffset') == n - 1
+        assert page.eval('finder.ranges.length') <= 200
+        page.eval('closeFind()')

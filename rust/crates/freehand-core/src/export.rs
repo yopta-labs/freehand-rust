@@ -69,6 +69,7 @@ enum ExportItem {
     },
     Assistant {
         text: String,
+        images: Value,
     },
     Bash {
         command: String,
@@ -230,7 +231,10 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
     let mut items: Vec<ExportItem> = Vec::new();
     let mut pending_py_tool: Option<(String, Option<String>)> = None;
 
-    for line in raw.lines() {
+    let mut offset = 0;
+    for line in raw.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
         let Ok(ev) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -306,6 +310,7 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
                 let t = ev.get("text").and_then(|s| s.as_str()).unwrap_or("").trim();
                 if !t.is_empty() {
                     items.push(ExportItem::Assistant {
+                        images: crate::reply_images::for_event(&session.dir, start, &ev),
                         text: t.to_string(),
                     });
                 }
@@ -544,7 +549,7 @@ pub fn export_session_markdown(session: &SessionHandle) -> String {
                 out.push("</details>".into());
                 out.push(String::new());
             }
-            ExportItem::Assistant { text } => {
+            ExportItem::Assistant { text, .. } => {
                 out.push("## Assistant".into());
                 out.push(String::new());
                 out.push(text);
@@ -620,7 +625,12 @@ pub fn html_escape(input: &str) -> String {
     out
 }
 
-fn render_inline_markdown(line: &str, workdir: &Path, session_dir: &Path) -> String {
+fn render_inline_markdown(
+    line: &str,
+    workdir: &Path,
+    session_dir: &Path,
+    images: &Value,
+) -> String {
     let mut out = String::new();
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
@@ -641,7 +651,17 @@ fn render_inline_markdown(line: &str, workdir: &Path, session_dir: &Path) -> Str
         // Inline image ![alt](src)
         if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
             if let Some((alt, src, consumed)) = parse_bracket_paren(&chars[i + 1..]) {
-                if let Some(data_url) = resolve_local_markdown_image(&src, workdir, session_dir) {
+                let data = if let Some(digest) = images[&src].as_str() {
+                    crate::reply_images::read(session_dir, digest).map(|(bytes, mime)| {
+                        format!(
+                            "data:{mime};base64,{}",
+                            base64::engine::general_purpose::STANDARD.encode(bytes)
+                        )
+                    })
+                } else {
+                    resolve_local_markdown_image(&src, workdir, session_dir)
+                };
+                if let Some(data_url) = data {
                     out.push_str(&format!(
                         "<img class=\"att\" alt=\"{}\" src=\"{}\">",
                         html_escape(&alt),
@@ -696,7 +716,7 @@ fn render_inline_markdown(line: &str, workdir: &Path, session_dir: &Path) -> Str
                 let inner = &rest[..byte_end];
                 if !inner.is_empty() {
                     out.push_str("<strong>");
-                    out.push_str(&render_inline_markdown(inner, workdir, session_dir));
+                    out.push_str(&render_inline_markdown(inner, workdir, session_dir, images));
                     out.push_str("</strong>");
                     i += 2 + inner.chars().count() + 2;
                     continue;
@@ -756,7 +776,7 @@ fn resolve_local_markdown_image(src: &str, workdir: &Path, session_dir: &Path) -
     file_to_data_url(&canon)
 }
 
-fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> String {
+fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path, images: &Value) -> String {
     let mut html_out = Vec::new();
     let mut in_code_fence: Option<String> = None;
     let mut code_lines: Vec<String> = Vec::new();
@@ -767,7 +787,7 @@ fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> Stri
         if !para.is_empty() {
             let joined = para
                 .iter()
-                .map(|l| render_inline_markdown(l, workdir, session_dir))
+                .map(|l| render_inline_markdown(l, workdir, session_dir, images))
                 .collect::<Vec<_>>()
                 .join("<br>");
             out.push(format!("<p>{joined}</p>"));
@@ -781,7 +801,7 @@ fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> Stri
                 .map(|it| {
                     format!(
                         "<li>{}</li>",
-                        render_inline_markdown(it, workdir, session_dir)
+                        render_inline_markdown(it, workdir, session_dir, images)
                     )
                 })
                 .collect::<String>();
@@ -825,7 +845,7 @@ fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> Stri
             flush_list(&mut list_items, &mut html_out);
             html_out.push(format!(
                 "<h3>{}</h3>",
-                render_inline_markdown(rest.trim(), workdir, session_dir)
+                render_inline_markdown(rest.trim(), workdir, session_dir, images)
             ));
             continue;
         }
@@ -834,7 +854,7 @@ fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> Stri
             flush_list(&mut list_items, &mut html_out);
             html_out.push(format!(
                 "<h2>{}</h2>",
-                render_inline_markdown(rest.trim(), workdir, session_dir)
+                render_inline_markdown(rest.trim(), workdir, session_dir, images)
             ));
             continue;
         }
@@ -843,7 +863,7 @@ fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> Stri
             flush_list(&mut list_items, &mut html_out);
             html_out.push(format!(
                 "<h1>{}</h1>",
-                render_inline_markdown(rest.trim(), workdir, session_dir)
+                render_inline_markdown(rest.trim(), workdir, session_dir, images)
             ));
             continue;
         }
@@ -862,7 +882,7 @@ fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> Stri
             flush_list(&mut list_items, &mut html_out);
             html_out.push(format!(
                 "<blockquote>{}</blockquote>",
-                render_inline_markdown(rest, workdir, session_dir)
+                render_inline_markdown(rest, workdir, session_dir, images)
             ));
             continue;
         }
@@ -984,8 +1004,8 @@ pub fn export_session_html(session: &SessionHandle) -> String {
                 );
                 entries_html.push(format!("<div class=\"entry\">{card}</div>"));
             }
-            ExportItem::Assistant { text } => {
-                let rendered = render_markdown_to_html(&text, &workdir, &session.dir);
+            ExportItem::Assistant { text, images } => {
+                let rendered = render_markdown_to_html(&text, &workdir, &session.dir, &images);
                 entries_html.push(format!("<div class=\"entry reply\">{rendered}</div>"));
             }
             ExportItem::Bash {

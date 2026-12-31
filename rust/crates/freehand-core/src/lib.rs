@@ -14,6 +14,7 @@ pub mod model_settings;
 pub mod oauth;
 pub mod prompt;
 pub mod providers;
+pub mod reply_images;
 mod request;
 pub mod runtime_settings;
 pub mod session;

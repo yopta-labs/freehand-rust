@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod controller;
+mod history_search;
 pub mod html_preview;
 mod limits;
 mod outbox;

@@ -34,6 +34,46 @@ fn validate_options(settings: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
+fn gateway_provider<'a>(name: &str, gw: &'a Value) -> Result<&'a str> {
+    if let Some(value) = gw.get("model_providers") {
+        let rules = value
+            .as_object()
+            .context("gateway.model_providers must be an object")?;
+        let mut best = None;
+        for (id, provider) in rules {
+            let prefix = id.strip_suffix('*');
+            ensure!(
+                !id.is_empty() && id.trim() == id && id.chars().count() <= 1000
+                    && !prefix.unwrap_or(id).contains('*')
+                    && matches!(provider.as_str(), Some("openai-responses" | "openai-chat" | "anthropic")),
+                "gateway.model_providers: expected model ID or prefix* and openai-responses, openai-chat or anthropic"
+            );
+            if prefix.is_some_and(|p| name.starts_with(p))
+                && best.is_none_or(|(len, _)| id.len() > len)
+            {
+                best = Some((id.len(), provider));
+            }
+        }
+        if let Some(value) = rules.get(name).or_else(|| best.map(|(_, v)| v)) {
+            return Ok(value.as_str().unwrap());
+        }
+    }
+    // Deployment namespaces and account names are not model families. Keep the two legacy substring routes.
+    static CHAT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(r"(?:^|[-._])(?:deepseek|kimi|moonshot|qwen|qwq|glm|chatglm|minimax|grok|",
+            r"gpt-oss|llama|gemma|phi|mistral|mixtral|codestral|devstral|ministral|pixtral)(?:$|[-._:0-9])")).unwrap()
+    });
+    let lower = name.to_ascii_lowercase();
+    let slug = lower.split('@').next().unwrap().rsplit('/').next().unwrap();
+    Ok(if lower.contains("claude-") {
+        "anthropic"
+    } else if lower.contains("gemini-") || CHAT.is_match(slug) {
+        "openai-chat"
+    } else {
+        "openai-responses"
+    })
+}
+
 pub fn validate_model_settings(profile: &Map<String, Value>) -> Result<()> {
     validate_options(profile)?;
     if let Some(options) = profile.get("model_options").filter(|v| !v.is_null()) {
@@ -70,6 +110,7 @@ pub fn validate_model_settings(profile: &Map<String, Value>) -> Result<()> {
                 "Gateway requires HTTPS or loopback HTTP"
             );
         }
+        gateway_provider("", gw)?;
         if !gw["accounts"].is_null() {
             for (prefix, account) in gw["accounts"]
                 .as_object()
@@ -143,17 +184,14 @@ impl SessionConfig {
                 .as_str()
                 .context("Invalid gateway endpoint")?
                 .trim_end_matches('/');
-            let (provider, base) = if name.contains("claude-") {
-                (
-                    "anthropic",
-                    gw["anthropic_api_base"]
-                        .as_str()
-                        .unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(base)),
-                )
-            } else if name.contains("gemini-") {
-                ("openai-chat", base)
+            let provider = gateway_provider(name, gw)?;
+            let base = if provider == "anthropic" {
+                gw["anthropic_api_base"]
+                    .as_str()
+                    .unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(base))
+                    .trim_end_matches('/')
             } else {
-                ("openai-responses", base)
+                base
             };
             self.provider = provider.into();
             self.api_base = base.into();
@@ -209,5 +247,83 @@ impl SessionHandle {
         let mut next = self.config.clone();
         next.select_model(name)?;
         self.set_connection(next, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gateway_routes_whole_families_only() {
+        for model in [
+            "team/Qwen3-Coder",
+            "gw-prod-kimi-k3.1",
+            "DEEPSEEK-v3",
+            "Meta-Llama3",
+            "Gemini-test",
+            "gpt-oss:20b",
+            "devstral-1",
+            "moonshot",
+            "Gemma3",
+            "gw.ChatGLM4@x",
+            "Grok-4",
+            "MiniMax-M2",
+        ] {
+            assert_eq!(
+                gateway_provider(model, &json!({})).unwrap(),
+                "openai-chat",
+                "{model}"
+            );
+        }
+        for model in [
+            "gpt-6",
+            "qwen/team-model@kimi",
+            "philosophy",
+            "llamas",
+            "aDeepSeek-3",
+        ] {
+            assert_eq!(
+                gateway_provider(model, &json!({})).unwrap(),
+                "openai-responses"
+            );
+        }
+        assert_eq!(
+            gateway_provider("team-CLAUDE-opus", &json!({})).unwrap(),
+            "anthropic"
+        );
+    }
+
+    #[test]
+    fn gateway_exact_then_longest_prefix_before_pinning() {
+        let mut cfg = SessionConfig::default();
+        cfg.extra.insert(
+            "gateway".into(),
+            json!({"api_base":"https://example.org/v1/", "accounts":{"p-":"test"},
+            "model_providers":{"*":"openai-chat", "p-*":"openai-responses", "p-long*":"anthropic",
+                "p-long2":"openai-chat"}}),
+        );
+        cfg.select_model("p-long1").unwrap();
+        assert_eq!(cfg.api_base, "https://example.org");
+        assert_eq!(cfg.deployment().unwrap(), "p/long1@test");
+        for (id, provider) in [
+            ("p-long2", "openai-chat"),
+            ("p-short", "openai-responses"),
+            ("P-long", "openai-chat"),
+        ] {
+            cfg.select_model(id).unwrap();
+            assert_eq!(cfg.api_base, "https://example.org/v1");
+            assert_eq!(cfg.provider, provider);
+        }
+        for bad in [
+            json!([]),
+            json!({"a*b":"anthropic"}),
+            json!({" x":"openai-chat"}),
+            json!({"*":"auto"}),
+        ] {
+            cfg.extra.get_mut("gateway").unwrap()["model_providers"] = bad;
+            assert!(validate_model_settings(&cfg.extra).is_err());
+        }
     }
 }

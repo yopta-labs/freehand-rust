@@ -196,3 +196,7 @@ dialog.settings .card.conn-sub .model-row .switch { margin-left: auto; transform
 dialog.settings .card.conn-sub .model-row .switch:disabled { opacity: .5; cursor: default; }
 dialog.settings .card.conn-sub .model-row-add { color: var(--muted); cursor: pointer; }
 dialog.settings .card.conn-sub .model-row-add:hover { color: var(--ink); }
+
+.gateway-routes { padding: 8px 0; }
+.gateway-routes :is(input, select) { flex: 1 1 12em; min-width: 0; }
+.gateway-routes button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
