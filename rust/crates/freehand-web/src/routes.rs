@@ -139,6 +139,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/mcp", post(handle_mcp))
         // Session POST routes
         .route("/api/sessions/{sid}/message", post(handle_session_message))
+        .route("/api/sessions/{sid}/questions/{id}", post(handle_answer))
         .route("/api/sessions/{sid}/retry", post(handle_session_retry))
         .route("/api/sessions/{sid}/shell", post(handle_session_shell))
         .route(
@@ -372,7 +373,7 @@ async fn handle_state(
 
     let mut branches = HashMap::new();
     for s in &all_sessions {
-        let row = session_to_row(s, st.hub.busy_since(&s.id), &user_cfg, &mut branches);
+        let row = session_to_row(s, st.hub.activity(&s.id), &user_cfg, &mut branches);
         if s.record.pinned && !s.record.archived {
             pinned.push(row.clone());
         }
@@ -657,7 +658,7 @@ async fn handle_sidebar(
                 None => true,
             }
         })
-        .map(|s| session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg, &mut branches))
+        .map(|s| session_to_row(&s, st.hub.activity(&s.id), &user_cfg, &mut branches))
         .collect();
 
     let total = all_rows.len();
@@ -710,7 +711,7 @@ async fn handle_archived(
                     true
                 }
         })
-        .map(|s| session_to_row(&s, None, &user_cfg, &mut branches))
+        .map(|s| session_to_row(&s, (None, false), &user_cfg, &mut branches))
         .collect();
     json_ok(json!({ "hits": hits }))
 }
@@ -865,6 +866,7 @@ fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
             "web_theme": user_cfg.web_theme.unwrap_or_else(|| "dark".into()),
             "notify": user_cfg.notify.as_deref().unwrap_or("bell"),
             "progress_updates": user_cfg.progress_updates.unwrap_or(true),
+            "request_user_input":user_cfg.request_user_input.unwrap_or(true),
             "next_question": user_cfg.next_question.unwrap_or(false),
         },
         "mcp": mcp,
@@ -900,7 +902,7 @@ async fn handle_search(
             if hits.len() >= 40 {
                 break;
             }
-            let mut row = session_to_row(&s, st.hub.busy_since(&s.id), &user_cfg, &mut branches);
+            let mut row = session_to_row(&s, st.hub.activity(&s.id), &user_cfg, &mut branches);
             let proj_str = row
                 .get("project")
                 .and_then(|p| p.as_str())
@@ -1834,8 +1836,8 @@ async fn handle_workbench_get(
                         || s.config.web
                 })
                 .map(|s| {
-                    let since = st.hub.busy_since(&s.id);
-                    let mut row = session_to_row(&s, since, &user_cfg, &mut branches);
+                    let activity @ (since, _) = st.hub.activity(&s.id);
+                    let mut row = session_to_row(&s, activity, &user_cfg, &mut branches);
                     row["cost"] = json!(s.meta.cost_usd);
                     row["cost_known"] = json!(s.meta.cost_known);
                     row["model"] = json!(s.config.model);
@@ -2530,6 +2532,9 @@ async fn handle_post_settings(
         "progress_updates" if value.is_null() || value.is_boolean() => {
             cfg.progress_updates = value.as_bool()
         }
+        "request_user_input" if value.is_null() || value.is_boolean() => {
+            cfg.request_user_input = value.as_bool()
+        }
         "next_question" if value.is_null() || value.is_boolean() => {
             cfg.next_question = value.as_bool()
         }
@@ -3080,7 +3085,11 @@ async fn handle_session_rewind(
     if want_conv {
         let conv_res = {
             let mut g = ctrl.inner.lock().unwrap();
-            g.session.rewind_conversation(turn_n)
+            let result = g.session.rewind_conversation(turn_n);
+            if result.is_ok() {
+                g.clear_questions();
+            }
+            result
         };
         match conv_res {
             Ok((prompt_txt, _)) => {
@@ -3380,6 +3389,24 @@ async fn handle_session_delete(
     ctrl.emit(json!({ "type": "deleted" }));
     st.hub.remove(&sid);
     json_ok(json!({ "ok": true }))
+}
+
+async fn handle_answer(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((sid, id)): AxumPath<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    match ctrl.answer(&id, &body) {
+        Ok(()) => json_ok(json!({"ok":true})),
+        Err(err) => api_error(StatusCode::CONFLICT, "refused", err.to_string()),
+    }
 }
 
 async fn handle_session_config(
@@ -3850,7 +3877,7 @@ fn project_label<'a>(cfg: &'a UserConfig, path: &'a str) -> &'a str {
 
 fn session_to_row(
     s: &SessionHandle,
-    since: Option<f64>,
+    (since, questions): (Option<f64>, bool),
     cfg: &UserConfig,
     branches: &mut HashMap<String, String>,
 ) -> Value {
@@ -3881,6 +3908,7 @@ fn session_to_row(
         "branch": branch,
         "calls": s.meta.turn,
         "busy": since.is_some(),
+        "has_questions":questions,
         "since": since,
         "pinned": s.record.pinned,
         "archived": s.record.archived,

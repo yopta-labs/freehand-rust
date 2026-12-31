@@ -111,6 +111,17 @@ impl Search {
             "tool" | "shell" => {
                 let args = &event["args"];
                 let i = self.fields[2];
+                if text("name") == freehand_core::questions::NAME {
+                    if self.outputs() {
+                        self.record(
+                            "output",
+                            i,
+                            &freehand_core::questions::summary(args, text("output")),
+                        );
+                    }
+                    self.fields[2] += 1;
+                    return;
+                }
                 if text("type") == "shell" {
                     self.record("command", i, text("command"));
                 } else if text("name") == "bash" {

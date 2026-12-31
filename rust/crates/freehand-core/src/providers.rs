@@ -327,6 +327,15 @@ fn resolve_provider_route(cfg: &SessionConfig) -> ResolvedRoute {
     }
 }
 
+// Standalone callers can still pass a single definition. Null means no tools (summaries, suggestions).
+fn tool_definitions(spec: &Value) -> &[Value] {
+    match spec {
+        Value::Array(tools) => tools,
+        Value::Null => &[],
+        _ => std::slice::from_ref(spec),
+    }
+}
+
 pub(crate) fn build_request(
     route: ResolvedRoute,
     cfg: &SessionConfig,
@@ -790,7 +799,7 @@ pub(crate) fn build_openai_responses_payload(
     });
 
     if !tool_spec.is_null() {
-        payload["tools"] = json!([tool_spec]);
+        payload["tools"] = json!(tool_definitions(tool_spec));
         payload["parallel_tool_calls"] = json!(true);
     }
 
@@ -1075,15 +1084,19 @@ pub(crate) fn build_openai_chat_payload(
         "stream_options": { "include_usage": true },
     });
     if !tool_spec.is_null() {
-        let chat_tool = json!({
-            "type": "function",
-            "function": {
-                "name": tool_spec["name"],
-                "description": tool_spec["description"],
-                "parameters": tool_spec["parameters"],
-            }
-        });
-        payload["tools"] = json!([chat_tool]);
+        payload["tools"] = tool_definitions(tool_spec)
+            .iter()
+            .map(|tool_spec| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool_spec["name"],
+                        "description": tool_spec["description"],
+                        "parameters": tool_spec["parameters"],
+                    }
+                })
+            })
+            .collect();
     }
     effort::configure_chat(&mut payload, cfg);
     RequestBody::new(payload, "messages", messages)
@@ -1380,12 +1393,16 @@ pub(crate) fn build_anthropic_payload(
     });
 
     if !tool_spec.is_null() {
-        let anth_tool = json!({
-            "name": tool_spec["name"],
-            "description": tool_spec["description"],
-            "input_schema": tool_spec["parameters"],
-        });
-        payload["tools"] = json!([anth_tool]);
+        payload["tools"] = tool_definitions(tool_spec)
+            .iter()
+            .map(|tool_spec| {
+                json!({
+                    "name": tool_spec["name"],
+                    "description": tool_spec["description"],
+                    "input_schema": tool_spec["parameters"],
+                })
+            })
+            .collect();
     }
 
     let slug = cfg.model.to_ascii_lowercase().replace('.', "-");

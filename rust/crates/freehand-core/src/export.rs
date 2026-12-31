@@ -71,6 +71,10 @@ enum ExportItem {
         text: String,
         images: Value,
     },
+    Question {
+        text: String,
+        status: String,
+    },
     Bash {
         command: String,
         description: Option<String>,
@@ -336,6 +340,13 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
                     .and_then(|s| s.as_str())
                     .unwrap_or("")
                     .to_string();
+                if ev["name"] == crate::questions::NAME {
+                    items.push(ExportItem::Question {
+                        text: crate::questions::summary(&ev["args"], &output),
+                        status,
+                    });
+                    continue;
+                }
                 items.push(ExportItem::Bash {
                     command: cmd,
                     description: desc,
@@ -553,6 +564,12 @@ pub fn export_session_markdown(session: &SessionHandle) -> String {
                 out.push("## Assistant".into());
                 out.push(String::new());
                 out.push(text);
+                out.push(String::new());
+            }
+            ExportItem::Question { text, status } => {
+                out.push(format!("**Question** [{status}]"));
+                out.push(String::new());
+                out.extend(text.lines().map(|line| format!("    {line}")));
                 out.push(String::new());
             }
             ExportItem::Bash {
@@ -1007,6 +1024,12 @@ pub fn export_session_html(session: &SessionHandle) -> String {
             ExportItem::Assistant { text, images } => {
                 let rendered = render_markdown_to_html(&text, &workdir, &session.dir, &images);
                 entries_html.push(format!("<div class=\"entry reply\">{rendered}</div>"));
+            }
+            ExportItem::Question { text, status } => {
+                entries_html.push(format!(
+                    r#"<div class="entry"><div class="label">Question · {}</div><pre class="out">{}</pre></div>"#,
+                    html_escape(&status), html_escape(&text)
+                ));
             }
             ExportItem::Bash {
                 command,

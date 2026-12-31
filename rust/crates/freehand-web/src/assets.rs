@@ -118,6 +118,10 @@ pub fn lookup_static_asset(name: &str) -> Option<StaticAsset> {
             "text/javascript; charset=utf-8",
             include_bytes!("../../../../web/state.js"),
         ),
+        "questions.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../../../web/questions.js"),
+        ),
         "suggestions.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("../../../../web/suggestions.js"),

@@ -34,6 +34,7 @@
       <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
       <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations">
         <span>Activity</span>
+        <span class="badge decisions" role="img" hidden></span>
         <span class="badge running" role="img" hidden></span>
         <span class="badge unread" role="img" hidden></span>
       </button>
@@ -119,6 +120,7 @@
     <div id="announce" class="sr" role="status" aria-live="polite"></div>
     <div id="dock">
       <button id="latest" class="chip" type="button" hidden>Back to latest ↓</button>
+      <section id="questions" aria-label="Questions for you" hidden></section>
       <section id="outbox" aria-label="Waiting messages" hidden></section>
       <div id="notice" hidden></div>
       <div id="popup" class="menu" role="listbox" aria-label="Suggestions" hidden></div>
@@ -166,6 +168,7 @@
 <script src="/md.js"></script>
 <script src="/timeline.js"></script>
 <script src="/state.js"></script>
+<script src="/questions.js"></script>
 <script src="/app.js"></script>
 <script src="/suggestions.js"></script>
 <script src="/i18n.js"></script>

@@ -14,6 +14,7 @@
     "show_thinking": {"type": ["string", "null"]},
     "notify": {"enum": ["system", "bell", "off", true, false, null]},
     "progress_updates": {"type": ["boolean", "null"]},
+    "request_user_input": {"type": ["boolean", "null"], "default": true},
     "next_question": {"type": ["boolean", "null"]},
     "instruction_fallbacks": {"anyOf": [{"$ref": "#/$defs/strings"}, {"type": "null"}]},
     "request_max_retries": {"$ref": "#/$defs/retries"},

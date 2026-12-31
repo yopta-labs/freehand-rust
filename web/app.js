@@ -908,17 +908,20 @@ function toolDescription(args) {
 }
 
 function liveDescription() {
+  if (view.state?.questions?.some(g => g.wait)) return "";
   return toolDescription(view.tool?.args) || view.workDescription;
 }
 
 function liveLabel() {
   if (view.state?.stopping) return "Stopping…";
+  if (view.state?.questions?.some(g => g.wait)) return "Waiting for your answer";
   if (view.retry) return "Retrying…";
   const phase = { thinking: "Thinking", writing: "Writing a reply", retrying: "Retrying…" }[view.label];
   return liveDescription() || phase || "Working";
 }
 
 function addTool(name, args) {
+  args ??= {};
   const box = step("tool", "running");
   const run = box.parentNode;
   if (!run.classList.contains("cmds")) {
@@ -930,7 +933,10 @@ function addTool(name, args) {
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
   else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
-  else cmd.textContent = `${name} ${JSON.stringify(args)}`;
+  else if (name === "request_user_input") {
+    box.classList.add("asked");
+    cmd.textContent = args.questions?.length > 1 ? `Asked ${args.questions.length} questions` : "Question";
+  } else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
   summary.append(cmd, status);
   box.append(summary);
@@ -945,7 +951,7 @@ function addTool(name, args) {
   }
   const output = el("pre", "tool-output");
   output.tabIndex = 0;
-  output.setAttribute("aria-label", "Command output");
+  output.setAttribute("aria-label", name === "request_user_input" ? "Question" : "Command output");
   box.append(output);
   box.open = !description;
   return { box, output, status, args, command: String(args.command ?? name), started: Date.now(), live: "" };
@@ -989,7 +995,17 @@ function endTool(tool, data) {
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
   tool.status.textContent = data.status || "";
-  if (data.output_ref) lazyToolOutput(tool, data.output_ref);
+  if (tool.box.classList.contains("asked") && data.ok) {
+    let receipt;
+    try { receipt = JSON.parse(data.output); } catch { /* Older journals may contain plain text. */ }
+    const labels = { pending: "Asked", already_pending: "Questions already pending", answered: "Answered",
+      not_pending: "No longer waiting for this request", skipped: "Skipped" };
+    tool.status.textContent = labels[receipt?.status] || data.status || "";
+    const pairs = Array.isArray(receipt?.answers) ? receipt.answers : [];
+    const questions = Array.isArray(tool.args.questions) ? tool.args.questions : [];
+    tool.output.textContent = pairs.map(a => `${a?.question} → ${a?.answer}`).join("\n")
+      || questions.map(q => q?.title).join("\n") || tool.status.textContent;
+  } else if (data.output_ref) lazyToolOutput(tool, data.output_ref);
   else tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
   tool.box.open = data.ok === false;
 }
@@ -1241,7 +1257,8 @@ function tick() {
   const boxes = log.querySelectorAll(".turn.live > summary > .took");
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
-  if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+  if (view.tool) view.tool.status.textContent = view.tool.box.classList.contains("asked") ? "Asking…"
+    : `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
 }
 setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
@@ -1964,6 +1981,12 @@ function showEvent(ev) {
       notice("Queued messages were not sent; they are back in the input.");
       break;
     }
+    case "questions":
+      if (!view.replaying && view.state) {
+        setState({ ...view.state, questions: ev.questions, questions_seq: ev.seq });
+        loadOverview().catch(() => {});
+      }
+      break;
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
       break;
@@ -3199,9 +3222,14 @@ function setStopping(on) {
   drawStopping();
 }
 function setState(state) {
+  const prev = view.state;
+  if (state && prev && prev.id === state.id && prev.questions_seq > state.questions_seq) {
+    state = { ...state, questions: prev.questions, questions_seq: prev.questions_seq };
+  }
   view.state = state;
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
+  questionCards(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
   const busy = atWork(state);
   if (!$("title").isContentEditable) {                // being renamed: what the person types stays
@@ -3230,7 +3258,9 @@ function drawTitle() {
   // the open session by its live state: its row is only as fresh as the last overview
   const busy = atWork(st) || rows.some((r) => r.busy && r.id !== view.session);
   const unseen = rows.some(unreadRow);
-  document.title = (busy ? "● " : unseen ? "✓ " : "") + (st && st.title ? `${st.title} · Freehand` : "Freehand");
+  const asked = st?.questions?.length || rows.some(r => r.has_questions && r.id !== view.session);
+  document.title = (asked ? "? " : busy ? "● " : unseen ? "✓ " : "")
+    + (st && st.title ? `${st.title} · Freehand` : "Freehand");
 }
 
 // The model and the effort of this session. Before there is one: those a session started here would get, or those
@@ -3423,6 +3453,7 @@ function hint() {
   const busy = view.state && view.state.busy;
   const stopping = busy && view.state && view.state.stopping;
   const left = stopping ? "Stopping…"
+    : view.state?.questions?.some(g => g.wait) ? "Answer or skip the question above to continue."
     : busy ? (view.state && view.state.steer ? `Enter steers · ${MOD}Enter queues · Esc stops`
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
@@ -3553,7 +3584,7 @@ function hasDraft(id) {
 // Status takes precedence over recency, so a finished or reviewed session cannot split the working ones.
 // Within each status, keep pinned sessions first and otherwise retain the server's order.
 function orderSessions(sessions) {
-  const rank = (s) => s.busy ? 0 : unreadRow(s) ? 1 : hasDraft(s.id) ? 2 : 3;
+  const rank = (s) => s.has_questions ? -1 : s.busy ? 0 : unreadRow(s) ? 1 : hasDraft(s.id) ? 2 : 3;
   return [...sessions].sort((a, b) => rank(a) - rank(b) || Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
 }
 
@@ -3567,7 +3598,9 @@ function sessionRow(s, meta) {
   if (s.id === view.session) row.setAttribute("aria-current", "page");
   row.classList.toggle("unread", unread);
   row.tabIndex = 0;
-  if (s.busy || unread) {
+  if (s.has_questions) {
+    row.append(questionDot());
+  } else if (s.busy || unread) {
     const dot = el("span", "dot " + (s.busy ? "working" : "unread"));
     // the sidebar is drawn again every few seconds: the flow keeps its phase from the clock, so it never jumps
     if (s.busy) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
@@ -3637,7 +3670,16 @@ function sessionRow(s, meta) {
 }
 
 // When the rows are out of sight, working takes priority over finished but unread.
+function questionDot() {
+  const dot = el("span", "dot question", "?");
+  dot.title = "Questions for you";
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", dot.title);
+  return dot;
+}
+
 function addFoldedDot(label, sessions) {
+  if (sessions.some(s => s.has_questions)) { label.after(questionDot()); return; }
   const working = sessions.filter((s) => s.busy).length;
   const fresh = sessions.filter(unreadRow).length;
   if (!working && !fresh) return;
@@ -3993,23 +4035,25 @@ function setupSection(id) {
 // Pinned sessions can appear both in their group and at the top of the sidebar.
 function drawActivity() {
   const counted = new Set();
-  let running = 0, unread = 0;
+  let running = 0, unread = 0, decisions = 0;
   for (const s of [...sessionGroups(view.overview).flatMap((g) => g.sessions), ...(view.overview?.pinned || [])]) {
     if (counted.has(s.id)) continue;
     counted.add(s.id);
-    if (s.busy) running++;
+    if (s.has_questions) decisions++;
+    else if (s.busy) running++;
     else if (unreadRow(s)) unread++;
   }
   const link = $("inbox");
-  link.classList.toggle("quiet-nav", !running && !unread);
+  link.classList.toggle("quiet-nav", !running && !unread && !decisions);
   link.classList.toggle("live", running > 0);
   const badge = (kind, label, count) => {
     const node = link.querySelector(`.badge.${kind}`);
     node.hidden = !count;
     node.textContent = count > 99 ? "99+" : String(count || "");
-    node.title = `${label}: ${count}`;
+    node.title = label ? `${label}: ${count}` : `${count} to answer`;
     node.setAttribute("aria-label", node.title);
   };
+  badge("decisions", "", decisions);
   badge("running", "Running", running);
   badge("unread", "Needs review", unread);
 }
@@ -6661,7 +6705,7 @@ async function openSettings(tab = null, adding = null) {
         const v = data.values;
         pane.append(el("h3", "", "Conversation"));
         const communicationSetting = (key, words) => {
-          const cls = key === "progress_updates" ? "progress" : "suggestion";
+          const cls = words.global ? "questions" : key === "progress_updates" ? "progress" : "suggestion";
           const current = communicationScopes[key] === "current" && progressSession === view.session && view.state;
           const has = (obj) => Object.prototype.hasOwnProperty.call(obj, key);
           const supported = has(v) && (!current || has(view.state));
@@ -6682,7 +6726,9 @@ async function openSettings(tab = null, adding = null) {
                 toast(result.state.busy ? "Applies after the current turn" : words.saved);
                 draw();
               } else {
-                await post("/api/settings", {key, value: enabled});
+                if (await post("/api/settings", {key, value: enabled}) && words.global && view.state?.busy) {
+                  toast("Applies after the current turn");
+                }
               }
             } catch (err) { toast(err.message); }
             finally {
@@ -6714,7 +6760,7 @@ async function openSettings(tab = null, adding = null) {
           const row = card(words.title, detail, shown);
           row.classList.add(`${cls}-setting`);
           pane.append(row);
-          if (supported && progressSession && progressSession === view.session) {
+          if (!words.global && supported && progressSession && progressSession === view.session) {
             const scope = el("select");
             for (const [value, label] of [["current", "This conversation and new ones"],
               ["defaults", "New conversations"]]) {
@@ -6739,6 +6785,11 @@ async function openSettings(tab = null, adding = null) {
           detail: "Brief updates before tools, at key findings and when work goes quiet. On by default.",
           restart: "Restart the local service to use progress updates. Reloading the window only refreshes "
             + "the interface.",
+        });
+        communicationSetting("request_user_input", {
+          title: "Proactive questions", global: true, default: true,
+          detail: "Let the model ask you questions while it works.",
+          restart: "Restart the local service to change proactive question settings.",
         });
         communicationSetting("next_question", {
           title: "Next question", question: "Enable next-question suggestions?", enable: "Enable suggestions",
@@ -7880,7 +7931,7 @@ function findTextRanges(query, roots = [log], skip = 0, counter = null) {
 const findFields = { user: ".you", assistant: ".say", command: '.step[data-kind="tool"]', output: ".tool-output" };
 function fieldRoots(field, node) {
   if (!node) return [];
-  if (field === "command") return [...node.querySelectorAll(".cmd, .raw-command")];
+  if (field === "command") return node.matches(".asked") ? [] : [...node.querySelectorAll(".cmd, .raw-command")];
   if (field === "user") return [node.querySelector(".text") || node];
   return [node];
 }

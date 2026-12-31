@@ -12,6 +12,7 @@ use crate::prompt::{build_context_block, render_runtime_prompt};
 use crate::providers::{
     call_provider_with_options, ProviderError, StreamDelta, TokenUsage, ToolCallRequest,
 };
+use crate::questions;
 use crate::session::{SessionHandle, SessionLocks, TokenTotals};
 use crate::snapshots::{ChangedFileInfo, SnapshotLimit, SnapshotManager};
 use crate::steering::{Steer, Steering};
@@ -129,6 +130,7 @@ pub struct Agent {
     pub transcript: TranscriptManager,
     pub snapshots: SnapshotManager,
     steering: Option<Arc<Steering>>,
+    pub question_host: Option<Arc<dyn questions::Host>>,
     ws_disabled: bool,
     pub queue_id: Option<String>,
     // Keep ownership between the server's admission check and the worker starting the retry.
@@ -145,6 +147,7 @@ impl Agent {
             transcript,
             snapshots,
             steering: None,
+            question_host: None,
             ws_disabled: false,
             queue_id: None,
             retry_lock: None,
@@ -417,6 +420,16 @@ impl Agent {
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "user".into());
 
+        let interactive = self.session.config.interactive;
+        let questions = self
+            .question_host
+            .clone()
+            .filter(|_| interactive && user_cfg.request_user_input.unwrap_or(true));
+        let mut tools = vec![bash_tool_spec(&current_user, interactive)];
+        if questions.is_some() {
+            tools.push(questions::spec());
+        }
+        let tool_spec = Value::Array(tools);
         let mut step_turns = 0u64;
         let mut final_reply = String::new();
         let mut overflow_compacted_this_step = false;
@@ -499,8 +512,8 @@ impl Agent {
                 &self.session.dir,
                 &self.session.config.provider,
                 self.session.config.progress_updates,
+                questions.is_some(),
             );
-            let tool_spec = bash_tool_spec(&current_user, self.session.config.interactive);
             let wire_items = crate::handoff::for_connection(
                 &self.session.config.provider,
                 self.transcript.materialize_for_wire(),
@@ -698,7 +711,6 @@ impl Agent {
                 break;
             }
 
-            // Execute each `bash` tool call (with `pre_bash` & `post_bash` lifecycle hooks)
             let workdir = PathBuf::from(&self.session.config.workdir);
             for (idx, tc) in turn_out.tool_calls.iter().enumerate() {
                 // Never start the rest of a batch planned before the user's new instructions.
@@ -707,8 +719,6 @@ impl Agent {
                     break;
                 }
 
-                let parsed_args =
-                    parse_bash_args(&tc.arguments, self.session.config.bash_timeout_s);
                 let args_val: Value = serde_json::from_str(&tc.arguments)
                     .unwrap_or_else(|_| json!({ "raw": tc.arguments }));
 
@@ -726,14 +736,14 @@ impl Agent {
                 });
 
                 let tool_started = Instant::now();
-                let (output_for_model, ok, status_label) = if tc.name != "bash" {
-                    let msg = format!(
-                        "[harness] unknown tool '{}'; only 'bash' is available.",
-                        tc.name
-                    );
+                let question = questions.as_deref().filter(|_| tc.name == questions::NAME);
+                let (output_for_model, ok, status_label) = if let Some(host) = question {
+                    questions::execute(host, &args_val, &cancel).await
+                } else if tc.name != "bash" {
+                    let msg = format!("[harness] unavailable tool '{}'.", tc.name);
                     (msg, false, "invalid tool".to_string())
                 } else {
-                    match parsed_args {
+                    match parse_bash_args(&tc.arguments, self.session.config.bash_timeout_s) {
                         Err(err) => {
                             let msg = format!("[harness] invalid bash arguments: {err}");
                             (msg, false, "invalid args".to_string())
@@ -814,7 +824,10 @@ impl Agent {
                     }
                 };
 
-                timings::tool_done(tool_started);
+                // Human response time must not inflate command performance metrics.
+                if question.is_none() {
+                    timings::tool_done(tool_started);
+                }
                 self.transcript.push_tool_result(
                     &self.session.config.provider,
                     &tc.call_id,

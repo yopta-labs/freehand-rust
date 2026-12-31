@@ -885,7 +885,8 @@
       const failed = (s) => !s.busy && (["error", "failed", "interrupted"].includes(s.status)
         || s.status?.startsWith("stopped_"));
       // failed ones wait here until looked at, as the unread do: reviewed, they leave, and All still lists them
-      const tests = { running: (s) => s.busy, failed: (s) => failed(s) && unread(s), unread, all: () => true };
+      const tests = { running: (s) => s.busy || s.has_questions,
+        failed: (s) => failed(s) && unread(s), unread, all: () => true };
       const ago = (ts) => {
         const m = Math.round(Math.max(Date.now() / 1000 - ts, 0) / 60);
         return m < 1 ? tr("just now", "刚刚") : m < 60 ? tr(`${m} min ago`, `${m} 分钟前`)
@@ -998,6 +999,10 @@
           now.textContent = failed(s) && s.summary ? `${statusText(s)}: ${s.summary}` : statusText(s);
           side.replaceChildren(el("span", "act-ago", ago(s.updated)));
         }
+        if (s.has_questions) {
+          now.className = "act-now";
+          now.title = now.textContent = tr("Questions for you", "需要你回答的问题");
+        }
       };
       const empty = () => panelEmpty("activity", { running: tr("Nothing running", "没有运行中的会话"),
         failed: tr("Nothing failed", "没有失败的会话"), unread: tr("All caught up", "都看过了"),
@@ -1024,7 +1029,7 @@
         if (!active(body)) return;
         items = data.items;
         // opened with nothing running, it shows what finished since it was looked at: what its badge counted
-        if (first && !items.some((s) => s.busy) && items.some(unread)) filter = "unread";
+        if (first && !items.some(tests.running) && items.some(unread)) filter = "unread";
         first = false;
         draw();
       };

@@ -69,6 +69,8 @@ pub struct UserConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_updates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_user_input: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_question: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_connection: Option<String>,

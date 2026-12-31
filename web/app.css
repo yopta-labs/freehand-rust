@@ -156,6 +156,8 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 #inbox .badge:not([hidden]) { display: inline-flex; align-items: center; gap: 6px; height: 18px;
   color: var(--ink); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
 #inbox .badge::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+#inbox .badge.decisions::before { content: "?"; display: grid; place-items: center; width: 14px; height: 14px;
+  color: var(--bg); background: var(--violet); font-weight: 700; }
 #inbox .badge.running::before { background: linear-gradient(135deg, #ff8a2a, #ff4d8d, #7a4dff, #3a78ff);
   animation: activity-breathe 1.6s ease-in-out infinite; }
 @keyframes activity-breathe { 50% { transform: scale(.7); opacity: .55; } }
@@ -1947,3 +1949,34 @@ dialog.turn-performance { width: min(460px, 94vw); font-variant-numeric: tabular
   .turn-performance .request-time dd:last-child { grid-column: 1 / -1; margin-top: -3px; }
   .turn-performance h3 { flex-wrap: wrap; }
 }
+
+/* Interactive decisions stay outside the virtualized history and never cover the message composer. */
+#questions { max-height: 40vh; margin-bottom: 8px; overflow: auto; overscroll-behavior: contain; }
+#dock:has(#questions:not([hidden])) #outbox { max-height: 12vh; }
+#dock:has(#questions:not([hidden])) #input { max-height: 16vh; }
+.question-card { background: var(--raised); border: 1px solid var(--hair); border-radius: 15px;
+                 padding: 0 15px; font-size: 13px; }
+.question-card + .question-card { margin-top: 6px; }
+.question-card[data-phase=waiting] { border-color: color-mix(in srgb, var(--violet) 45%, var(--hair)); }
+.question-head { display: flex; align-items: center; gap: 8px; padding: 10px 0; width: 100%; color: var(--muted);
+                 text-align: left; font-weight: 500; }
+.question-head .i { margin-left: auto; }
+.question-head[aria-expanded=true] .i { transform: rotate(180deg); }
+.question-mark, #sessions .dot.question { display: grid; place-items: center; color: var(--bg);
+  background: var(--violet); border-radius: 50%; font: 700 12px/1 var(--sans); width: 17px; height: 17px; flex: none; }
+#sessions .row .dot.question { width: 14px; height: 14px; font-size: 11px; left: 5px; margin-top: -7px; }
+#sessions > .row .dot.question { margin-top: 0; }
+#sessions :is(.side-head, .proj-head) .dot.question { width: 14px; height: 14px; font-size: 11px; }
+.question-fields fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.question-fields fieldset + fieldset { margin-top: 12px; }
+.question-fields legend { font-weight: 550; font-size: 15px; padding: 0; max-width: 100%; overflow-wrap: anywhere; }
+.question-options { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.question-options label { display: flex; gap: 7px; align-items: center; padding: 6px 11px; margin-bottom: 2px;
+  overflow-wrap: anywhere; border-radius: 10px; cursor: pointer; border: 1px solid var(--hair); }
+.question-options label:hover { background: var(--hover); }
+.question-options label:has(:checked) { border-color: var(--violet); background: var(--select); }
+.question-options input { margin: 0; accent-color: var(--violet); flex: none; }
+.question-fields textarea { display: block; width: 100%; margin-top: 6px; padding: 7px 10px; resize: vertical;
+  border: 1px solid var(--hair); background: var(--bg); border-radius: 9px; max-height: 14vh; }
+.question-actions { display: flex; justify-content: flex-end; align-items: center; gap: 16px; padding: 10px 0; }
+.question-actions .skip { color: var(--muted); }

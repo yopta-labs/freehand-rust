@@ -178,7 +178,8 @@
   }
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
-  const excluded = "#log .say,#log .you,#log .step:not(.asked),code,pre,.math,textarea:not(#input),"
+  const excluded = "#log .say,#log .you,#log .step:not(.asked),code,pre,.math,"
+    + "textarea:not(#input, .question-fields textarea),"
     + ".file-name,.commit-row,.palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,"
     + "#next-question-text,.raw,.receipt .said,#voice-preview,.queue-preview,.queue-body,.file > span,"
     + "#side .name,.project-text,.tab-name,.voice-device,[translate=no],.wb-error";
