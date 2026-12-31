@@ -1962,6 +1962,11 @@ export default {
   "Update received": "Уточнение получено",
   "Retry at next step": "Передам на следующем шаге",
   "Queued": "В очереди",
+  "Next up": "Следующая",
+  "$1 more": "Ещё $1",
+  "Show less": "Свернуть",
+  "This message is no longer waiting for a separate turn.": "Задача уже не в очереди.",
+  "Choose a reasoning effort supported by this model.": "Выберите доступную для этой модели глубину рассуждений.",
   "Retry the failed request with the conversation and tool results intact":
     "Повторить запрос, сохранив диалог и результаты команд",
   "This failed request is no longer current.": "Этот запрос уже неактуален.",

@@ -165,6 +165,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{sid}/resume-queue",
             post(handle_resume_queue),
         )
+        .route(
+            "/api/sessions/{sid}/queue-effort",
+            post(handle_queue_effort),
+        )
         .route("/api/sessions/{sid}/unqueue", post(handle_session_unqueue))
         .route(
             "/api/sessions/{sid}/suggestion",
@@ -3536,6 +3540,32 @@ async fn handle_session_title(
     json_ok(json!({ "state": ctrl.state_json() }))
 }
 
+async fn handle_queue_effort(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    let (Some(id), Some(effort)) = (body["queue_id"].as_str(), body["reasoning_effort"].as_str())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Select a queued message and reasoning effort.",
+        );
+    };
+    match ctrl.set_queue_effort(id, effort) {
+        Ok(()) => json_ok(json!({"ok":true})),
+        Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    }
+}
+
 async fn handle_resume_queue(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3548,7 +3578,7 @@ async fn handle_resume_queue(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    match ctrl.resume_queue(&body["ids"]) {
+    match ctrl.resume_queue(&body["ids"], &body["efforts"]) {
         Ok(()) => json_ok(json!({"ok":true})),
         Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
     }

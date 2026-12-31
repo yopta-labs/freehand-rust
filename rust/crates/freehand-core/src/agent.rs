@@ -135,6 +135,10 @@ pub struct Agent {
     pub question_host: Option<Arc<dyn questions::Host>>,
     ws_disabled: bool,
     pub queue_id: Option<String>,
+    // Queue admission and actual execution may be hours apart. Journal ts still measures execution.
+    pub sent_at: Option<f64>,
+    // A one-turn choice must never leak to config.json, including during handoff or compaction.
+    pub turn_effort: Option<String>,
     // Keep ownership between the server's admission check and the worker starting the retry.
     retry_lock: Option<SessionLocks>,
 }
@@ -152,16 +156,25 @@ impl Agent {
             question_host: None,
             ws_disabled: false,
             queue_id: None,
+            sent_at: None,
+            turn_effort: None,
             retry_lock: None,
         })
     }
 
-    fn retry_marker(session: &SessionHandle, transcript_sha: &str, id: &str) -> Result<Value> {
+    fn retry_marker(
+        session: &SessionHandle,
+        transcript_sha: &str,
+        id: &str,
+        effort: Option<&str>,
+    ) -> Result<Value> {
         let config_sha = Sha256::digest(serde_json::to_vec(&session.config)?);
-        Ok(
-            json!({"id":id, "session":session.id, "turn":session.meta.turn,
-            "transcript":transcript_sha, "config":hex::encode(config_sha)}),
-        )
+        let mut marker = json!({"id":id, "session":session.id, "turn":session.meta.turn,
+            "transcript":transcript_sha, "config":hex::encode(config_sha)});
+        if let Some(level) = effort {
+            marker["turn_effort"] = json!(level);
+        }
+        Ok(marker)
     }
 
     /// A retry must continue the failed provider step, never rewind the user's turn. An old
@@ -172,11 +185,17 @@ impl Agent {
         let sha = hex::encode(Sha256::digest(fs::read(
             TranscriptManager::transcript_path(dir),
         )?));
+        let effort = session
+            .meta
+            .extra
+            .get("failed_request")
+            .and_then(|v| v["turn_effort"].as_str())
+            .map(str::to_owned);
         anyhow::ensure!(
             !id.is_empty()
                 && session.meta.status == "idle"
                 && session.meta.extra.get("failed_request")
-                    == Some(&Self::retry_marker(&session, &sha, id)?),
+                    == Some(&Self::retry_marker(&session, &sha, id, effort.as_deref())?),
             "This failed request is no longer current."
         );
         let mut agent = Self::new(session)?;
@@ -185,6 +204,7 @@ impl Agent {
             "This failed request is no longer current."
         );
         agent.retry_lock = Some(guard);
+        agent.turn_effort = effort;
         Ok(agent)
     }
 
@@ -224,7 +244,8 @@ impl Agent {
     fn record_update(&self, msg: Steer, live: bool, emit: &impl Fn(AgentEvent)) -> Result<()> {
         self.session.checkpoint_event(
             "user",
-            json!({"text": msg.text, "images": msg.images.len(), "queued": true, "queue_id": msg.id}),
+            json!({"text": msg.text, "images": msg.images.len(), "queued": true,
+                "queue_id": msg.id, "sent_at": msg.sent_at}),
         )?;
         emit(AgentEvent::Steered { id: msg.id, live });
         Ok(())
@@ -303,6 +324,7 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<TurnResult> {
         let resuming = self.retry_lock.is_some();
+        let turn_effort = self.turn_effort.take();
         let _guard = match self.retry_lock.take() {
             Some(guard) => {
                 anyhow::ensure!(user_input.is_none(), "Cannot append a message on retry");
@@ -402,6 +424,7 @@ impl Agent {
                     "images": input.image_data_urls.len(),
                     "n": turn_idx,
                     "queue_id": self.queue_id.take(),
+                    "sent_at": self.sent_at.take(),
                 }),
             )?;
             emit(AgentEvent::User {
@@ -555,8 +578,12 @@ impl Agent {
 
             let retry_tx = events_tx.clone();
             let fallback_tx = events_tx.clone();
+            let mut request_config = std::borrow::Cow::Borrowed(&self.session.config);
+            if let Some(level) = &turn_effort {
+                request_config.to_mut().reasoning_effort.clone_from(level);
+            }
             let provider_res = call_provider_with_options(
-                &self.session.config,
+                &request_config,
                 &cred,
                 &system_prompt,
                 &wire_items,
@@ -940,7 +967,12 @@ impl Agent {
         let mut retry_id = None;
         if end_status == "error" && !self.transcript.items.is_empty() {
             let id = uuid::Uuid::new_v4().simple().to_string();
-            let marker = Self::retry_marker(&self.session, &self.transcript.transcript_sha, &id)?;
+            let marker = Self::retry_marker(
+                &self.session,
+                &self.transcript.transcript_sha,
+                &id,
+                turn_effort.as_deref(),
+            )?;
             self.session
                 .meta
                 .extra

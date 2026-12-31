@@ -1042,16 +1042,25 @@ const langOf = (path) => {
   return EXT_LANG[name] || EXT_LANG[name.split(".").pop()] || "";
 };
 
-function diffHtml(patch, split = false) {
+function diffHtml(patch, split = false, addedPath = null) {
   const files = [];
-  let current = null;
+  // New files come from the workbench as added lines, without a Git header. Keep the path out of patch syntax.
+  let current = null, inHunk = false;
+  if (addedPath !== null) {
+    current = { path: addedPath, rows: [] };
+    files.push(current);
+    inHunk = true;
+  }
   for (const line of String(patch).split("\n")) {
-    if (line.startsWith("diff --git ")) {
+    if (addedPath === null && line.startsWith("diff --git ")) {
       const name = line.match(/ b\/(.*)$/);
       current = { path: name ? name[1] : line.slice(11), rows: [] };
       files.push(current);
-    } else if (current && !/^(index |--- |\+\+\+ |new file|deleted file|old mode|new mode|similarity)/.test(line)) {
-      current.rows.push(line);
+      inHunk = false;
+    } else if (current) {
+      if (line.startsWith("@@")) inHunk = true;
+      // Inside a hunk, '+++ ' and '--- ' are valid edited lines, not file headers.
+      if (inHunk || line.startsWith("Binary files")) current.rows.push(line);
     }
   }
   // each line with its number (the new file's, or the old one's for a removed line): a click on the number
@@ -1062,17 +1071,19 @@ function diffHtml(patch, split = false) {
     const cls = line.startsWith("@@") ? "d-hunk" : line.startsWith("+") ? "d-add"
       : line.startsWith("-") ? "d-del" : "d-ctx";
     if (line.startsWith("Binary files")) return '<div class="d-note">Binary file</div>';
+    if (!num && cls !== "d-hunk") return `<div class="d-note">${esc(line.replace(/^\\ /, ""))}</div>`;
     const text = cls === "d-hunk" ? line : line.slice(1);
     const body = cls === "d-hunk" ? esc(text) : lang ? highlight(text, lang) : esc(text);
-    const number = cls === "d-hunk" ? "" : `<span class="d-num" data-line="${num}" title="Comment on line ${num}"`
-      + ` role="button" tabindex="-1">${num}</span>`;
+    const title = num ? esc(freehandI18n.translate(`Comment on line ${num}`)) : "";
+    const number = num ? `<button type="button" class="d-num" data-line="${num}" title="${title}"`
+      + ` aria-label="${title}" tabindex="-1">${num}</button>` : "";
     return `<div class="${cls}">${number}<span class="d-sign">${cls === "d-add" ? "+" : cls === "d-del" ? "−" : ""}`
       + `</span><span class="d-text">${body || " "}</span></div>`;
   };
   return files.map((f) => {
     const lang = langOf(f.path);
     while (f.rows.length && f.rows[f.rows.length - 1] === "") f.rows.pop();      // the patch's last newline
-    let oldNo = 0, newNo = 0;
+    let oldNo = 0, newNo = addedPath === null ? 0 : 1;
     const numbered = f.rows.map((line) => {
       const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
       if (hunk) { oldNo = +hunk[1]; newNo = +hunk[2]; return { line, num: 0 }; }

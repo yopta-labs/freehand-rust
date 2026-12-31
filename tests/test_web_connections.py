@@ -69,12 +69,20 @@ def test_change_connection_during_turn_only_redirects_new_queued_tasks(page):
             page.wait_for('view.waiting.length === 3')
             assert [q['model'] for q in page.eval('view.state.queued_messages')] == [
                 'gpt-4.1', 'other-one', 'other-two']
+            assert page.tab.locator('#outbox .queue-model').all_text_contents() == [
+                'GPT-4.1', 'Other One', 'Other Two']
+            page.tab.click('#outbox .queue-more')
+            page.tab.locator('#outbox .queue-effort').first.click()
+            page.tab.locator('.queue-levels button').first.click()
+            page.wait_for('view.state.queued_messages[0].reasoning_effort === "low"')
+            assert page.eval('modelNow()') == 'other-two'
             assert len(seen) == 1
             release.set()
             page.wait_for('!view.state.busy && view.waiting.length === 0')
             assert [(url, r['model']) for url, r in seen] == [
                 ('/first/responses', 'gpt-4.1'), ('/first/responses', 'gpt-4.1'),
                 ('/other/chat/completions', 'other-one'), ('/other/chat/completions', 'other-two')]
+            assert seen[1][1]['reasoning']['effort'] == 'low'
             history = seen[2][1]['messages']
             assert [e['content'] for e in history[-4:]] == [
                 'First reply', 'before switch', 'First reply', 'on second server']

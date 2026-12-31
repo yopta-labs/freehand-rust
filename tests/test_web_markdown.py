@@ -1,6 +1,8 @@
 """Markdown in streamed replies and nested code examples."""
 import json
 
+import pytest
+
 
 def test_preview_tracks_stream_and_copies_source_not_rendered_text(page):
     body = '# Chapter\n\n**needle**\n\n```md\n*literal*\n```'
@@ -95,3 +97,29 @@ def test_old_reply_images_keep_separate_versions_after_restart_and_in_export(pag
     assert 'data:image/gif;base64,' + original in html
     assert 'data:image/gif;base64,' + changed in html
     assert json.loads((folder / 'transcript.json').read_text()) == []
+
+
+@pytest.mark.parametrize('width,nested', [(1200, False), (390, False), (1200, True)])
+def test_copy_toolbar_stays_inside_its_code_block(page, width, nested):
+    page.set_viewport(width, 700)
+    code = '\n'.join(f'x_{i} = {i}' for i in range(150))
+    block = f'```python\n{code}\n```'
+    expected = f'# Notes\n\n{block}' if nested else code
+    if nested:
+        block = f'````markdown\n{expected}\n````'
+    text = 'Intro\n\n' + block + '\n\n' + 'After\n\n' * 55
+    page.eval('''Object.defineProperty(navigator, 'clipboard', {value:{writeText: async t => {window.copied = t}}});
+        drawHistory([{type:'user',n:0,text:'Example'}, {type:'assistant',text:TEXT},{type:'turn_end',status:'done'}]);
+        new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))'''
+              .replace('TEXT', json.dumps(text)))
+    bar = page.tab.locator('#log .say > .code > .code-bar').first
+    page.eval('log.scrollTop = 850')
+    assert abs(bar.evaluate('n => n.getBoundingClientRect().top - log.getBoundingClientRect().top')) <= 1
+    button = bar.locator('[data-copy]')
+    assert button.evaluate('''n => {const r = n.getBoundingClientRect();
+        return n.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));}''')
+    button.click(timeout=3000)
+    assert page.eval('copied') == expected
+    page.eval('log.scrollTop = log.scrollHeight')
+    assert bar.evaluate('n => n.getBoundingClientRect().bottom <= log.getBoundingClientRect().top')
+    assert not page.exceptions

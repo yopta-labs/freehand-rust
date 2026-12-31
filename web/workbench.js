@@ -214,13 +214,15 @@
     async () => { if (await newSession()) open(selected); }, "ink")));
   function feedback(path, lines = "", line = "") {
     guard(async () => {
+      const sid = view.session;
       const quote = (line || window.getSelection()?.toString() || "").slice(0, 4000);
       const note = await askText(tr("Review feedback", "评审反馈"), tr(
         "Describe the change you want. It will be added to your draft, not sent automatically.",
         "描述需要修改的内容。反馈会加入草稿，不会自动发送给模型。"));
-      if (!note) return;
+      if (!note || sid !== view.session) return;
       const reference = `${path}${lines ? ":" + lines : ""}`;
-      putInInput(`Review: ${reference}\n${quote ? "```\n" + quote + "\n```\n" : ""}${note}`);
+      const fence = "`".repeat(Math.max(3, ...(quote.match(/`+/g) || []).map(s => s.length + 1)));
+      putInInput(`Review: ${reference}\n${quote ? fence + "\n" + quote + "\n" + fence + "\n" : ""}${note}`);
       keepDraft(); saveDrafts(); input.focus();
       toast(tr("Feedback added to draft", "反馈已加入草稿"));
     })();
@@ -641,10 +643,12 @@
       await load();
     },
     async git(body, sid) {
+      const load = body.gitLoad = (body.gitLoad || 0) + 1;
       const data = await request("git", {}, sid);
-      if (!active(body)) return;
+      if (load !== body.gitLoad || !active(body) || sid !== view.session) return;
+      // The user can switch tabs both during staging and during the subsequent status request.
+      const shown = body.querySelector(".wb-tabs .on")?.dataset.name || "Changes";
       const content = el("div", "git-content"), tabs = el("div", "wb-tabs");
-      const refresh = () => { if (active(body) && sid === view.session) return open("git"); };
       const op = async (action, extra = {}) => {
         const result = await post("git", { action, ...extra }, sid);
         if (action === "commit" && commitMessage(data.root) === extra.message) saveCommitDraft(data.root, "");
@@ -652,7 +656,7 @@
         if (result.path) {
           await addProject(result.path);
           toast("Worktree created. New conversations here have an isolated working folder.");
-        } else await refresh();
+        } else if (active(body) && sid === view.session) await panels.git(body, sid);
       };
       const remote = async (action) => {
         const where = action === "push" && data.push_to ? ` Push goes to ${data.push_to}.` : "";
@@ -699,7 +703,9 @@
               untracked: file.index === "?" ? "1" : "0" }, sid);
             if (id !== patchRequest || !active(list)) return;
             // coloured as the conversation's diffs are, and opened with the file rather than below the fold
-            patch.innerHTML = diff.patch ? diffHtml(diff.patch) : "";
+            patch.innerHTML = diff.patch ? diffHtml(diff.patch, false, file.index === "?" ? file.path : null) : "";
+            const lines = patch.querySelector(".d-body");
+            if (lines) bindDiffFeedback(lines, file.path);
             if (!diff.patch) patch.textContent = tr("No textual difference.", "没有文本差异。");
             if (diff.cut) patch.append(text(tr("Diff truncated", "差异已截断")));
             list.querySelectorAll(".wb-row").forEach((r) => r.classList.toggle("on", r.dataset.path === file.path));
@@ -822,7 +828,8 @@
         });
         tab.dataset.name = name; tabs.append(tab);
       }
-      tabs.firstChild.classList.add("on"); views.Changes();
+      tabs.querySelector(`[data-name="${shown}"]`).classList.add("on");
+      views[shown]();
     },
     async preview(body, sid) {
       const saved = recall("freehand.previewURLs", {});

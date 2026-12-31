@@ -95,3 +95,21 @@ def test_turn_performance_localized_fallback_and_legacy_turns(page):
     assert 'NaN' not in text and 'WebSocket' in text and 'HTTP' in text
     page.tab.set_viewport_size(dict(width=375, height=670))
     assert page.eval('$("dialog").scrollWidth <= $("dialog").clientWidth')
+
+
+def test_user_time_for_live_updates_and_history_without_borrowing_previous_clock(page):
+    page.open_session()
+    page.eval('''drawHistory([{type:'user',text:'Question',n:0,at:1700000500, sent_at:1700000000},
+        {type:'user',queued:true,text:'Extra',at:1700000502},
+        {type:'turn_end',status:'done'}, {type:'user',text:'Legacy',n:1}])''')
+    times = page.tab.locator('.you .acts time')
+    assert times.evaluate_all('nodes => nodes.map(n => Date.parse(n.dateTime))') == [1700000000000, 1700000502000]
+    assert times.first.get_attribute('title') == page.eval('new Date(1700000000000).toLocaleString()')
+    page.tab.locator('.you').first.hover()
+    page.wait_for('getComputedStyle(log.querySelector(".you .acts")).opacity === "1"')
+    times.first.hover()
+    assert page.eval('log.querySelector(".you").matches(":hover")')
+    page.eval('show({type:"user",n:2,text:"Now"})')
+    assert times.count() == 3
+    assert times.last.text_content() == page.eval('clockTime(view.clock)')
+    assert not page.exceptions

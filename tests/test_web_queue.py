@@ -81,7 +81,9 @@ def test_steer_reaches_next_model_step_before_queued_turns(page, when):
                 else:
                     box.press('Enter')
                 page.wait_for(f'view.waiting.length === {i} && !view.sending')
-            assert page.tab.locator('#outbox .delivery').all_text_contents() == ['Current task', 'Queued', 'Queued']
+            assert page.tab.locator('#outbox .delivery').all_text_contents() == ['Current task', 'Next up', 'Queued']
+            assert page.tab.locator('#outbox .queued:visible').count() == 2
+            assert not page.tab.locator('#outbox [data-mode=steer] .queue-effort').count()
             if when == 'cancel':
                 box.press('Escape')
                 page.wait_for('!view.state.busy && !view.waiting.length')
@@ -173,7 +175,8 @@ def test_killed_server_recovers_queue_and_images_only_after_confirmation(page):
             folder = page.home / 'sessions' / sid
             cfg = folder / 'config.json'
             data = json.loads(cfg.read_text())
-            data.update(api_base=f'http://127.0.0.1:{server.server_port}/v1', mid_turn_steering=False)
+            data.update(api_base=f'http://127.0.0.1:{server.server_port}/v1', mid_turn_steering=False,
+                        model='gpt-5-mini', reasoning_effort='high')
             cfg.write_text(json.dumps(data))
             page.eval(f'openSession("{sid}")')
             page.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
@@ -189,11 +192,29 @@ def test_killed_server_recovers_queue_and_images_only_after_confirmation(page):
             page.eval("setInput('same'); send('queue')")
             page.eval("setInput('withdrawn'); send('queue')")
             page.wait_for('view.waiting.length === 3')
+            assert page.tab.locator('#outbox .queued:visible').count() == 1
+            more = page.tab.locator('#outbox .queue-more')
+            assert more.text_content() == '2 more'
+            more.click()
+            assert page.tab.locator('#outbox .queued:visible').count() == 3
             page.tab.locator('#outbox .link').last.click()
             page.wait_for('view.waiting.length === 2')
             ids = page.eval('view.waiting.map(n => n.dataset.id)')
+            page.tab.locator('#outbox summary').nth(1).click()
+            page.tab.locator('#outbox .queue-effort').nth(1).click()
+            assert page.tab.locator('.queue-levels .menu-label').all_text_contents() == ['Low', 'Medium', 'High']
+            page.tab.locator('.queue-levels button').first.click()
+            page.wait_for('view.state.queued_messages[1].reasoning_effort === "low"')
+            assert page.tab.locator('#outbox details[open] .raw').text_content().endswith(' · low')
+            assert page.eval('view.waiting.map(n => n.dataset.id)') == ids
+            assert page.eval('view.state.reasoning_effort') == 'high'
+            assert more.get_attribute('aria-expanded') == 'true'
+            more.click()
+            assert page.tab.locator('#outbox .queued:visible').count() == 1
             saved = folder / '.state/outbox.json'
-            assert [q['id'] for q in json.loads(saved.read_text())['messages']] == ids
+            waiting = json.loads(saved.read_text())['messages']
+            assert [q['id'] for q in waiting] == ids
+            accepted = [int(q['sent_at'] * 1000) for q in waiting]
             assert 'api_base' not in saved.read_text() and pixel not in saved.read_text()
             page.restart()
             release.set()
@@ -202,6 +223,8 @@ def test_killed_server_recovers_queue_and_images_only_after_confirmation(page):
             assert page.eval('view.waiting.map(n => n.dataset.id)') == ids
             assert page.tab.locator('#outbox .delivery').all_text_contents() == ['Recovered', 'Recovered']
             assert len(seen) == 1
+            assert page.tab.locator('#outbox .queue-effort').all_text_contents() == ['High', 'Low']
+            assert page.tab.locator('#outbox .queued:visible').count() == 2
             page.tab.click('#outbox .btn', timeout=4000)
             page.tab.click('dialog[open] .ink', timeout=4000)
             page.wait_for('!view.state.busy && !view.waiting.length')
@@ -209,8 +232,35 @@ def test_killed_server_recovers_queue_and_images_only_after_confirmation(page):
             assert seen[1]['input'][-1]['content'][1]['image_url'].startswith('data:image/png;base64,')
             assert [q['input'][-1]['content'][0]['text'] for q in seen[1:]] == ['same', 'same']
             assert len(seen[2]['input'][-1]['content']) == 1
+            assert [r['reasoning']['effort'] for r in seen] == ['high', 'high', 'low']
+            assert json.loads(cfg.read_text())['reasoning_effort'] == 'high'
             assert not json.loads(saved.read_text())['messages']
+            clocks = '[...log.querySelectorAll(".you .acts time")].slice(-2).map(t => Date.parse(t.dateTime))'
+            assert page.eval(clocks) == accepted
+            page.eval(f'openSession("{sid}")')
+            assert page.eval(clocks) == accepted
             assert not page.exceptions
         finally:
             release.set()
             server.shutdown()
+
+
+def test_queued_settings_fit_narrow_windows_and_ignore_late_receipts(page):
+    page.open_session()
+    page.set_viewport(360, 720)
+    page.eval('''(async () => {
+      await freehandLanguage('ru');
+      const task = {mode:'queue', text:'Проверь документацию', model:'very-long-'.repeat(10),
+        reasoning_effort:'xhigh', efforts:['low','high','xhigh']};
+      window.tasks = [{...task, id:'1'}, {...task, id:'2', efforts:[]}];
+      syncWaiting({queued_messages:tasks});
+    })()''')
+    page.wait_for('document.querySelector(".queue-more").textContent === "Ещё 1"')
+    assert page.eval("$('outbox').scrollWidth <= $('outbox').clientWidth")
+    page.tab.click('.queue-more')
+    assert page.tab.locator('.queue-effort').count() == 1
+    page.tab.click('.queue-effort')
+    page.eval('syncWaiting({queued_messages:tasks.slice(1)})')
+    assert not page.tab.locator('.queue-levels, .queue-more').count()
+    assert page.tab.locator('#outbox .queued:visible').get_attribute('data-id') == '2'
+    assert not page.exceptions

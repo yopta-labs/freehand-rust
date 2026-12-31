@@ -18,6 +18,7 @@ pub(crate) struct Steer {
     pub id: String,
     pub text: String,
     pub images: Vec<String>,
+    pub sent_at: f64,
     delivery: Delivery,
 }
 
@@ -39,6 +40,16 @@ impl Steering {
     }
 
     pub fn enqueue(&self, id: String, text: String, images: Vec<String>) -> Result<(), String> {
+        self.enqueue_at(id, text, images, crate::session::now_unix())
+    }
+
+    pub fn enqueue_at(
+        &self,
+        id: String,
+        text: String,
+        images: Vec<String>,
+        sent_at: f64,
+    ) -> Result<(), String> {
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.closed {
             return Err(text);
@@ -47,6 +58,7 @@ impl Steering {
             id,
             text,
             images,
+            sent_at,
             delivery: Delivery::Waiting,
         });
         self.ready.notify_one();

@@ -10,6 +10,8 @@ are reproduced below. Cargo dependencies are governed by their own licenses.
 `web/i18n.js` and `web/locale-*.js` adapt the UI catalogs, label patterns and incremental DOM translation
 and `web/md.js`, `web/app.js`, `web/app.css` and `web/workbench.js` adapt Markdown previews and connection controls
 from [Microsoft FreeHand](https://github.com/microsoft/FreeHand/tree/3650ace/src/freehand/web).
+The terminal screen (`web/terminal.js`), queue, review, and code toolbar also incorporate changes from
+[Microsoft FreeHand c40513b](https://github.com/microsoft/FreeHand/tree/c40513b/src/freehand/web).
 Copyright (c) Microsoft Corporation. Distributed under the [MIT License](LICENSE).
 
 ## 1. `@lobehub/icons-static-svg` and `models.dev`

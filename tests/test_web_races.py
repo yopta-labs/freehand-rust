@@ -146,3 +146,61 @@ def test_files_changed_filter_uses_relative_paths_and_ignores_late_changes(page)
     select('Changed files')
     page.wait_for('document.querySelectorAll(".file-row").length === 1', 3)
     assert page.tab.locator('.file-row .file-name').inner_text() == 'changed'
+
+
+@pytest.mark.parametrize('which', ['worktree', 'staged', 'new'])
+def test_git_review_by_line_adds_only_a_draft(page, which):
+    root = repo(page)
+    filename = 'новый файл.txt' if which == 'new' else 'файл проверки.txt'
+    (root / filename).write_text('++ literal\nстрока <b> & `x`')
+    if which == 'staged':
+        subprocess.run(['git', 'add', '--', filename], cwd=root, check=True)
+    page.open_session()
+    page.eval("setInput('previous draft'); freehandWorkbench.open('git')")
+    if which == 'staged':
+        page.tab.locator('.git-files').get_by_text('Staged', exact=True).click(timeout=4000)
+    patch = page.tab.locator('.git-patch')
+    line = patch.locator('.d-add .d-num[data-line="2"]')
+    line.wait_for(timeout=4000)
+    assert patch.locator('.d-add .d-num').all_text_contents() == ['1', '2']
+    assert not patch.locator('.d-num[data-line="0"]').count()
+    if which != 'new':
+        assert 'No newline' in patch.locator('.d-note').text_content()
+        patch.locator('.d-del .d-num').click()
+        page.tab.locator('dialog[open] input').press('Escape')
+        assert page.eval('input.value') == 'previous draft'
+    if which == 'new':
+        line.click()
+    else:
+        patch.locator('.d-add .d-num').first.press('ArrowDown')
+        assert line.evaluate('(n) => n === document.activeElement')
+        page.tab.keyboard.press('Space' if which == 'staged' else 'Enter')
+    box = page.tab.locator('dialog[open] form input')
+    box.fill('Проверить экранирование', timeout=3000)
+    box.press('Enter')
+    page.wait_for('input.value.startsWith("Review:")', 3)
+    assert page.eval('input.value') == (f'Review: {filename}:2\n```\nстрока <b> & `x`\n```\n'
+                                        'Проверить экранирование\n\nprevious draft')
+    assert not page.eval('view.state.busy || view.sent.length || view.waiting.length')
+    assert not page.exceptions
+
+
+@pytest.mark.parametrize('delay', ['stage', 'refresh'])
+def test_stage_refresh_keeps_the_latest_git_tab(page, delay):
+    root = repo(page)
+    (root / 'a.txt').write_text('changed\n')
+    page.open_session()
+    page.eval('freehandWorkbench.open("git")')
+    delay_first(page, "body?.action === 'stage'" if delay == 'stage' else "path.includes('/workbench/git?')")
+    page.tab.locator('.git-files input').check()
+    page.tab.get_by_text('Stage selected', exact=True).click(timeout=4000)
+    page.wait_for('!!window.release', 5)
+    tab = page.tab.locator('.wb-tabs [data-name=History]')
+    tab.click()
+    page.eval('window.oldTab = document.querySelector(".wb-tabs .on"); release()')
+    page.wait_for('!oldTab.isConnected && !!document.querySelector(".wb-tabs .on")', 5)
+    assert 'on' in tab.get_attribute('class').split()
+    assert page.tab.locator('.commit-row').count() == 2
+    page.tab.locator('.wb-tabs [data-name=Changes]').click()
+    assert page.tab.locator('.git-files').get_by_text('Staged', exact=True).is_visible()
+    assert not page.exceptions

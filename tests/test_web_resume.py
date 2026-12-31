@@ -7,17 +7,25 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize('changed', [False, True])
-def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
+@pytest.mark.parametrize('changed,queued', [(False, False), (True, False), (False, True)])
+def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed, queued):
     requests = []
-    release = threading.Event()
+    release, first, started = threading.Event(), threading.Event(), threading.Event()
 
     class Responses(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
-            requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if queued and not started.is_set():
+                started.set()
+                if not first.wait(20):
+                    return
+                msg = dict(type='message', role='assistant', content=[dict(type='output_text', text='First')])
+                self.reply(msg)
+                return
+            requests.append(request)
             if len(requests) == 2:
                 self.send_error(400, 'test failure')
                 return
@@ -28,6 +36,9 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
                 if not release.wait(20):
                     return
                 item = dict(type='message', role='assistant', content=[dict(type='output_text', text='Recovered')])
+            self.reply(item)
+
+        def reply(self, item):
             event = dict(type='response.completed', response=dict(output=[item]))
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
@@ -45,7 +56,17 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
             config_file.write_text(json.dumps(config))
             page.eval(f'openSession("{sid}")')
             page.wait_for(f'view.session === "{sid}" && Boolean(view.state)')
-            page.eval("setInput('Run once'); void send()")
+            if queued:
+                page.eval("setInput('Initial'); void send()")
+                assert started.wait(10)
+                page.wait_for('view.state.busy && !view.sending')
+                page.eval("setInput('Run once'); send('queue')")
+                page.tab.click('.queue-effort', timeout=4000)
+                page.tab.locator('.queue-levels button').first.click()
+                page.wait_for('view.state.queued_messages[0].reasoning_effort === "low"')
+                first.set()
+            else:
+                page.eval("setInput('Run once'); void send()")
             page.wait_for("!view.state.busy && Boolean(document.querySelector('.receipt .again'))")
             assert len(requests) == 2
             retry_id = page.eval('view.state.retry_id')
@@ -75,17 +96,21 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed):
                 assert page.eval("!log.querySelector('.turn.live') && !!log.querySelector('.say .foot')")
                 assert len(requests) == 3
                 assert requests[1] == requests[2]
+                if queued:
+                    assert all(r['reasoning']['effort'] == 'low' for r in requests)
+                    assert page.eval('effortNow()') == 'high'
                 assert page.eval("!document.querySelector('.receipt .again')")
                 stale = json.dumps(dict(retry_id=retry_id))
                 error = page.eval(f'api(at("retry"), {stale}).then(() => "unexpected success", e => e.message)')
                 assert 'no longer current' in error
                 assert len(requests) == 3
-                assert len(json.loads((folder / 'messages.json').read_text())) == 1
+                assert len(json.loads((folder / 'messages.json').read_text())) == 1 + queued
                 events = [json.loads(row) for row in (folder / 'log/journal.jsonl').read_text().splitlines()]
-                assert [e['kind'] for e in events].count('user') == 1
+                assert [e['kind'] for e in events].count('user') == 1 + queued
             assert Path(page.project, 'ran').read_text() == 'x'
             assert not page.exceptions
         finally:
+            first.set()
             release.set()
             server.shutdown()
 

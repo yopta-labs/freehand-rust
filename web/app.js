@@ -1378,8 +1378,10 @@ function userNode(ev) {
   if (message.text && !(hasImages && ev.text === IMAGE_ONLY_TEXT)) {
     node.append(el("span", "text", message.text));
   }
-  // under the message, when the pointer is over it: copy it, or rewind to before it
   const actions = el("div", "acts");
+  // Old entries without a timestamp must not inherit the previous event's clock during replay.
+  const sent = (ev.sent_at || ev.at) * 1000 || (view.replaying ? 0 : view.clock);
+  if (sent > 0) appendClock(actions, sent);
   const action = (name, title, act, cls = "") => {
     const b = el("button", "act " + cls);
     b.type = "button";
@@ -1759,6 +1761,15 @@ function sayNode(text, cls = "say", replyImages) {
   return fillSay(node, text);
 }
 
+function appendClock(parent, ms) {
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) return;
+  const time = el("time", "", clockTime(ms));
+  time.dateTime = date.toISOString();
+  time.title = date.toLocaleString();
+  parent.append(time);
+}
+
 function clockTime(ms) {
   const d = new Date(ms);
   const options = { hour: "2-digit", minute: "2-digit" };
@@ -1848,12 +1859,7 @@ function answerFoot(node, n, ended) {
   };
   button("copy", "Copy", (e) => copy(node.dataset.raw || "", "reply copied", e.currentTarget));
   if (Number.isInteger(n) && n >= 0) button("branch", "Branch in new chat", () => branch(n));
-  if (ended > 0) {
-    const time = el("time", "", clockTime(ended));
-    time.dateTime = new Date(ended).toISOString();
-    time.title = new Date(ended).toLocaleString();
-    foot.append(time);
-  }
+  if (ended > 0) appendClock(foot, ended);
   node.append(foot);
 }
 
@@ -1953,8 +1959,8 @@ function showEvent(ev) {
       }
       mine.dataset.at = view.clock;
       if (!view.replaying && !ev.queued) {
-        const { type, text, n, pictures, images, pics } = ev;
-        view.recording = { mine, events: [{ type, text, n, pictures, images, pics, at: view.clock / 1000 }] };
+        const { type, text, n, pictures, images, pics, sent_at } = ev;
+        view.recording = { mine, events: [{ type, text, n, pictures, images, pics, sent_at, at: view.clock / 1000 }] };
         scheduleWindow();
       }
       if (!view.replaying) {                          // just sent: it settles into place; history is simply there
@@ -5041,12 +5047,42 @@ async function attachStored(names) {
   }
 }
 
-function syncOutbox() {
+const queueMore = el("button", "queue-more");
+queueMore.type = "button";
+queueMore.addEventListener("click", () => {
+  syncOutbox(queueMore.getAttribute("aria-expanded") !== "true");
+  $("outbox").scrollTop = 0;
+});
+$("outbox").addEventListener("scroll", () => {
+  if (view.menuFrom?.matches(".queue-effort")) closeMenus();
+});
+
+function syncOutbox(expanded = queueMore.getAttribute("aria-expanded") === "true") {
   const box = $("outbox");
   // Keep focused controls and expanded details attached across routine state refreshes.
   for (const node of [...box.children]) if (!view.waiting.includes(node)) node.remove();
   view.waiting.forEach((node, i) => { if (box.children[i] !== node) box.insertBefore(node, box.children[i] || null); });
   box.hidden = !view.waiting.length;
+  // Active updates and messages awaiting crash recovery always stay visible.
+  const tasks = view.waiting.filter(n => n.dataset.mode === "queue" && n.dataset.recovered !== "true");
+  tasks.forEach((node, i) => {
+    node.hidden = i > 0 && !expanded;
+    node.markNext(i === 0);
+  });
+  if (tasks.length > 1) {
+    const count = String(tasks.length - 1);
+    if (queueMore.dataset.count !== count || queueMore.getAttribute("aria-expanded") !== String(expanded)) {
+      queueMore.dataset.count = count;
+      queueMore.setAttribute("aria-expanded", String(expanded));
+      queueMore.replaceChildren(expanded ? "Show less" : `${count} more`, icon(expanded ? "up" : "down"));
+    }
+    if (queueMore.parentNode !== tasks[0]) tasks[0].append(queueMore);
+  } else {
+    queueMore.remove();
+    delete queueMore.dataset.count;
+    queueMore.setAttribute("aria-expanded", "false");
+  }
+  if (view.menuFrom?.matches(".queue-effort") && !view.menuFrom.isConnected) leaveMenu();
   const recovered = view.state?.queued_messages?.filter(m => m.recovered) || [];
   if (recovered.length && view.waiting.length) {
     const sid = view.session;
@@ -5060,7 +5096,9 @@ function syncOutbox() {
           m.model, m.reasoning_effort].filter(Boolean).join(" · "));
         if (!await confirmDialog("Resume saved tasks with chat history?", targets.join("\n"), "Resume queue")) return;
         if (sid !== view.session) return;
-        await api(at("resume-queue"), { ids: recovered.map(m => m.id) });
+        await api(at("resume-queue"), {
+          ids: recovered.map(m => m.id), efforts: recovered.map(m => m.reasoning_effort),
+        });
       }));
       box.prepend(resume);
     }
@@ -5104,10 +5142,43 @@ function waitingNode(entry) {
   details.addEventListener("toggle", label);
   details.append(summary);
   const body = el("div", "queue-body", message.text);
+  const settings = el("span", "queue-settings"), meta = el("div", "raw");
+  const name = view.overview?.connection_names?.[entry.connection] || entry.connection;
   if (entry.model) {
-    const name = view.overview?.connection_names?.[entry.connection] || entry.connection;
-    body.prepend(el("div", "raw", [name, entry.model, entry.reasoning_effort].filter(Boolean).join(" · ")));
+    body.prepend(meta);
+    const model = el("span", "queue-model", modelLabel(entry.model));
+    model.translate = false;
+    model.title = [name, entry.model].filter(Boolean).join(" · ");
+    if (entry.mode === "queue") settings.append(model);
   }
+  node.updateEffort = ({ reasoning_effort: level, efforts = [] }) => {
+    if (!entry.model) return;
+    meta.textContent = [name, entry.model, level].filter(Boolean).join(" · ");
+    if (!entry.id || entry.mode !== "queue" || entry.uncertain) return;
+    let button = settings.querySelector(".queue-effort");
+    if (!button && !efforts.length) return;
+    if (!button) {
+      button = el("button", "queue-effort");
+      button.type = "button";
+      button.title = "Reasoning effort";
+      button.setAttribute("aria-haspopup", "menu");
+      button.setAttribute("aria-expanded", "false");
+      settings.append(button);
+    }
+    if (button.dataset.effort === level && button.dataset.options === efforts.join()) return;
+    if (button === view.menuFrom) leaveMenu();
+    if (!efforts.length) { button.remove(); return; }
+    button.dataset.effort = level;
+    button.dataset.options = efforts.join();
+    button.replaceChildren(effortName(level, efforts), icon("down"));
+    // Only the event stream updates the list: the task may have started before this POST returns.
+    button.onclick = () => popMenu(button, ["Reasoning effort", ...efforts.map(e => [
+      el("span", "menu-label", effortName(e, efforts)), guard(async () => {
+        button.focus();
+        if (e !== level) await api(`/api/sessions/${sid}/queue-effort`, { queue_id: entry.id, reasoning_effort: e });
+      }, true), "", e === level ? "✓" : ""])], "queue-levels");
+  };
+  node.updateEffort(entry);
   if (message.files.length) body.append(sentFileList(message.files));
   if (entry.images?.length) {
     const pics = el("div", "pics");
@@ -5160,6 +5231,12 @@ function waitingNode(entry) {
       }
     } finally { back.disabled = false; }
   }));
+  node.markNext = (next) => {
+    if (node.classList.contains("up-next") === next) return;
+    node.classList.toggle("up-next", next);
+    status.textContent = next ? "Next up" : "Queued";
+    label();
+  };
   node.updateDelivery = (delivery) => {
     if (node.dataset.delivery === (delivery || "")) return;
     node.dataset.delivery = delivery || "";
@@ -5171,7 +5248,7 @@ function waitingNode(entry) {
     label();
   };
   node.updateDelivery(entry.delivery);
-  node.append(status, details, back);
+  node.append(status, details, settings, back);
   return node;
 }
 
@@ -5185,6 +5262,7 @@ function syncWaiting(state) {
     const [node] = previous.splice(i, 1);
     if (node.dataset.recovered !== String(Boolean(entry.recovered))) return waitingNode(entry);
     node.updateDelivery(entry.delivery);
+    node.updateEffort(entry);
     return node;
   });
   syncOutbox();
@@ -6177,6 +6255,25 @@ async function revertFiles(paths) {
   showChanges(null, null, true);
 }
 
+// One tab stop per file, not thousands for a large diff. Native buttons handle Enter and Space.
+function bindDiffFeedback(body, path) {
+  const buttons = body.querySelectorAll(".d-num");
+  if (!buttons.length) return;
+  buttons[0].tabIndex = 0;
+  body.onkeydown = (event) => {
+    if (!event.target.matches(".d-num") || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault();
+    const index = Array.prototype.indexOf.call(buttons, event.target);
+    buttons[index + (event.key === "ArrowDown" ? 1 : -1)]?.focus();
+  };
+  body.onclick = (event) => {
+    const num = event.target.closest(".d-num");
+    if (!num || !window.freehandWorkbench) return;
+    const text = num.parentElement.querySelector(".d-text")?.textContent || "";
+    window.freehandWorkbench.feedback(path, num.dataset.line, text);
+  };
+}
+
 function drawChanges(preserve = true) {
   const { data, commit, key } = diffData;
   const pane = $("drawer-body"), scroll = preserve ? pane.scrollTop : 0;
@@ -6216,12 +6313,7 @@ function drawChanges(preserve = true) {
         tools.append(back);
       }
       n.append(tools);
-      n.querySelector(".d-body").addEventListener("click", (event) => {
-        const num = event.target.closest(".d-num");
-        if (!num || !window.freehandWorkbench) return;
-        const text = num.parentElement.querySelector(".d-text")?.textContent || "";
-        window.freehandWorkbench.feedback(n.dataset.path, num.dataset.line, text);
-      });
+      bindDiffFeedback(n.querySelector(".d-body"), n.dataset.path);
     });
     const names = { A: "Added", M: "Changed", D: "Removed" };
     for (const f of data.files) {
