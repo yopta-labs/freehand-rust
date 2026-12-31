@@ -84,8 +84,8 @@ Freehand Rust развивает [Microsoft FreeHand](https://github.com/microso
 Сохранены история изменений, [лицензия MIT](LICENSE) и [уведомления об авторстве](THIRD_PARTY_NOTICES.md).
 [Код исходной реализации на Python и Electron][legacy] доступен в истории проекта.
 
-[dmg]: https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.8/Freehand-0.0.8-arm64.dmg
+[dmg]: https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.10/Freehand-0.0.10-arm64.dmg
 [cli]:
-  https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.8/freehand-cli-0.0.8-aarch64-apple-darwin.tar.gz
+  https://github.com/yopta-labs/freehand-rust/releases/download/v0.0.10/freehand-cli-0.0.10-aarch64-apple-darwin.tar.gz
 [latest]: https://github.com/yopta-labs/freehand-rust/releases/latest
 [legacy]: https://github.com/yopta-labs/freehand-rust/tree/v0.0.4

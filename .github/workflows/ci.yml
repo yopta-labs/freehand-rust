@@ -86,6 +86,26 @@ jobs:
           cd target/release/macos-dist
           shasum -a 256 -c SHA256SUMS.txt
           hdiutil verify Freehand-*.dmg
+      - name: Проверить запуск приложения и версии из архивов
+        if: inputs.package && runner.os == 'macOS'
+        working-directory: rust/target/release/macos-dist
+        run: |
+          stage="$(mktemp -d)"
+          ditto -x -k Freehand-*-mac.zip "$stage"
+          tar -xzf freehand-cli-*.tar.gz -C "$stage"
+          cd "$stage"
+          codesign --verify --deep --strict Freehand.app
+          version="$(plutil -extract CFBundleShortVersionString raw Freehand.app/Contents/Info.plist)"
+          export FREEHAND_HOME="$(mktemp -d)"
+          echo '{"model_catalog_url":null}' > "$FREEHAND_HOME/config.json"
+          test "$(./freehand --version)" = "freehand $version"
+          test "$(Freehand.app/Contents/MacOS/freehand --version)" = "freehand $version"
+          Freehand.app/Contents/MacOS/freehand-desktop >/dev/null 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 5
+          lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN >/dev/null
+          echo "Freehand $version: приложение запущено, версии обоих CLI совпадают с Info.plist"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.package && runner.os == 'macOS'
         with:
