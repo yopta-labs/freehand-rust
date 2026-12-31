@@ -22,7 +22,6 @@
     "allow-desktop-set-shortcuts",
     "allow-desktop-edit-menu",
     "allow-desktop-notify",
-    "allow-desktop-restart-service",
     "allow-notice-ready",
     "allow-notice-resize",
     "allow-notice-open",

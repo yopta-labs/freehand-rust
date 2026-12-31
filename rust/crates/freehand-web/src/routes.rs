@@ -1034,7 +1034,11 @@ async fn handle_get_session(
     };
 
     let (sess_dir, seq, said, state_val) = {
-        let g = ctrl.inner.lock().unwrap();
+        let mut g = ctrl.inner.lock().unwrap();
+        if !g.busy && before.is_none() && mode != Some("sent") && !q.contains_key("around") {
+            // A live CLI writer may hold the lock. Viewing is still allowed; admission checks it again.
+            let _ = g.session.reload_if_idle();
+        }
         (
             g.session.dir.clone(),
             g.seq,
@@ -1178,9 +1182,12 @@ async fn handle_session_events(
         .or_else(|| q.get("after").and_then(|s| s.parse::<u64>().ok()));
 
     let mut rx = ctrl.broadcast_tx.subscribe();
-    let (initial_frames, min_live_seq) = build_sse_handshake(&ctrl, after_seq);
-
+    // Have hello ready when the HTTP headers are sent. Waiting inside the first stream poll
+    // separates the tiny frame from the headers and can cost a delayed TCP ACK per chat switch.
+    let handshake =
+        tokio::task::spawn_blocking(move || build_sse_handshake(&ctrl, after_seq)).await;
     let stream = async_stream::stream! {
+        let Ok(Some((initial_frames, min_live_seq))) = handshake else { return };
         for frame in initial_frames {
             yield Ok::<_, std::convert::Infallible>(frame);
         }
@@ -1199,7 +1206,8 @@ async fn handle_session_events(
                                 yield Ok(format!("id: {}\ndata: {}\n\n", ev.seq, line));
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        // EOF makes EventSource reconnect with its last *delivered* cursor.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -1222,58 +1230,45 @@ async fn handle_session_events(
     resp
 }
 
-fn build_sse_handshake(ctrl: &Arc<SessionController>, after: Option<u64>) -> (Vec<String>, u64) {
-    let g = ctrl.inner.lock().unwrap();
-    let current_seq = g.seq;
-    let st = crate::controller::build_controller_state(&g);
-    let mut frames = Vec::new();
-
-    match after {
-        None => {
-            let hello = json!({
-                "type": "hello",
-                "resumed": false,
-                "seq": current_seq,
-                "state": st,
-            });
-            frames.push(format!("id: {current_seq}\ndata: {hello}\n\n"));
-            (frames, current_seq)
-        }
-        Some(a) => {
-            let oldest_in_ring = g.ring.front().map(|e| e.seq).unwrap_or(current_seq + 1);
-            if a == current_seq || (a < current_seq && a + 1 >= oldest_in_ring) {
-                let hello = json!({
-                    "type": "hello",
-                    "resumed": true,
-                    "seq": current_seq,
-                    "state": st,
-                });
-                frames.push(format!("id: {current_seq}\ndata: {hello}\n\n"));
-                for buffered in g.ring.iter().filter(|e| e.seq > a) {
-                    let s = serde_json::to_string(&buffered.payload).unwrap_or_default();
-                    frames.push(format!("id: {}\ndata: {}\n\n", buffered.seq, s));
-                }
-                (frames, current_seq)
-            } else {
-                let history = build_rich_history(&g.session.dir);
-                let hello = json!({
-                    "type": "hello",
-                    "resumed": false,
-                    "seq": current_seq,
-                    "state": st,
-                    "snapshot": {
-                        "history": history,
-                        "previews": [],
-                        "older": null,
-                        "said": g.said,
-                        "seq": current_seq,
-                    }
-                });
-                frames.push(format!("id: {current_seq}\ndata: {hello}\n\n"));
-                (frames, current_seq)
+fn build_sse_handshake(ctrl: &SessionController, after: Option<u64>) -> Option<(Vec<String>, u64)> {
+    // Never hold the controller mutex during disk IO. If a busy stream keeps changing under
+    // the reader, reconnect rather than acknowledging or replaying an inconsistent snapshot.
+    for _ in 0..3 {
+        let g = ctrl.inner.lock().unwrap();
+        let seq = g.seq;
+        let oldest = g.ring.front().map(|e| e.seq).unwrap_or(seq + 1);
+        let replay = after.filter(|&a| a <= seq && a + 1 >= oldest);
+        let cursor = replay.unwrap_or(seq);
+        let mut hello = json!({
+            "type":"hello", "resumed":replay.is_some(), "seq":cursor,
+            "state":crate::controller::build_controller_state(&g),
+        });
+        let events: Vec<_> = g.ring.iter().filter(|e| e.seq > cursor).cloned().collect();
+        if after.is_some() && replay.is_none() {
+            let dir = g.session.dir.clone();
+            let said = g.said.clone();
+            drop(g);
+            let mut page =
+                crate::controller::history_window(&dir, Some("window"), None, None).ok()?;
+            if ctrl.inner.lock().unwrap().seq != seq {
+                continue;
             }
+            page["said"] = json!(said);
+            page["seq"] = json!(seq);
+            hello["snapshot"] = page;
+        } else {
+            drop(g);
         }
+        let mut frames = vec![format!("id: {cursor}\ndata: {hello}\n\n")];
+        for buffered in events {
+            frames.push(format!(
+                "id: {}\ndata: {}\n\n",
+                buffered.seq, buffered.payload
+            ));
+        }
+        return Some((frames, seq));
     }
+    None
 }
 
 async fn handle_session_changes(
@@ -2888,8 +2883,10 @@ async fn handle_session_shell(
     };
     let cmd = body.get("command").and_then(|c| c.as_str()).unwrap_or("");
     let share = body.get("share").and_then(|s| s.as_bool()).unwrap_or(true);
-    let res = ctrl.run_local_shell(cmd, share).await;
-    json_ok(res)
+    match ctrl.run_local_shell(cmd, share).await {
+        Ok(event) => json_ok(event),
+        Err(err) => api_error(StatusCode::CONFLICT, "refused", err.to_string()),
+    }
 }
 
 async fn handle_session_interrupt(
@@ -3054,69 +3051,42 @@ async fn handle_session_rewind(
         })
         .unwrap_or_default();
 
-    let target_msg = &messages[turn_n];
-    let snaps = SnapshotManager::new(&workdir, &sess_dir, &ctrl.id);
-
-    let mut files_restored = 0usize;
-    let mut overwritten: Vec<String> = Vec::new();
-
-    if want_code {
-        let target_commit = target_msg.commit.clone().filter(|c| !c.trim().is_empty());
-
-        match target_commit {
-            Some(ref commit) if snaps.disabled_reason.is_none() => {
-                match snaps.rewind_code_to(commit, force) {
-                    Ok(outcome) => {
-                        files_restored = outcome.files.len();
-                        overwritten = outcome.overwritten_conflicts;
-                        if !want_conv && files_restored > 0 {
-                            if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
-                                let list: Vec<&str> = outcome
-                                    .files
-                                    .iter()
-                                    .take(20)
-                                    .map(|f| f.path.as_str())
-                                    .collect();
-                                let note = format!(
-                                    "[harness] the user put the files back as they were before their message: {}.",
-                                    list.join(", ")
-                                );
-                                tm.push_harness_note(&provider, &note);
-                                let _ = tm.save(true);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return api_error(StatusCode::CONFLICT, "refused", e.to_string());
-                    }
-                }
-            }
-            _ => {
-                return api_error(
-                    StatusCode::CONFLICT,
-                    "refused",
-                    "No saved file checkpoint for this message.",
-                );
-            }
-        }
+    let mut g = ctrl.inner.lock().unwrap();
+    if g.busy {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "This waits until the model is done.",
+        );
     }
-
-    let mut restored_text = String::new();
+    let result = match g.session.rewind_to(turn_n, want_conv, want_code, force) {
+        Ok(outcome) => outcome,
+        Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    };
     if want_conv {
-        let conv_res = {
-            let mut g = ctrl.inner.lock().unwrap();
-            let result = g.session.rewind_conversation(turn_n);
-            if result.is_ok() {
-                g.clear_questions();
-            }
-            result
-        };
-        match conv_res {
-            Ok((prompt_txt, _)) => {
-                restored_text = prompt_txt;
-            }
-            Err(e) => {
-                return api_error(StatusCode::CONFLICT, "refused", e.to_string());
+        g.clear_questions();
+    }
+    drop(g);
+    let restored_text = result.text;
+    let mut files_restored = 0;
+    let mut overwritten = Vec::new();
+    if let Some(outcome) = result.code {
+        files_restored = outcome.files.len();
+        overwritten = outcome.overwritten_conflicts;
+        if !want_conv && files_restored > 0 {
+            if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
+                let list: Vec<&str> = outcome
+                    .files
+                    .iter()
+                    .take(20)
+                    .map(|f| f.path.as_str())
+                    .collect();
+                let note = format!(
+                    "[harness] the user put the files back as they were before their message: {}.",
+                    list.join(", ")
+                );
+                tm.push_harness_note(&provider, &note);
+                let _ = tm.save(true);
             }
         }
     }
@@ -3340,12 +3310,20 @@ async fn handle_session_branch(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let branch_turn = body
-        .as_ref()
-        .and_then(|Json(v)| v.get("n"))
-        .and_then(|n| n.as_i64());
-
-    let (forked, msgs_len) = {
+    let branch_turn = match body.as_ref().and_then(|Json(v)| v.get("n")) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "refused",
+                    "No such turn to branch from",
+                )
+            }
+        },
+    };
+    let forked = {
         let g = ctrl.inner.lock().unwrap();
         if g.busy {
             return api_error(
@@ -3354,26 +3332,17 @@ async fn handle_session_branch(
                 "This waits until the model is done.",
             );
         }
-        (g.session.fork(), g.session.load_messages_index().len())
+        g.session.fork_after(branch_turn)
     };
     match forked {
-        Ok(mut new_sess) => {
-            if let Some(n) = branch_turn {
-                if n >= 0 && ((n as usize) + 1) < msgs_len {
-                    let _ = new_sess.rewind_conversation((n as usize) + 1);
-                }
-            }
+        Ok(new_sess) => {
             let new_id = new_sess.id.clone();
             if let Err(err) = st.hub.insert(new_sess) {
                 return api_error(StatusCode::CONFLICT, "refused", err.to_string());
             }
             json_ok(json!({ "id": new_id }))
         }
-        Err(e) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "fork_failed",
-            e.to_string(),
-        ),
+        Err(e) => api_error(StatusCode::CONFLICT, "fork_failed", e.to_string()),
     }
 }
 
@@ -3600,7 +3569,7 @@ async fn handle_session_unqueue(
         .get("queue_id")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let removed = ctrl.withdraw(qid, &body["text"]);
+    let removed = ctrl.withdraw(qid, &body["text"], body["recovered"] == true);
     let Some(removed) = removed else {
         return api_error(
             StatusCode::CONFLICT,
@@ -3871,13 +3840,11 @@ async fn handle_desktop_post(
             bridge.notify(title, text, sid);
             json_ok(json!({ "ok": true }))
         }
-        "save-ui-state" => {
-            bridge.save_ui_recovery(&body);
-            json_ok(json!({ "ok": true }))
-        }
-        "ack-ui-state" => {
-            bridge.ack_ui_recovery(&body);
-            json_ok(json!({ "ok": true }))
+        "save-ui-state" | "ack-ui-state" => {
+            match bridge.update_ui_recovery(&body, action == "ack-ui-state") {
+                Ok(()) => json_ok(json!({"ok": true})),
+                Err(error) => api_error(StatusCode::SERVICE_UNAVAILABLE, "draft_recovery", error),
+            }
         }
         "stat-file" => {
             let p = body.get("path").and_then(|v| v.as_str()).unwrap_or("");

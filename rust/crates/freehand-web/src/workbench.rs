@@ -29,8 +29,7 @@ pub trait DesktopBridge: Send + Sync {
     fn attention(&self);
     fn focus_window(&self);
     fn notify(&self, title: &str, body: &str, session_id: &str);
-    fn save_ui_recovery(&self, changes: &Value);
-    fn ack_ui_recovery(&self, changes: &Value);
+    fn update_ui_recovery(&self, payload: &Value, ack: bool) -> Result<(), String>;
     fn subscribe_commands(&self) -> broadcast::Receiver<Value>;
 }
 

@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs;
+#[cfg(test)]
+use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -60,8 +62,6 @@ pub struct QueuedMessage {
     answer: bool,
     #[serde(default)]
     pub attachments: Vec<Value>,
-    #[serde(skip)]
-    pub pending_raw_images: Vec<Vec<u8>>,
 }
 
 impl QueuedMessage {
@@ -83,7 +83,6 @@ impl QueuedMessage {
             claimed: false,
             answer: true,
             attachments: vec![],
-            pending_raw_images: vec![],
         }
     }
 }
@@ -210,11 +209,7 @@ impl ControllerInner {
             claimed: true,
             answer: msg.answer,
             image_data_urls: Vec::new(),
-            pending_raw_images: Vec::new(),
         };
-        for bytes in &msg.pending_raw_images {
-            store_session_image(&self.session.dir, bytes)?;
-        }
         self.claimed = Some(record);
         self.save_waiting()?;
         Ok(())
@@ -405,7 +400,6 @@ impl SessionController {
                 mode,
                 image_data_urls,
                 attachments: Vec::new(),
-                pending_raw_images: Vec::new(),
             };
             let limit = image_budget(target.extra.get("image_max_bytes"));
             anyhow::ensure!(
@@ -420,7 +414,6 @@ impl SessionController {
                 let digest = hex::encode(Sha256::digest(&bytes));
                 msg.attachments
                     .push(json!({"name":name,"picture":picture,"sha256":digest}));
-                msg.pending_raw_images.push(bytes);
             }
             guard.admit(msg, send_id)?;
             busy
@@ -451,8 +444,16 @@ impl SessionController {
         }
     }
 
-    pub fn withdraw(&self, id: Option<&str>, text: &Value) -> Option<QueuedMessage> {
+    pub fn withdraw(
+        &self,
+        id: Option<&str>,
+        text: &Value,
+        recovered: bool,
+    ) -> Option<QueuedMessage> {
         let mut g = self.inner.lock().unwrap();
+        if recovered && (!g.outbox.recovered || id.is_none()) {
+            return None;
+        }
         let matches = |msg: &QueuedMessage| id.map_or_else(|| text == &msg.text, |id| id == msg.id);
         let msg = if let Some(i) = g.queue.iter().rposition(matches) {
             let msg = g.queue.remove(i)?;
@@ -531,7 +532,6 @@ impl SessionController {
                 msg.mode == "queue" && !msg.claimed,
                 "Review interrupted messages individually first."
             );
-            msg.pending_raw_images.clear();
             msg.image_data_urls.clear();
             for pic in &msg.attachments {
                 let name = pic["picture"]
@@ -546,7 +546,6 @@ impl SessionController {
                 let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 msg.image_data_urls
                     .push(format!("data:{mime};base64,{data}"));
-                msg.pending_raw_images.push(bytes);
             }
         }
         g.save_waiting()?;
@@ -560,45 +559,21 @@ impl SessionController {
         Ok(())
     }
 
-    fn return_waiting(&self) {
-        let waiting = {
-            let mut g = self.inner.lock().unwrap();
-            g.busy = false;
-            g.stopping = false;
-            g.steering = None;
-            g.cancel = None;
-            g.clear_questions();
-            // Esc returns drafts to a live editor. At shutdown the only consumer left
-            // is the next process, so leave unconfirmed messages in the durable outbox.
-            if self.workers.shutdown.is_cancelled() {
-                return;
-            }
-            let mut messages = std::mem::take(&mut g.live_steers);
-            messages.append(&mut g.queue);
-            if let Some(msg) = g.claimed.take() {
-                messages.push_front(msg);
-            }
-            let _ = g.save_waiting();
-            messages
-        };
-        if waiting.is_empty() {
-            return;
+    fn pause_waiting(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.busy = false;
+        g.stopping = false;
+        g.steering = None;
+        g.cancel = None;
+        g.clear_questions();
+        while let Some(msg) = g.live_steers.pop_back() {
+            g.queue.push_front(msg);
         }
-        let mut texts = Vec::new();
-        let mut images = Vec::new();
-        for msg in waiting {
-            texts.push(msg.text);
-            for (i, url) in msg.image_data_urls.iter().enumerate() {
-                let data = url.split_once(',').map_or(url.as_str(), |(_, raw)| raw);
-                let name = msg
-                    .attachments
-                    .get(i)
-                    .and_then(|v| v["name"].as_str())
-                    .unwrap_or("image");
-                images.push(json!({ "name": name, "url": url, "data": data }));
-            }
+        if let Some(msg) = g.claimed.take() {
+            g.queue.push_front(msg);
         }
-        self.emit(json!({ "type": "returned", "texts": texts, "images": images }));
+        // A broadcast is not a delivery receipt. Leave the outbox intact even with no subscribers.
+        g.outbox.recovered = !g.queue.is_empty();
     }
 
     pub fn resume_failed(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
@@ -644,10 +619,8 @@ impl SessionController {
                         last_problem = Some(e.to_string());
                         g.claimed = None;
                         g.queue.push_front(msg);
-                        g.outbox.recovered = true;
-                        g.busy = false;
-                        g.cancel = None;
-                        g.steering = None;
+                        drop(g);
+                        self.pause_waiting();
                         break;
                     }
                     if g.pending.as_ref().is_some_and(|cfg| {
@@ -685,7 +658,10 @@ impl SessionController {
                 self.queue_changed();
             }
 
-            let mut agent = match resume.take().map_or_else(|| Agent::new(sess_snapshot), Ok) {
+            let mut agent = match resume
+                .take()
+                .map_or_else(|| Agent::prepare_turn(sess_snapshot), Ok)
+            {
                 Ok(a) => a,
                 Err(e) => {
                     last_problem = Some(e.to_string());
@@ -694,7 +670,7 @@ impl SessionController {
                         g.claimed = None;
                         g.queue.push_front(msg);
                     }
-                    self.return_waiting();
+                    self.pause_waiting();
                     break;
                 }
             };
@@ -751,11 +727,11 @@ impl SessionController {
                     "summary": err.to_string(),
                     "state": st,
                 }));
-                self.return_waiting();
+                self.pause_waiting();
                 break;
             }
             if turn_res.is_ok_and(|turn| !matches!(turn.status.as_str(), "done" | "replied")) {
-                self.return_waiting();
+                self.pause_waiting();
                 break;
             }
         }
@@ -780,6 +756,7 @@ impl SessionController {
             AgentEvent::User {
                 text,
                 images,
+                pictures,
                 turn_index,
             } => {
                 let sent_at = queue_id.and_then(|_| {
@@ -792,25 +769,21 @@ impl SessionController {
                     "type": "user", "sent_at": sent_at,
                     "text": text,
                     "images": images,
+                    "pictures": pictures,
                     "n": turn_index, "queue_id": queue_id,
                 }));
             }
             AgentEvent::SteeringChanged => self.queue_changed(),
-            AgentEvent::Steered { id, live } => {
-                let (msg, dir) = {
+            AgentEvent::Steered { id, live, pictures } => {
+                let msg = {
                     let mut g = self.inner.lock().unwrap();
                     let Some(i) = g.live_steers.iter().position(|msg| msg.id == id) else {
                         return;
                     };
                     let msg = g.live_steers.remove(i).unwrap();
                     let _ = g.save_waiting();
-                    (msg, g.session.dir.clone())
+                    msg
                 };
-                let pictures: Vec<_> = msg
-                    .pending_raw_images
-                    .iter()
-                    .filter_map(|bytes| store_session_image(&dir, bytes).ok())
-                    .collect();
                 self.emit(json!({
                     "type": "user", "text": msg.text, "images": msg.image_data_urls.len(),
                     "pictures": pictures, "queued": true, "queue_id": id, "live": live, "sent_at": msg.sent_at,
@@ -1101,8 +1074,13 @@ impl SessionController {
         }
     }
 
-    pub async fn run_local_shell(&self, command: &str, share: bool) -> Value {
+    pub async fn run_local_shell(&self, command: &str, share: bool) -> anyhow::Result<Value> {
         let _active = self.workers.active.token();
+        let _guard = {
+            let mut g = self.inner.lock().unwrap();
+            anyhow::ensure!(!g.busy, "Session is currently running");
+            g.session.lock_current()?
+        };
         self.invalidate_suggestion();
         self.emit(json!({
             "type": "shell_start",
@@ -1192,7 +1170,7 @@ impl SessionController {
             "shared": share,
         });
         self.emit(ev.clone());
-        ev
+        Ok(ev)
     }
 
     pub fn request_or_cancel_suggestion(self: &Arc<Self>, turn: &str, cancel: bool) -> Value {
@@ -1614,28 +1592,9 @@ pub(crate) fn image_budget(setting: Option<&Value>) -> usize {
         .map_or(MAX_IMAGE_BYTES, |n| n.min(MAX_IMAGE_BYTES as u64) as usize)
 }
 
-pub fn detect_image_ext_and_mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some((".png", "image/png"))
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some((".jpg", "image/jpeg"))
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some((".gif", "image/gif"))
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some((".webp", "image/webp"))
-    } else {
-        None
-    }
-}
-
-pub fn is_valid_picture_filename(name: &str) -> bool {
-    let Some((stem, ext)) = name.split_once('.') else {
-        return false;
-    };
-    (4..=10).contains(&stem.len())
-        && stem.chars().all(|c| c.is_ascii_digit())
-        && matches!(ext, "png" | "jpg" | "gif" | "webp")
-}
+pub use freehand_core::attachments::{
+    detect_image_ext_and_mime, is_valid_picture_filename, store_session_image,
+};
 
 pub fn picture_mime_from_filename(name: &str) -> Option<&'static str> {
     if !is_valid_picture_filename(name) {
@@ -1671,69 +1630,6 @@ pub fn decode_base64_image_payload(raw: &str) -> anyhow::Result<(Vec<u8>, String
         base64::engine::general_purpose::STANDARD.encode(&bytes)
     );
     Ok((bytes, data_url))
-}
-
-pub fn store_session_image(base_folder: &Path, bytes: &[u8]) -> anyhow::Result<String> {
-    let images_dir = base_folder.join("images");
-    let (ext, _) = detect_image_ext_and_mime(bytes)
-        .ok_or_else(|| anyhow::anyhow!("Unsupported image format"))?;
-    fs::create_dir_all(&images_dir)?;
-    if !fs::symlink_metadata(&images_dir)?.is_dir() {
-        anyhow::bail!("Invalid image storage directory");
-    }
-
-    let mut max_num = 0u32;
-    if let Ok(rd) = fs::read_dir(&images_dir) {
-        for entry in rd.flatten() {
-            if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                if stem.chars().all(|c| c.is_ascii_digit()) {
-                    if let Ok(n) = stem.parse::<u32>() {
-                        max_num = max_num.max(n);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut number = max_num
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("Too many images"))?;
-    loop {
-        let fname = format!("{number:04}{ext}");
-        let fpath = images_dir.join(&fname);
-        match OpenOptions::new().write(true).create_new(true).open(&fpath) {
-            Ok(mut f) => {
-                f.write_all(bytes)?;
-                return Ok(fname);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                number = number
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("Too many images"))?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-pub fn list_stored_image_names(session_dir: &Path) -> Vec<String> {
-    let images_dir = session_dir.join("images");
-    let Ok(rd) = fs::read_dir(&images_dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = rd
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            if is_valid_picture_filename(&n) {
-                Some(n)
-            } else {
-                None
-            }
-        })
-        .collect();
-    names.sort();
-    names
 }
 
 // =========================================================================
@@ -1856,11 +1752,7 @@ fn parse_journal(
     lazy: bool,
     mut search: Option<&mut crate::history_search::Search>,
 ) -> Vec<Value> {
-    let stored_imgs = if search.is_some() {
-        Vec::new()
-    } else {
-        list_stored_image_names(session_dir)
-    };
+    let mut stored_imgs = freehand_core::attachments::Index::new(session_dir);
     let skip_outputs = search.as_ref().is_some_and(|s| !s.outputs());
     let mut img_cursor = start.map_or(0, |t| t.image_idx);
     let mut events: Vec<Value> = Vec::new();
@@ -1941,13 +1833,16 @@ fn parse_journal(
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
                 let img_cnt = v.get("images").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                let mut pics = Vec::new();
-                for _ in 0..img_cnt.min(stored_imgs.len()) {
-                    if let Some(name) = stored_imgs.get(img_cursor) {
-                        pics.push(name.clone());
-                    }
-                    img_cursor += 1;
-                }
+                let pics: Vec<_> = if search.is_some() || img_cnt == 0 {
+                    Vec::new()
+                } else {
+                    stored_imgs
+                        .for_event(&v, img_cursor)
+                        .into_iter()
+                        .map(|pic| pic.name)
+                        .collect()
+                };
+                img_cursor = img_cursor.saturating_add(img_cnt);
 
                 let raw_text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
                 if context_only {
@@ -2547,6 +2442,10 @@ impl ControllerHub {
     }
 
     pub fn any_busy(&self) -> bool {
+        // A local shell owns a worker token but is not a running model turn.
+        if !self.workers.active.is_empty() {
+            return true;
+        }
         let map = self.controllers.lock().unwrap();
         map.values().any(|c| c.inner.lock().unwrap().busy)
     }
@@ -2690,7 +2589,9 @@ mod tests {
         let recovered = SessionController::try_new(handle.clone())?;
         assert_eq!(recovered.state_json()["queued"], json!(["same"]));
         assert!(recovered.resume_queue(&ids, &Value::Null).is_err());
-        assert!(recovered.withdraw(ids[1].as_str(), &Value::Null).is_some());
+        assert!(recovered
+            .withdraw(ids[1].as_str(), &Value::Null, false)
+            .is_some());
         assert_eq!(
             SessionController::try_new(handle)?.state_json()["queued"],
             json!([])
@@ -2729,7 +2630,7 @@ mod tests {
                 ["reasoning_effort"],
             "low"
         );
-        assert!(ctrl.withdraw(Some(id), &json!("same")).is_some());
+        assert!(ctrl.withdraw(Some(id), &json!("same"), false).is_some());
         assert!(ctrl.set_queue_effort(id, "medium").is_err());
         Ok(())
     }
@@ -2805,7 +2706,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unread_steering_is_requeued_in_order_and_returned_on_interruption() {
+    async fn unread_steering_is_paused_in_order_until_withdrawn() {
         let _guard = crate::tests::env_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("FREEHAND_HOME", dir.path().join("home"));
@@ -2830,12 +2731,14 @@ mod tests {
         ctrl.send_or_queue("late2".into(), "steer".into(), vec![]);
         let expected = json!(["first", "second", "late1", "late2", "third"]);
         assert_eq!(ctrl.state_json()["queued"], expected);
-        let mut events = ctrl.broadcast_tx.subscribe();
-        ctrl.return_waiting();
-        let returned = events.try_recv().unwrap().payload;
-        assert_eq!(returned["type"], "returned");
-        assert_eq!(returned["texts"], expected);
-        assert_eq!(ctrl.state_json()["queued"], json!([]));
+        ctrl.pause_waiting();
+        assert_eq!(ctrl.state_json()["queued"], expected);
+        assert_eq!(ctrl.state_json()["queued_messages"][0]["recovered"], true);
+        let session = ctrl.inner.lock().unwrap().session.clone();
+        assert_eq!(
+            SessionController::try_new(session).unwrap().state_json()["queued"],
+            expected
+        );
     }
 }
 

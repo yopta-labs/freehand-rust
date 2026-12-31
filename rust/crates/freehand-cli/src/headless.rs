@@ -60,7 +60,18 @@ pub async fn run_headless(
     task_text: String,
     json_mode: bool,
     resumed: bool,
+    overrides: Option<crate::ResumeOptions>,
 ) -> Result<i32> {
+    let mut agent = match Agent::prepare_turn(session) {
+        Ok(agent) => agent,
+        Err(error) => return Ok(report_error(error, json_mode)),
+    };
+    if let Some(opts) = overrides {
+        if let Err(error) = agent.resume_settings(opts.model.as_deref(), opts.effort.as_deref()) {
+            return Ok(report_error(error, json_mode));
+        }
+    }
+    let session = &agent.session;
     let sid = session.id.clone();
     let model = session.config.model.clone();
     let provider = session.config.provider.clone();
@@ -94,10 +105,6 @@ pub async fn run_headless(
         );
     }
 
-    let mut agent = match Agent::new(session) {
-        Ok(agent) => agent,
-        Err(error) => return Ok(report_error(error, json_mode)),
-    };
     let cancel = CancellationToken::new();
     let cancel_ctrlc = cancel.clone();
     let interrupt = tokio::spawn(async move {

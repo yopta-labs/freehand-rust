@@ -238,6 +238,7 @@ async fn enabling_threshold_after_restart_uses_only_the_measured_prefix() -> Res
         next.session.config.compaction = Some(json!({
             "enabled":true, "threshold_tokens":80000, "keep_recent_tokens":1
         }));
+        next.session.save_config()?;
         if edit {
             next.transcript.items[1]["content"] = json!("other");
             next.transcript.save(true)?;

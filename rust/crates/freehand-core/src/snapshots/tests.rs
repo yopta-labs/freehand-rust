@@ -321,8 +321,15 @@ async fn bounded_idle_history_keeps_live_fork_and_expired_indices_cannot_reappea
     let repo = s.shadow_git.as_ref().unwrap();
     maintenance::maintain(repo, false, now_f64() + 2. * DAY)?;
     assert!(pinned(&s, &first.commit));
+    // Maintenance keeps old shared objects alive, but cannot confer authority to undo the parent.
+    assert!(other.undo(false).is_err());
+    assert!(other.rewind_code_to(&first.commit, true).is_err());
+    assert_eq!(fs::read_to_string(&file)?, "new");
+    other.checkpoint("edit in fork")?;
+    fs::write(&file, "fork edit")?;
+    other.finish_checkpoint()?;
     other.undo(false)?;
-    assert_eq!(fs::read_to_string(&file)?, "base");
+    assert_eq!(fs::read_to_string(&file)?, "new");
     let second = s.checkpoint("second")?.unwrap();
     assert_eq!(s.load_entries().len(), 1);
     let mut entries = vec![old[0].clone(); 102];
@@ -410,6 +417,12 @@ async fn forced_undo_backup_survives_maintenance_without_any_session_checkpoints
     fs::write(&file, "manual")?;
     s.undo(true)?;
     assert!(s.load_entries().is_empty());
+    let other = session(&s.workdir, "fork")?;
+    fs::create_dir_all(other.session_dir.join(".state"))?;
+    fs::copy(s.overwritten_backup_path(), other.overwritten_backup_path())?;
+    assert!(other.put_back().is_err());
+    assert_eq!(fs::read_to_string(&file)?, "base");
+    fs::remove_file(other.overwritten_backup_path())?;
     let backup: OverwrittenBackup = read_optional_json(&s.overwritten_backup_path())?.unwrap();
     maintenance::maintain(repo, false, now_f64() + 32. * DAY)?;
     assert!(pinned(&s, &backup.before_commit));

@@ -418,18 +418,15 @@ impl StdioTransport {
         Ok(())
     }
 
-    async fn receive(&mut self, timeout_s: u64) -> Result<Value> {
-        let dur = Duration::from_secs(timeout_s.max(1));
+    async fn receive(&mut self) -> Result<Value> {
         loop {
-            let line_res = tokio::time::timeout(dur, self.stdout_lines.next_line()).await;
-            match line_res {
-                Err(_) => {
-                    bail!("no answer from MCP server in {timeout_s}s");
-                }
-                Ok(Err(e)) => {
-                    bail!("error reading MCP server output: {e}");
-                }
-                Ok(Ok(None)) => {
+            match self
+                .stdout_lines
+                .next_line()
+                .await
+                .context("error reading MCP server output")?
+            {
+                None => {
                     let status =
                         tokio::time::timeout(Duration::from_millis(200), self.child.wait())
                             .await
@@ -441,7 +438,7 @@ impl StdioTransport {
                         None => bail!("MCP server closed stdout before replying"),
                     }
                 }
-                Ok(Ok(Some(raw))) => {
+                Some(raw) => {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -775,7 +772,7 @@ impl McpClient {
 
     async fn recv_raw(&mut self) -> Result<Value> {
         match self.transport {
-            McpTransport::Stdio(ref mut s) => s.receive(self.timeout_s).await,
+            McpTransport::Stdio(ref mut s) => s.receive().await,
             McpTransport::Http(ref mut h) => h.receive(),
         }
     }
@@ -783,6 +780,22 @@ impl McpClient {
     /// Sends a JSON-RPC 2.0 request and waits for its matching response, answering server `ping`s
     /// and rejecting unsupported server-to-client calls (`-32601`).
     pub async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        // A notification, ping or unrelated response must not buy another full timeout.
+        let seconds = self.timeout_s.max(1);
+        match tokio::time::timeout(Duration::from_secs(seconds), self.exchange(method, params))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                if let McpTransport::Stdio(child) = &mut self.transport {
+                    let _ = child.child.start_kill();
+                }
+                bail!("no answer from MCP server in {seconds}s")
+            }
+        }
+    }
+
+    async fn exchange(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
         self.next_id += 1;
         let wanted = self.next_id;
         let mut req_obj = json!({

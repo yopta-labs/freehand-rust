@@ -861,7 +861,7 @@ function paceFrame(now) {
 // result, never retain a delta sequence, a state snapshot or a discarded attempt. More complex edits
 // (including interleaved user messages) stay mounted until we have the authoritative journal on reload.
 const JOURNAL_ONLY = new Set(["retry", "transport_fallback", "context_edit", "compaction_start", "compaction",
-  "interrupt", "finish", "returned", "shared", "shell", "snapshot_warning", "image_warning", "turn_resume"]);
+  "interrupt", "finish", "shared", "shell", "snapshot_warning", "image_warning", "turn_resume"]);
 
 function rememberBlock(block) {
   view.recording?.events.push({ ...block, at: view.clock / 1000 });
@@ -1928,7 +1928,7 @@ function showEvent(ev) {
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
-      if (ev.type === "idle") { loadOverview().catch(() => {}); refreshChanged(); }
+      if (ev.type === "idle") { restoreStopped(ev.state); loadOverview().catch(() => {}); refreshChanged(); }
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
@@ -1972,21 +1972,6 @@ function showEvent(ev) {
       }
       toBottom();
       break;
-    case "returned": {
-      if (view.replaying) break;
-      restoreUserMessage(ev.texts.join("\n\n"));
-      view.images.push(...(ev.images || []).map((image) => ({
-        ...image, url: image.url || `data:image/png;base64,${image.data}`,
-      })));
-      drawThumbs();
-      for (const text of ev.texts) {
-        const i = view.waiting.findIndex((n) => n.dataset.text === text);
-        if (i !== -1) view.waiting.splice(i, 1)[0].remove();
-      }
-      syncOutbox();
-      notice("Queued messages were not sent; they are back in the input.");
-      break;
-    }
     case "questions":
       if (!view.replaying && view.state) {
         setState({ ...view.state, questions: ev.questions, questions_seq: ev.seq });
@@ -5195,6 +5180,7 @@ function waitingNode(entry) {
   const back = el("button", "link", "take back");
   back.type = "button";
   back.title = "Back into the input, before the model reads it";
+  let returned = false;
   back.addEventListener("click", guard(async () => {
     back.disabled = true;
     try {
@@ -5213,22 +5199,37 @@ function waitingNode(entry) {
         });
         return { name: image.name, data: url.split(",")[1], url, size: blob.size };
       }));
-      const result = await api(`/api/sessions/${sid}/unqueue`, { text: entry.text, queue_id: entry.id });
+      const restore = () => {
+        if (returned) return;
+        if (view.session === sid) {
+          restoreUserMessage(entry.text);
+          view.images.push(...images);
+          drawThumbs();
+          keepDraft();
+          input.focus();
+        } else {
+          // Navigation during the read must return input to its own conversation.
+          drafts[sid] = message.text + (drafts[sid] ? "\n\n" + drafts[sid] : "");
+          draftFiles[sid] = [...(draftFiles[sid] || []), ...message.files];
+          draftImages[sid] = [...(draftImages[sid] || []), ...images];
+          draftsTouched.add(sid);
+        }
+        returned = true;
+        saveDrafts();
+      };
+      if (entry.recovered) {
+        // Unlike a running task, a paused message cannot be consumed while we persist its draft.
+        if (!node.isConnected) return;
+        restore();
+        if (!await window.freehandStorage.flush()) throw new Error(window.freehandStorage.error);
+      }
+      const result = await api(`/api/sessions/${sid}/unqueue`, {
+        text: entry.text, queue_id: entry.id, recovered: entry.recovered,
+      });
       if (view.session === sid) {
         if (result.state) setState(result.state); else removeWaiting({ text: entry.text, queue_id: entry.id });
-        restoreUserMessage(entry.text);
-        view.images.push(...images);
-        drawThumbs();
-        keepDraft();
-        input.focus();
-      } else {
-        // A navigation during the request must return input to its own conversation, not discard it.
-        drafts[sid] = message.text + (drafts[sid] ? "\n\n" + drafts[sid] : "");
-        draftFiles[sid] = [...(draftFiles[sid] || []), ...message.files];
-        draftImages[sid] = [...(draftImages[sid] || []), ...images];
-        draftsTouched.add(sid);
-        saveDrafts();
       }
+      restore();
     } finally { back.disabled = false; }
   }));
   node.markNext = (next) => {
@@ -5399,7 +5400,7 @@ async function send(mode = "steer") {
     body.models_scope = sentState?.busy && mode === "steer" ? sentState.models_scope : modelsScope();
     // Persist the hand-off from the editable draft before the service can acknowledge this message.
     saveDrafts();
-    await window.freehandStorage.flush();
+    if (!await window.freehandStorage.flush()) throw new Error(window.freehandStorage.error);
     if (sentLoad !== sessionLoad || view.session !== sentSession) return;
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
@@ -6953,23 +6954,8 @@ async function openSettings(tab = null, adding = null) {
           let shown = control, detail = words.detail;
           if (!supported) {
             detail = words.restart;
-            if (window.freehandDesktop?.restartService) {
-              shown = el("button", "btn", "Restart service…");
-              shown.type = "button";
-              shown.addEventListener("click", async () => {
-                if (!await confirmDialog("Restart local service?", "Running agent tasks block restart. Local terminals "
-                  + "will be closed. Conversations and saved drafts are kept.", "Restart")) return;
-                shown.disabled = true;
-                try {
-                  keepDraft(); saveDrafts(); await window.freehandStorage.flush();
-                  await window.freehandDesktop.restartService();
-                } catch (err) { toast(err.message); }
-                finally { shown.disabled = false; }
-              });
-            } else {
-              shown = el("span", "hand", "Restart required");
-              detail += " Stop and restart freehand web, then reopen its address.";
-            }
+            shown = el("span", "hand", "Restart required");
+            if (!window.freehandDesktop) detail += " Stop and restart freehand web, then reopen its address.";
           }
           const row = card(words.title, detail, shown);
           row.classList.add(`${cls}-setting`);
@@ -7746,11 +7732,34 @@ document.addEventListener("drop", (event) => {
   attach([...event.dataTransfer.files], event.shiftKey);    // with Shift, in the desktop app: their paths
   input.focus();
 });
+// Only the window requesting Stop can return its waiting text to the editor. Without an
+// acknowledgement (navigation, failed save or disconnect) it remains in the paused queue.
+let stoppedQueue;
+function restoreStopped(state) {
+  const stopped = stoppedQueue;
+  stoppedQueue = null;
+  if (!stopped || stopped.load !== sessionLoad || view.replaying) return;
+  const entries = (state?.queued_messages || []).filter(m => m.recovered && stopped.ids.has(m.id));
+  if (!entries.length || entries.some(m => m.images?.length || splitMessageFiles(m.text).files.length)) return;
+  const sid = view.session;
+  putInInput(entries.map(m => m.text).join("\n\n"));
+  keepDraft();
+  saveDrafts();
+  if (recall("freehand.drafts", {})[sid] !== input.value) return;
+  guard(async () => {
+    if (!await window.freehandStorage?.flush()) return;
+    for (const entry of entries) {
+      await api(`/api/sessions/${sid}/unqueue`, { queue_id: entry.id, recovered: true });
+    }
+  })();
+}
 const stop = () => {
   if (!view.state || !view.state.busy || view.state.stopping) return;
   const load = sessionLoad;
+  stoppedQueue = { load, ids: new Set(view.waiting.map(n => n.dataset.id)) };
   setStopping(true);
   api(at("interrupt"), {}).catch((err) => {
+    if (stoppedQueue?.load === load) stoppedQueue = null;
     if (load !== sessionLoad) return;
     setStopping(false);
     notice(err.message);

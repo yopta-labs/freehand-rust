@@ -1115,7 +1115,16 @@ export default {
   "Resize sessions sidebar": "Изменить размер боковой панели сессий",
   "Resource": "Ресурс",
   "Restart required": "Требуется перезапуск",
-  "Restart service…": "Перезапустить сервис…",
+  "Reconnect": "Переподключиться",
+  "Reconnect to the service": "Переподключение к сервису",
+  "Reload the interface without restarting the service or stopping running tasks.":
+    "Перезагрузить интерфейс без перезапуска сервиса и остановки выполняемых задач.",
+  "Drafts have not been saved.": "Черновики не сохранены.",
+  "Desktop recovery backup could not be saved. Check disk space.":
+    "Не удалось сохранить резервную копию. Проверьте свободное место на диске.",
+  "Drafts saved locally without a desktop recovery copy.": "Черновики сохранены локально, но без резервной копии.",
+  "Saved to the local service, but the desktop recovery copy could not be cleared.":
+    "Данные сохранены в локальном сервисе, но удалить резервную копию не удалось.",
   "Restart the local service to change proactive question settings.":
     "Перезапустите локальную службу, чтобы изменить настройки вопросов по инициативе модели.",
   ["Restart the local service to change proactive question settings. Stop and restart freehand web, "

@@ -1,16 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod recovery;
 #[cfg(voice_input)]
 mod voice;
 
 use base64::Engine;
 use freehand_core::config::{freehand_home, write_atomic_0600};
-use freehand_web::routes::{AppState, MAX_IMAGE_INPUT_BYTES};
+use freehand_web::routes::MAX_IMAGE_INPUT_BYTES;
 use freehand_web::sqlite_state::WorkbenchStateStore;
 use freehand_web::workbench::DesktopBridge;
 use freehand_web::{start_web_server, WebServerOptions};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -124,7 +127,6 @@ impl NoticeDelivery {
 #[derive(Clone)]
 struct DesktopAppContext {
     bridge: Arc<TauriDesktopBridge>,
-    srv_state: Arc<AppState>,
     boot_url: url::Url,
 }
 
@@ -133,7 +135,7 @@ struct TauriDesktopBridge {
     state_path: PathBuf,
     recovery_path: PathBuf,
     persisted: Mutex<DesktopPersistedState>,
-    recovery: Mutex<Map<String, Value>>,
+    recovery: Mutex<recovery::Recovery>,
     cmd_tx: broadcast::Sender<Value>,
     cmd_seq: AtomicU64,
     bounds_save_gen: AtomicU64,
@@ -151,10 +153,7 @@ impl TauriDesktopBridge {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let recovery: Map<String, Value> = fs::read_to_string(&recovery_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let recovery = recovery::Recovery::load(&recovery_path);
 
         let (cmd_tx, _) = broadcast::channel(64);
         Arc::new(Self {
@@ -335,68 +334,11 @@ impl TauriDesktopBridge {
         });
     }
 
-    fn save_recovery_changes(&self, changes: &Map<String, Value>) -> Result<(), String> {
-        let mut current = self.recovery.lock().unwrap();
-        let mut rec = current.clone();
-        for (key, value) in changes {
-            if !is_allowed_recovery_key(key) || key.len() > 200 {
-                return Err("Invalid UI preference key".to_string());
-            }
-            if let Some(incoming_obj) = value.as_object() {
-                let mut merged = rec
-                    .get(key)
-                    .and_then(|existing| existing.as_object())
-                    .cloned()
-                    .unwrap_or_default();
-                for (sub_k, sub_v) in incoming_obj {
-                    merged.insert(sub_k.clone(), sub_v.clone());
-                }
-                rec.insert(key.clone(), Value::Object(merged));
-            } else {
-                rec.insert(key.clone(), value.clone());
-            }
-        }
-        let bytes = serde_json::to_vec(&rec).map_err(|e| e.to_string())?;
-        if bytes.len() > 96_000_000 {
-            return Err("Draft recovery storage exceeds 96 MB".to_string());
-        }
-        write_atomic_0600(&self.recovery_path, &bytes).map_err(|e| e.to_string())?;
-        *current = rec;
-        Ok(())
-    }
-
-    fn ack_recovery_changes(&self, changes: &Map<String, Value>) {
-        let mut rec = self.recovery.lock().unwrap();
-        for (key, value) in changes {
-            if let Some(ack_obj) = value.as_object() {
-                let mut empty_after = false;
-                if let Some(Value::Object(ref mut existing_obj)) = rec.get_mut(key) {
-                    for (part, entry) in ack_obj {
-                        if existing_obj.get(part) == Some(entry) {
-                            existing_obj.remove(part);
-                        }
-                    }
-                    empty_after = existing_obj.is_empty();
-                }
-                if empty_after {
-                    rec.remove(key);
-                }
-            } else if rec.get(key) == Some(value) {
-                rec.remove(key);
-            }
-        }
-        if rec.is_empty() {
-            let _ = fs::remove_file(&self.recovery_path);
-        } else if let Ok(bytes) = serde_json::to_vec(&*rec) {
-            let _ = write_atomic_0600(&self.recovery_path, &bytes);
-        }
-    }
-
-    fn replay_recovery_into(&self, store: &WorkbenchStateStore) {
-        let snapshot = self.recovery.lock().unwrap().clone();
-        if !snapshot.is_empty() && store.try_apply_changes(&snapshot, None, None).is_ok() {
-            self.ack_recovery_changes(&snapshot);
-        }
+    fn replay_recovery_into(&self, store: &WorkbenchStateStore) -> Result<(), String> {
+        self.recovery
+            .lock()
+            .unwrap()
+            .replay(&self.recovery_path, store)
     }
 }
 
@@ -518,16 +460,11 @@ impl DesktopBridge for TauriDesktopBridge {
         self.show_floating_notice(note);
     }
 
-    fn save_ui_recovery(&self, payload: &Value) {
-        if let Some(changes) = payload.get("changes").and_then(|c| c.as_object()) {
-            let _ = self.save_recovery_changes(changes);
-        }
-    }
-
-    fn ack_ui_recovery(&self, payload: &Value) {
-        if let Some(changes) = payload.get("changes").and_then(|c| c.as_object()) {
-            self.ack_recovery_changes(changes);
-        }
+    fn update_ui_recovery(&self, payload: &Value, ack: bool) -> Result<(), String> {
+        self.recovery
+            .lock()
+            .unwrap()
+            .update(&self.recovery_path, payload, ack)
     }
 
     fn subscribe_commands(&self) -> broadcast::Receiver<Value> {
@@ -973,38 +910,6 @@ async fn desktop_notify(
 }
 
 #[tauri::command]
-async fn desktop_restart_service(
-    hash: Option<String>,
-    app: AppHandle,
-    ctx: State<'_, DesktopAppContext>,
-) -> Result<Value, String> {
-    ctx.bridge
-        .replay_recovery_into(&ctx.srv_state.workbench_state);
-
-    let mut reload_url = ctx.boot_url.clone();
-    let fragment = hash
-        .map(|h| h.trim_start_matches('#').to_string())
-        .filter(|h| !h.is_empty());
-
-    let app_clone = app.clone();
-    app.run_on_main_thread(move || {
-        if let Some(win) = app_clone.get_webview_window("main") {
-            let final_frag = fragment.or_else(|| {
-                win.url()
-                    .ok()
-                    .and_then(|u| u.fragment().map(|f| f.to_string()))
-                    .filter(|f| !f.is_empty())
-            });
-            reload_url.set_fragment(final_frag.as_deref());
-            let _ = win.navigate(reload_url);
-        }
-    })
-    .map_err(|e| e.to_string())?;
-
-    Ok(json!({ "ok": true }))
-}
-
-#[tauri::command]
 async fn notice_ready(ctx: State<'_, DesktopAppContext>) -> Result<Vec<NoticeCardPayload>, String> {
     Ok(ctx.bridge.notices.lock().unwrap().ready())
 }
@@ -1260,18 +1165,24 @@ fn build_preload_init_script(auth_token: &str) -> String {
     return Object.assign({{ "Content-Type": "application/json" }}, base);
   }}
 
-  async function postDesktop(action, body) {{
+  async function postDesktop(action, body, required = false) {{
+    const abort = required ? new AbortController() : null;
+    const timer = abort && setTimeout(() => abort.abort(), 15000);
     try {{
       const r = await fetch("/api/desktop/" + action, {{
+        signal: abort?.signal,
         method: "POST",
         headers: headers(),
         body: JSON.stringify(body || {{}})
       }});
-      if (!r.ok) return {{}};
-      return await r.json();
-    }} catch (_) {{
+      if (!r.ok) throw new Error("Desktop request failed: " + r.status);
+      const result = await r.json();
+      if (required && !result.ok) throw new Error("Desktop did not confirm the write");
+      return result;
+    }} catch (error) {{
+      if (required) throw error;
       return {{}};
-    }}
+    }} finally {{ if (timer) clearTimeout(timer); }}
   }}
 
   function invokeDesktop(cmd, args) {{
@@ -1500,23 +1411,24 @@ fn build_preload_init_script(auth_token: &str) -> String {
     setShortcuts: async (keys) => {{
       await invokeDesktop("desktop_set_shortcuts", {{ keys: keys || {{}} }});
     }},
-    restartService: async () => {{
-      const hash = location.hash || "";
-      try {{ if (typeof keepDraft === "function") keepDraft(); }} catch (_) {{}}
-      try {{ if (typeof saveDrafts === "function") saveDrafts(); }} catch (_) {{}}
+    reconnect: async () => {{
+      if (typeof keepDraft === "function") keepDraft();
+      if (typeof saveDrafts === "function") saveDrafts();
       try {{ document.body.inert = true; }} catch (_) {{}}
       try {{ if (typeof notice === "function") notice("Reconnecting to the local service…"); }} catch (_) {{}}
-      try {{ await window.freehandStorage?.flush?.(); }} catch (_) {{}}
       try {{
-        return await invokeDesktop("desktop_restart_service", {{ hash }});
+        if (window.freehandStorage && !await window.freehandStorage.flush()) {{
+          throw new Error(window.freehandStorage.error || "Drafts have not been saved.");
+        }}
+        window.location.reload();
       }} finally {{
         try {{ document.body.inert = false; }} catch (_) {{}}
       }}
     }},
     releasesUrl: "{repository}/releases/latest",
     checkUpdates: () => postDesktop("check-updates"),
-    saveUIState: async (changes) => {{ await postDesktop("save-ui-state", {{ changes }}); }},
-    ackUIState: async (changes) => {{ await postDesktop("ack-ui-state", {{ changes }}); }},
+    saveUIState: (changes, version) => postDesktop("save-ui-state", {{ changes, ...version }}, true),
+    ackUIState: (changes, version) => postDesktop("ack-ui-state", {{ changes, ...version }}, true),
     attention: () => {{
       attentionPending = true;
       queueMicrotask(() => {{
@@ -1737,7 +1649,9 @@ fn setup_native_menu(app: &AppHandle, bridge: Arc<TauriDesktopBridge>) -> tauri:
         "wb_health" | "help_health" => bridge.emit_menu_command("workbench", json!("health")),
         "reload_page" => {
             if let Some(win) = app_handle.get_webview_window("main") {
-                let _ = win.eval("location.reload()");
+                let _ = win.eval(
+                    "window.freehandDesktop.reconnect().catch(e => window.alert(e.message || String(e)))",
+                );
             }
         }
         "open_folder" => {
@@ -1806,7 +1720,12 @@ fn main() {
     .expect("failed to start embedded Freehand Axum server");
 
     // Replay any unsynced write-ahead drafts from ~/.freehand/draft-recovery.json on launch
-    bridge.replay_recovery_into(&server.state.workbench_state);
+    if bridge
+        .replay_recovery_into(&server.state.workbench_state)
+        .is_err()
+    {
+        eprintln!("Desktop draft recovery failed; the recovery file was kept.");
+    }
 
     let port = server.port;
     let boot_url: url::Url = server.url.parse().expect("valid loopback URL");
@@ -1815,7 +1734,6 @@ fn main() {
 
     let app_ctx = DesktopAppContext {
         bridge: Arc::clone(&bridge),
-        srv_state: Arc::clone(&srv_state),
         boot_url: boot_url.clone(),
     };
 
@@ -1833,7 +1751,6 @@ fn main() {
             desktop_set_shortcuts,
             desktop_edit_menu,
             desktop_notify,
-            desktop_restart_service,
             notice_ready,
             notice_resize,
             notice_open,
@@ -2171,7 +2088,7 @@ startxref\n271\n%%EOF\n";
             state_path,
             recovery_path: recovery_path.clone(),
             persisted: Mutex::new(DesktopPersistedState::default()),
-            recovery: Mutex::new(Map::new()),
+            recovery: Mutex::default(),
             cmd_tx,
             cmd_seq: AtomicU64::new(0),
             bounds_save_gen: AtomicU64::new(0),
@@ -2180,17 +2097,32 @@ startxref\n271\n%%EOF\n";
         };
 
         // Nested dictionary deltas merge rather than clobber
-        bridge.save_ui_recovery(&json!({
-            "changes": { "freehand.drafts": { "s1": "draft one" } }
-        }));
-        bridge.save_ui_recovery(&json!({
-            "changes": { "freehand.drafts": { "s2": "draft two" }, "noside": "true" }
-        }));
+        bridge
+            .update_ui_recovery(
+                &json!({
+                    "changes": { "freehand.drafts": { "s1": "draft one" } }
+                }),
+                false,
+            )
+            .unwrap();
+        bridge
+            .update_ui_recovery(
+                &json!({
+                    "changes": { "freehand.drafts": { "s2": "draft two" }, "noside": "true" }
+                }),
+                false,
+            )
+            .unwrap();
 
         // Partial ack removes s1 while keeping s2
-        bridge.ack_ui_recovery(&json!({
-            "changes": { "freehand.drafts": { "s1": "draft one" } }
-        }));
+        bridge
+            .update_ui_recovery(
+                &json!({
+                    "changes": { "freehand.drafts": { "s1": "draft one" } }
+                }),
+                true,
+            )
+            .unwrap();
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(&recovery_path).unwrap()).unwrap();
         assert!(saved["freehand.drafts"].get("s1").is_none());
@@ -2199,7 +2131,7 @@ startxref\n271\n%%EOF\n";
         let before = bridge.recovery.lock().unwrap().clone();
         let invalid = json!({"freehand.a": "not saved", "invalid": 5});
         assert!(bridge
-            .save_recovery_changes(invalid.as_object().unwrap())
+            .update_ui_recovery(&json!({"changes":invalid}), false)
             .is_err());
         assert_eq!(*bridge.recovery.lock().unwrap(), before);
         let store = WorkbenchStateStore::open_at(tmp.path().join("test.sqlite3")).unwrap();
@@ -2207,21 +2139,22 @@ startxref\n271\n%%EOF\n";
         for n in 0..101 {
             too_many.insert(format!("freehand.key{n}"), json!("value"));
         }
-        bridge.save_recovery_changes(&too_many).unwrap();
+        bridge
+            .update_ui_recovery(&json!({"changes": too_many}), false)
+            .unwrap();
         assert!(store.try_apply_changes(&too_many, None, None).is_err());
-        bridge.replay_recovery_into(&store);
+        assert!(bridge.replay_recovery_into(&store).is_err());
         assert!(recovery_path.is_file());
-        assert!(bridge
-            .recovery
-            .lock()
-            .unwrap()
-            .contains_key("freehand.drafts"));
-        bridge.ack_recovery_changes(&too_many);
-        bridge.replay_recovery_into(&store);
+        bridge
+            .update_ui_recovery(&json!({"changes":too_many}), true)
+            .unwrap();
+        bridge.replay_recovery_into(&store).unwrap();
         assert!(!recovery_path.exists());
         assert!(store.bootstrap_js().contains("draft two"));
-        bridge.save_ui_recovery(&json!({"changes": {"freehand.drafts": null}}));
-        bridge.replay_recovery_into(&store);
+        bridge
+            .update_ui_recovery(&json!({"changes": {"freehand.drafts": null}}), false)
+            .unwrap();
+        bridge.replay_recovery_into(&store).unwrap();
         assert!(!store.bootstrap_js().contains("draft two"));
     }
 
@@ -2338,6 +2271,17 @@ global.window.__TAURI__ = {{
   assert.deepStrictEqual(await window.freehandDesktop.checkUpdates(), {{ status: "available", latest: "0.0.10" }});
   global.fetch = async () => {{ throw new Error("offline"); }};
   assert.deepStrictEqual(await window.freehandDesktop.checkUpdates(), {{}});
+  await assert.rejects(window.freehandDesktop.saveUIState({{}}));
+  global.fetch = async () => ({{ ok: false, status: 503 }});
+  await assert.rejects(window.freehandDesktop.ackUIState({{}}));
+  let reloaded = 0;
+  global.location = {{ reload: () => reloaded++ }};
+  global.freehandStorage = {{ flush: async () => false }};
+  await assert.rejects(window.freehandDesktop.reconnect());
+  assert.strictEqual(reloaded, 0);
+  global.freehandStorage.flush = async () => true;
+  await window.freehandDesktop.reconnect();
+  assert.strictEqual(reloaded, 1);
   assert.strictEqual(typeof window.freehandDesktop.pathFor, "function");
   assert.strictEqual(typeof window.freehandNotice.onNotice, "function");
 

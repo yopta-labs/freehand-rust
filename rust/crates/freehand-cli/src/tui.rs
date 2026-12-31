@@ -927,6 +927,13 @@ fn open_transcript_in_editor(
         return Ok(());
     };
 
+    let _guard = match app.session.lock_current() {
+        Ok(guard) => guard,
+        Err(err) => {
+            app.entries.push(ChatEntry::Error(err.to_string()));
+            return Ok(());
+        }
+    };
     let mut tm = TranscriptManager::load_or_init(&app.session.dir)?;
     let t_path = TranscriptManager::transcript_path(&app.session.dir);
 
@@ -1024,7 +1031,7 @@ fn start_agent_turn(
     let sess = app.session.clone();
 
     tokio::spawn(async move {
-        let mut agent = match Agent::new(sess.clone()) {
+        let mut agent = match Agent::prepare_turn(sess.clone()) {
             Ok(a) => a,
             Err(e) => {
                 let _ = done_tx.send(WorkerDone::Finished {
@@ -1570,66 +1577,38 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                     return;
                 }
 
+                let result = match app.session.rewind_to(
+                    target_idx,
+                    mode.includes_conversation(),
+                    mode.includes_code(),
+                    st.awaiting_force_confirm,
+                ) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        app.entries
+                            .push(ChatEntry::Error(format!("Rewind failed: {e}")));
+                        return;
+                    }
+                };
                 let mut summary_parts = Vec::new();
-                if mode.includes_code() {
-                    let snaps = SnapshotManager::new(
-                        &PathBuf::from(&app.session.config.workdir),
-                        &app.session.dir,
-                        &app.session.id,
-                    );
-                    let commit_opt = st
-                        .messages
-                        .get(target_idx)
-                        .and_then(|m| m.commit.clone())
-                        .filter(|commit| !commit.trim().is_empty());
-
-                    match commit_opt {
-                        Some(commit) => {
-                            match snaps.rewind_code_to(&commit, st.awaiting_force_confirm) {
-                                Ok(code_out) => {
-                                    summary_parts
-                                        .push(format!("{} file(s) restored", code_out.files.len()));
-                                    app.project_files_loaded_at = None;
-                                }
-                                Err(e) => {
-                                    app.entries
-                                        .push(ChatEntry::Error(format!("Code rewind failed: {e}")));
-                                    return;
-                                }
-                            }
-                        }
-                        None => {
-                            app.entries.push(ChatEntry::Error(
-                                "No file checkpoint for this turn. Select Conversation to rewind only the chat.".into(),
-                            ));
-                            return;
-                        }
-                    }
+                if let Some(code) = result.code {
+                    summary_parts.push(format!("{} file(s) restored", code.files.len()));
+                    app.project_files_loaded_at = None;
                 }
-
                 if mode.includes_conversation() {
-                    match app.session.rewind_conversation(target_idx) {
-                        Ok((rewound_prompt, _cut)) => {
-                            app.entries = hydrate_entries(&app.session);
-                            app.input = rewound_prompt;
-                            app.cursor_chars = app.input.chars().count();
-                            if app.vim_enabled {
-                                app.vim_normal = false;
-                            }
-                            app.refresh_at_popup(false);
-                            summary_parts.push(format!(
-                                "conversation rewound to before turn #{}",
-                                target_idx + 1
-                            ));
-                        }
-                        Err(e) => {
-                            app.entries
-                                .push(ChatEntry::Error(format!("Conversation rewind failed: {e}")));
-                            return;
-                        }
+                    let rewound_prompt = result.text;
+                    app.entries = hydrate_entries(&app.session);
+                    app.input = rewound_prompt;
+                    app.cursor_chars = app.input.chars().count();
+                    if app.vim_enabled {
+                        app.vim_normal = false;
                     }
+                    app.refresh_at_popup(false);
+                    summary_parts.push(format!(
+                        "conversation rewound to before turn #{}",
+                        target_idx + 1
+                    ));
                 }
-
                 app.entries.push(ChatEntry::Notice(format!(
                     "Rewind ({}) complete: {}.",
                     mode.label(),
@@ -1707,7 +1686,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                 }
                 KeyCode::Enter => {
                     if let Some(chosen) = st.sessions.get(st.selected_idx) {
-                        let loaded = SessionHandle::load_dir(&chosen.dir).and_then(|session| {
+                        let loaded = SessionHandle::open_dir(&chosen.dir).and_then(|session| {
                             match &st.startup {
                                 Some(options) => options.apply(session),
                                 None => Ok(session),
@@ -1778,6 +1757,8 @@ async fn run_inline_shell(
     shared: bool,
     cancel: CancellationToken,
 ) -> Result<ChatEntry> {
+    let mut session = session.clone();
+    let _guard = session.lock_current()?;
     let args = BashArgs {
         command,
         description: None,
@@ -1965,11 +1946,14 @@ fn handle_slash_command(
                     app.session.config.reasoning_effort
                 )));
             } else {
-                app.session.config.reasoning_effort = arg.to_string();
-                let _ = app.session.save_config();
-                app.entries.push(ChatEntry::Notice(format!(
-                    "Set reasoning effort to '{arg}'."
-                )));
+                let mut next = app.session.config.clone();
+                next.reasoning_effort = arg.to_string();
+                match app.session.set_connection(next, false) {
+                    Ok(()) => app.entries.push(ChatEntry::Notice(format!(
+                        "Set reasoning effort to '{arg}'."
+                    ))),
+                    Err(err) => app.entries.push(ChatEntry::Error(err.to_string())),
+                }
             }
         }
         "new" | "clear" => {

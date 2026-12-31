@@ -8,8 +8,9 @@
   const saved = window.freehandSavedState || {};
   const values = { ...saved };
   let pending = {}, timer = 0, flight = null, sending = null, lastError = "", seq = 0;
+  let backupError = "", revision = 0, ackPending = 0;
   const client = crypto.randomUUID();
-  const report = () => window.dispatchEvent(new CustomEvent("freehand-storage", { detail: lastError }));
+  const report = () => window.dispatchEvent(new CustomEvent("freehand-storage", { detail: lastError || backupError }));
   const enqueue = (key, value, old) => {
     if (!known(key) || old === value) return;
     if (dictionary.has(key)) {
@@ -23,9 +24,17 @@
         pending[key] = delta;
       } catch { pending[key] = value; }
     } else pending[key] = value;
-    window.freehandDesktop?.saveUIState?.({ [key]: pending[key] }).catch(() => {
-      lastError = "Desktop recovery backup could not be saved. Check disk space."; report();
-    });
+    // Each revision replaces the pending patch for the next SQLite flush, not other clients' deltas.
+    if (window.freehandDesktop?.saveUIState) {
+      const version = { client, seq: seq + 1, revision: ++revision };
+      window.freehandDesktop.saveUIState(pending, version).then(() => {
+        if (version.revision === revision && backupError) { backupError = ""; report(); }
+      }, () => {
+        if (version.revision !== revision) return;
+        backupError = "Desktop recovery backup could not be saved. Check disk space.";
+        report();
+      });
+    }
     clearTimeout(timer);
     timer = setTimeout(() => flush(), 150);
   };
@@ -37,12 +46,26 @@
     }
     return result;
   };
+  async function acknowledge(sent) {
+    try {
+      await window.freehandDesktop?.ackUIState?.({}, { client, seq: sent });
+      if (sent === seq) { ackPending = 0; lastError = ""; }
+    } catch {
+      // Retry the receipt only: re-posting an older draft might overwrite edits from another window.
+      if (sent === seq) {
+        ackPending = sent;
+        lastError = "Saved to the local service, but the desktop recovery copy could not be cleared.";
+      }
+    }
+    if (sent === seq) report();
+    return !lastError;
+  }
   async function flush(leaving = false) {
     clearTimeout(timer);
     if (flight && leaving !== true) { const ok = await flight; return ok ? flush() : false; }
     // Unloading cannot wait for an older request. Its higher revision covers that request too, in case it dies.
     if (flight && leaving === true) pending = merge(sending, pending);
-    if (!Object.keys(pending).length) return !lastError;
+    if (!Object.keys(pending).length) return ackPending ? acknowledge(ackPending) : !lastError;
     const changes = pending;
     sending = changes;
     pending = {};
@@ -58,8 +81,7 @@
           // keepalive has a shared byte quota, not a JavaScript character limit (notably for Chinese drafts).
           keepalive: leaving === true && new Blob([body]).size < 50000 });
         if (!response.ok) throw new Error((await response.json()).error || "Draft storage unavailable");
-        await window.freehandDesktop?.ackUIState?.(changes);
-        if (sent === seq) lastError = "";
+        if (sent === seq) return await acknowledge(sent);
       } catch (error) {
         // A pagehide save supersedes the older one; its late failure must not resurrect stale drafts or warnings.
         if (sent === seq) {
@@ -115,5 +137,6 @@
   document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
   addEventListener("online", () => flush());
   setInterval(() => { if (lastError) flush(); }, 5000);
-  window.freehandStorage = { flush, get error() { return lastError; } };
+  window.freehandStorage = { flush, get error() { return lastError || backupError; },
+    get backupError() { return backupError; } };
 })();

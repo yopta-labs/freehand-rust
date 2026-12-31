@@ -14,6 +14,7 @@ use crate::providers::{
     call_provider_with_options, ProviderError, StreamDelta, TokenUsage, ToolCallRequest,
 };
 use crate::questions;
+use crate::session::checkpoint::Checkpoint;
 use crate::session::{SessionHandle, SessionLocks, TokenTotals};
 use crate::snapshots::{ChangedFileInfo, SnapshotLimit, SnapshotManager};
 use crate::steering::{Steer, Steering};
@@ -35,11 +36,13 @@ pub enum AgentEvent {
     User {
         text: String,
         images: usize,
+        pictures: Vec<String>,
         turn_index: usize,
     },
     SteeringChanged,
     Steered {
         id: String,
+        pictures: Vec<String>,
         live: bool,
     },
     ModelCall {
@@ -139,12 +142,48 @@ pub struct Agent {
     pub sent_at: Option<f64>,
     // A one-turn choice must never leak to config.json, including during handoff or compaction.
     pub turn_effort: Option<String>,
-    // Keep ownership between the server's admission check and the worker starting the retry.
-    retry_lock: Option<SessionLocks>,
+    // Reading the ledger, admitting a message or retry, and consuming its budget share one lock.
+    turn_lock: Option<SessionLocks>,
+    retry: bool,
+    save_settings: bool,
 }
 
 impl Agent {
-    pub fn new(session: SessionHandle) -> Result<Self> {
+    pub fn new(mut session: SessionHandle) -> Result<Self> {
+        let _guard = crate::session::lock_session(&session.dir)?;
+        session.refresh_locked()?;
+        Self::from_locked(session)
+    }
+
+    /// Keep the same admission lock from reading settings and history through the first turn.
+    pub fn prepare_turn(mut session: SessionHandle) -> Result<Self> {
+        let guard = crate::session::lock_session(&session.dir)?;
+        session.refresh_locked()?;
+        let mut agent = Self::from_locked(session)?;
+        agent.turn_lock = Some(guard);
+        Ok(agent)
+    }
+
+    pub fn resume_settings(&mut self, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+        anyhow::ensure!(self.turn_lock.is_some() && !self.retry, "Turn not admitted");
+        let mut next = self.session.config.clone();
+        if let Some(model) = model.filter(|v| *v != next.model) {
+            next.select_model(model)?;
+            if next.provider != self.session.config.provider {
+                self.session
+                    .prepare_handoff(&mut self.transcript, &mut next)?;
+            }
+            self.save_settings = true;
+        }
+        if let Some(level) = effort {
+            next.reasoning_effort = level.into();
+            self.save_settings = true;
+        }
+        self.session.config = next;
+        Ok(())
+    }
+
+    fn from_locked(session: SessionHandle) -> Result<Self> {
         let transcript = TranscriptManager::load_or_init(&session.dir)?;
         let workdir = PathBuf::from(&session.config.workdir);
         let snapshots = SnapshotManager::new(&workdir, &session.dir, &session.id);
@@ -158,7 +197,9 @@ impl Agent {
             queue_id: None,
             sent_at: None,
             turn_effort: None,
-            retry_lock: None,
+            turn_lock: None,
+            retry: false,
+            save_settings: false,
         })
     }
 
@@ -198,12 +239,13 @@ impl Agent {
                     == Some(&Self::retry_marker(&session, &sha, id, effort.as_deref())?),
             "This failed request is no longer current."
         );
-        let mut agent = Self::new(session)?;
+        let mut agent = Self::from_locked(session)?;
         anyhow::ensure!(
             !agent.transcript.items.is_empty() && agent.transcript.transcript_sha == sha,
             "This failed request is no longer current."
         );
-        agent.retry_lock = Some(guard);
+        agent.turn_lock = Some(guard);
+        agent.retry = true;
         agent.turn_effort = effort;
         Ok(agent)
     }
@@ -241,13 +283,25 @@ impl Agent {
         self.steering.as_ref().is_some_and(|s| s.has_pending())
     }
 
-    fn record_update(&self, msg: Steer, live: bool, emit: &impl Fn(AgentEvent)) -> Result<()> {
-        self.session.checkpoint_event(
+    fn record_update(
+        &self,
+        checkpoint: Checkpoint,
+        msg: Steer,
+        live: bool,
+        emit: &impl Fn(AgentEvent),
+    ) -> Result<()> {
+        let attachments = crate::attachments::capture(&self.session.dir, &msg.images)?;
+        checkpoint.commit(
+            &self.session,
             "user",
-            json!({"text": msg.text, "images": msg.images.len(), "queued": true,
+            json!({"text": msg.text, "images": msg.images.len(), "attachments": attachments, "queued": true,
                 "queue_id": msg.id, "sent_at": msg.sent_at}),
         )?;
-        emit(AgentEvent::Steered { id: msg.id, live });
+        emit(AgentEvent::Steered {
+            id: msg.id,
+            live,
+            pictures: attachments.into_iter().map(|p| p.name).collect(),
+        });
         Ok(())
     }
 
@@ -256,19 +310,15 @@ impl Agent {
         let Some(inbox) = &self.steering else {
             return Ok(());
         };
-        let pending = inbox.drain(false);
-        if !pending.is_empty() {
-            for msg in &pending {
-                self.transcript.push_user_message(
-                    &self.session.config.provider,
-                    &msg.text,
-                    &msg.images,
-                );
-            }
+        for msg in inbox.drain(false) {
+            let checkpoint = Checkpoint::begin(&self.session.dir)?;
+            self.transcript.push_user_message(
+                &self.session.config.provider,
+                &msg.text,
+                &msg.images,
+            );
             self.transcript.save_user_turn()?;
-            for msg in pending {
-                self.record_update(msg, false, emit)?;
-            }
+            self.record_update(checkpoint, msg, false, emit)?;
         }
         Ok(())
     }
@@ -287,6 +337,8 @@ impl Agent {
             }
         };
         let _guard = crate::session::lock_session(&self.session.dir)?;
+        self.session.refresh_locked()?;
+        self.transcript = TranscriptManager::load_or_init(&self.session.dir)?;
         let mut trace = CallTrace::open_for_session_dir(&self.session.dir).ok();
         self.compact_internal(None, "manual", trace.as_mut(), &emit, cancel)
             .await
@@ -323,14 +375,21 @@ impl Agent {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<TurnResult> {
-        let resuming = self.retry_lock.is_some();
+        let resuming = std::mem::take(&mut self.retry);
         let turn_effort = self.turn_effort.take();
-        let _guard = match self.retry_lock.take() {
+        let _guard = match self.turn_lock.take() {
             Some(guard) => {
-                anyhow::ensure!(user_input.is_none(), "Cannot append a message on retry");
+                anyhow::ensure!(
+                    !resuming || user_input.is_none(),
+                    "Cannot append a message on retry"
+                );
                 guard
             }
-            None => crate::session::lock_session(&self.session.dir)?,
+            None => {
+                let guard = crate::session::lock_session(&self.session.dir)?;
+                self.session.refresh_locked()?;
+                guard
+            }
         };
         let turn_started = Instant::now();
         let emit = |ev: AgentEvent| {
@@ -357,6 +416,10 @@ impl Agent {
             );
         }
 
+        let admission = user_input
+            .as_ref()
+            .map(|_| Checkpoint::begin(&self.session.dir))
+            .transpose()?;
         // 2. Take shadow-git pre-turn snapshot and push user message
         // A retry starts a new file boundary. Edits made offline belong to the user.
         let label = if resuming {
@@ -374,15 +437,11 @@ impl Agent {
             self.session
                 .append_journal("turn_resume", self.session.meta.turn, json!({}));
         }
-        if let Some(input) = user_input {
-            // Auto-title session from first user message if untitled
-            if self.session.record.title.trim().is_empty() && !input.text.trim().is_empty() {
-                let title = derive_title(&input.text);
-                self.session.record.title = title.clone();
-                let _ = self.session.save_record();
-                emit(AgentEvent::Title { title });
+        if let (Some(input), Some(admission)) = (user_input, admission) {
+            if self.save_settings {
+                self.session.save_config()?;
+                self.save_settings = false;
             }
-
             if self.handoff_items() > self.transcript.items.len() {
                 self.session
                     .config
@@ -395,52 +454,73 @@ impl Agent {
                 let workdir = PathBuf::from(&self.session.config.workdir);
                 let trusted = user_cfg.project_instructions_enabled(&self.session.config);
                 let ctx = build_context_block(&workdir, trusted, &user_cfg);
-                let combined = format!("{ctx}{}", input.text);
-                if !self.session.config.interactive {
-                    let _ = fs::write(self.session.dir.join("task.md"), &combined);
-                }
-                combined
+                format!("{ctx}{}", input.text)
             } else {
                 input.text.clone()
             };
 
-            let turn_idx = self.session.append_message_index(
-                self.transcript.items.len(),
-                checkpoint_commit.clone(),
-                &input.text,
-            )?;
-
+            let boundary = self.transcript.items.len();
             self.transcript.push_user_message(
                 &self.session.config.provider,
                 &wire_user_text,
                 &input.image_data_urls,
             );
             self.transcript.save_user_turn()?;
+            // Include the submitted message: its saved digest identifies the exact prefix without
+            // serializing the whole history a second time. Rewind excludes the message itself.
+            let turn_idx = self.session.index_message(
+                boundary,
+                checkpoint_commit.clone(),
+                &input.text,
+                Some(self.transcript.transcript_sha.clone()),
+            )?;
 
-            self.session.checkpoint_event(
+            self.session.meta.extra.remove("failed_request");
+            self.session.meta.status = "running".into();
+            self.session.save_meta()?;
+            let attachments =
+                crate::attachments::capture(&self.session.dir, &input.image_data_urls)?;
+            admission.commit(
+                &self.session,
                 "user",
                 json!({
                     "text": input.text,
                     "images": input.image_data_urls.len(),
+                    "attachments": attachments,
                     "n": turn_idx,
                     "queue_id": self.queue_id.take(),
                     "sent_at": self.sent_at.take(),
                 }),
             )?;
+            if is_fresh && !self.session.config.interactive {
+                let _ = crate::config::write_atomic_0600(
+                    &self.session.dir.join("task.md"),
+                    wire_user_text.as_bytes(),
+                );
+            }
+            // Auto-title session from first user message if untitled
+            if self.session.record.title.trim().is_empty() && !input.text.trim().is_empty() {
+                let title = derive_title(&input.text);
+                self.session.record.title = title.clone();
+                let _ = self.session.save_record();
+                emit(AgentEvent::Title { title });
+            }
+
             emit(AgentEvent::User {
                 text: input.text,
                 images: input.image_data_urls.len(),
+                pictures: attachments.into_iter().map(|p| p.name).collect(),
                 turn_index: turn_idx,
             });
+        } else {
+            self.session.meta.extra.remove("failed_request");
+            self.session.meta.status = "running".into();
+            self.session.save_meta()?;
         }
 
         if let Err(err) = checkpoint {
             self.snapshot_warning(&err, &emit);
         }
-        self.session.meta.extra.remove("failed_request");
-        self.session.meta.status = "running".into();
-        self.session.save_meta()?;
-
         let current_user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "user".into());
@@ -736,11 +816,17 @@ impl Agent {
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
 
             // A successful chained response already contains this user item in its transcript.
+            let applied = self
+                .steering
+                .as_ref()
+                .and_then(|s| s.take_applied())
+                .map(|msg| Ok::<_, anyhow::Error>((Checkpoint::begin(&self.session.dir)?, msg)))
+                .transpose()?;
             self.transcript.items.extend(turn_out.new_transcript_items);
             self.transcript
                 .save_append(turn_out.tool_calls.is_empty())?;
-            if let Some(msg) = self.steering.as_ref().and_then(|s| s.take_applied()) {
-                self.record_update(msg, true, &emit)?;
+            if let Some((checkpoint, msg)) = applied {
+                self.record_update(checkpoint, msg, true, &emit)?;
             }
 
             // Record thought & assistant text in journal

@@ -2809,21 +2809,27 @@
           draft_error: window.freehandStorage?.error || null }, null, 2)))));
       help.push(card(tr("The message box", "输入框"), tr("What you are writing is saved as you type",
         "输入的内容会随时保存"), button(tr("Flush drafts", "立即保存草稿"), async () => {
-        keepDraft(); saveDrafts(); await window.freehandStorage.flush(); toast(tr("Drafts saved", "草稿已保存"));
+        keepDraft(); saveDrafts();
+        const ok = await window.freehandStorage.flush();
+        if (!ok) toast(window.freehandStorage.error || "Drafts have not been saved.");
+        else if (window.freehandStorage.backupError) toast("Drafts saved locally without a desktop recovery copy.");
+        else toast(tr("Drafts saved", "草稿已保存"));
       }), button(tr("Export current draft", "导出当前草稿"), () => {
         const blob = new Blob([JSON.stringify({ text: input.value, files: view.files, images: view.images },
           null, 2)], { type: "application/json" });
         const link = el("a"); link.href = URL.createObjectURL(blob); link.download = "freehand-draft.json";
         link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 5000);
       })));
-      if (desktop?.restartService) help.push(card(tr("Restart the service", "重启服务"), tr("Running turns stop a "
-        + "restart. Terminals close; conversations and drafts are kept.", "运行中的任务会阻止重启。终端会关闭，会话与草稿"
-        + "会保留。"), button(tr("Restart service…", "重启服务…"), async () => {
-        if (await danger("Restart local service?", "Running agent tasks block restart. Local terminals will be "
-          + "closed. Conversations and saved drafts are kept.", "Restart")) {
-          keepDraft(); saveDrafts(); await window.freehandStorage.flush(); await desktop.restartService();
-        }
-      })));
+      if (desktop?.reconnect) help.push(card(tr("Reconnect to the service", "重新连接服务"),
+        tr("Reload the interface without restarting the service or stopping running tasks.",
+          "重新加载界面，不会重启服务或停止运行中的任务。"), button(tr("Reconnect", "重新连接"), async () => {
+          keepDraft(); saveDrafts();
+          if (!await window.freehandStorage.flush()) {
+            toast(window.freehandStorage.error || "Drafts have not been saved.");
+            return;
+          }
+          await desktop.reconnect();
+        })));
       const config = card(tr("Configuration", "配置"), data.config_ok ? "" : data.config_error,
         value(data.config_ok ? tr("Valid", "有效") : tr("Invalid", "无效")));
       if (!data.config_ok) config.append(button(tr("Back up and reset…", "备份并重置…"), async () => {

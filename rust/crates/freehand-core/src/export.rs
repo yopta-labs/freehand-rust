@@ -57,6 +57,7 @@ enum ExportItem {
     User {
         text: String,
         images: usize,
+        pictures: Vec<crate::attachments::Picture>,
         queued: bool,
     },
     SharedShell {
@@ -115,29 +116,9 @@ fn image_to_data_url(bytes: &[u8]) -> Option<String> {
     Some(format!("data:{mime};base64,{b64}"))
 }
 
-/// Collects user-attached session image data URLs in chronological order from:
-/// 1. `<session_dir>/images/*` (sorted by filename, Python & Web uploads)
-/// 2. `transcript.json` user items (`data:image/...` or `freehand-image:<sha256>` in `<session_dir>/image-blobs/`)
-fn collect_session_image_data_urls(session_dir: &Path) -> Vec<String> {
+// Legacy CLI-only sessions may contain inline images and no uploads directory.
+fn transcript_images(session_dir: &Path) -> Vec<String> {
     let mut urls = Vec::new();
-
-    let images_dir = session_dir.join("images");
-    if fs::symlink_metadata(&images_dir).is_ok_and(|m| m.is_dir()) {
-        if let Ok(entries) = fs::read_dir(&images_dir) {
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if let Some(u) = file_to_data_url(&p) {
-                    urls.push(u);
-                }
-            }
-        }
-    }
-
-    if !urls.is_empty() {
-        return urls;
-    }
-
     let blobs_dir = session_dir.join("image-blobs");
     let t_path = session_dir.join("transcript.json");
     if let Ok(raw) = fs::read_to_string(t_path) {
@@ -235,6 +216,8 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
     let mut items: Vec<ExportItem> = Vec::new();
     let mut pending_py_tool: Option<(String, Option<String>)> = None;
 
+    let mut pictures = crate::attachments::Index::new(&session.dir);
+    let mut before = 0usize;
     let mut offset = 0;
     for line in raw.split_inclusive('\n') {
         let start = offset;
@@ -273,6 +256,9 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
             }
             "user" => {
                 let raw_txt = ev.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                let attachments = pictures.for_event(&ev, before);
+                let images = ev["images"].as_u64().unwrap_or_default() as usize;
+                before = before.saturating_add(images);
                 if ev.get("context_only").and_then(|b| b.as_bool()) == Some(true) {
                     items.push(ExportItem::SharedShell {
                         command: String::new(),
@@ -282,7 +268,8 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
                 } else {
                     items.push(ExportItem::User {
                         text: strip_leading_context_block(raw_txt),
-                        images: ev.get("images").and_then(|i| i.as_u64()).unwrap_or(0) as usize,
+                        images,
+                        pictures: attachments,
                         queued: ev.get("queued").and_then(|b| b.as_bool()).unwrap_or(false),
                     });
                 }
@@ -520,6 +507,7 @@ pub fn export_session_markdown(session: &SessionHandle) -> String {
                 text,
                 images,
                 queued,
+                ..
             } => {
                 let mut heading = "## You".to_string();
                 if queued {
@@ -960,24 +948,45 @@ pub fn export_session_html(session: &SessionHandle) -> String {
     let workdir = PathBuf::from(&session.config.workdir);
     let started = format_created_ts(session.record.created);
 
-    let mut image_iter = collect_session_image_data_urls(&session.dir).into_iter();
+    let timeline = load_export_timeline(session);
+    let total = timeline.iter().fold(0usize, |total, item| match item {
+        ExportItem::User { images, .. } => total.saturating_add(*images),
+        _ => total,
+    });
+    let inline = if total > 0
+        && !session.dir.join("images").exists()
+        && !timeline
+            .iter()
+            .any(|item| matches!(item, ExportItem::User { pictures, .. } if !pictures.is_empty()))
+    {
+        transcript_images(&session.dir)
+    } else {
+        Vec::new()
+    };
+    let mut fallback = (inline.len() == total)
+        .then_some(inline)
+        .into_iter()
+        .flatten();
     let mut entries_html: Vec<String> = Vec::new();
 
-    for item in load_export_timeline(session) {
+    for item in timeline {
         match item {
             ExportItem::User {
                 text,
                 images,
+                pictures,
                 queued,
             } => {
                 let mut imgs_html = String::new();
-                for _ in 0..images {
-                    if let Some(data_url) = image_iter.next() {
-                        imgs_html.push_str(&format!(
-                            "<img class=\"att\" alt=\"attachment\" src=\"{}\">",
-                            html_escape(&data_url)
-                        ));
-                    }
+                let bound = pictures.iter().filter_map(|pic| {
+                    let bytes = pic.read(&session.dir, MAX_EMBED_IMAGE_BYTES as u64)?;
+                    image_to_data_url(&bytes)
+                });
+                for data_url in bound.chain(fallback.by_ref().take(images)) {
+                    imgs_html.push_str(&format!(
+                        "<img class=\"att\" alt=\"attachment\" src=\"{}\">",
+                        html_escape(&data_url)
+                    ));
                 }
                 let label = if queued {
                     "You · sent while the model worked"

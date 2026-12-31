@@ -37,7 +37,6 @@ fn main() {
             "desktop_set_shortcuts",
             "desktop_edit_menu",
             "desktop_notify",
-            "desktop_restart_service",
             "notice_ready",
             "notice_resize",
             "notice_open",

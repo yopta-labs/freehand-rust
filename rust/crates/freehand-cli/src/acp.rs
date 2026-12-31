@@ -511,7 +511,7 @@ impl AcpServer {
                 return Err(RpcError::invalid_params("Session not found."));
             }
 
-            let mut session = SessionHandle::load_dir(&target_dir)
+            let mut session = SessionHandle::open_dir(&target_dir)
                 .map_err(|_| RpcError::invalid_params("Session not found."))?;
 
             let session_workdir = PathBuf::from(&session.config.workdir);

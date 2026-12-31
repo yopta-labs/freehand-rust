@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod attachments;
 pub mod auth;
 pub mod bash;
 pub mod calltrace;
@@ -620,6 +621,7 @@ mod tests {
         })
         .unwrap();
         session.config.auth = "none".into();
+        session.save_config().unwrap();
         let path = TranscriptManager::transcript_path(&session.dir);
         let command = format!(
             "printf x >> ran; printf '[]' > '{}'; printf actual-result",

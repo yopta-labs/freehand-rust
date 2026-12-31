@@ -1,3 +1,5 @@
+pub(crate) mod checkpoint;
+mod rewind;
 use crate::config::{
     default_api_base_for_provider, default_model_for_provider, ensure_dir_0700, find_git_root,
     freehand_home, write_atomic_0600, SessionConfig, UserConfig,
@@ -5,6 +7,7 @@ use crate::config::{
 use crate::prompt::compose_session_prompt_file;
 use anyhow::{anyhow, bail, Context, Result};
 use rand::Rng;
+pub use rewind::RewindResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
@@ -156,6 +159,8 @@ impl SessionMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageTurnIndex {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_sha: Option<String>,
     pub items: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
@@ -500,9 +505,19 @@ impl SessionHandle {
         })
     }
 
+    /// Recover before selecting a connection, not just at admission. Otherwise a CLI opening
+    /// a failed --effort change would mistake its own rollback for an external config edit.
+    /// Passive directory scans use load_dir instead and never try to acquire a writer lock.
+    pub fn open_dir(dir: &Path) -> Result<Self> {
+        let _recovery = checkpoint::pending(dir)?
+            .then(|| lock_session(dir))
+            .transpose()?;
+        Self::load_dir(dir)
+    }
+
     pub fn load_by_id_or_prefix(id_prefix: &str) -> Result<Self> {
         let path = resolve_unique_dir(&sessions_root(), id_prefix)?;
-        Self::load_dir(&path)
+        Self::open_dir(&path)
     }
 
     pub fn latest_for_cwd(cwd: &Path) -> Result<Self> {
@@ -511,7 +526,7 @@ impl SessionHandle {
         let all = list_all_sessions();
         for s in all {
             if s.record.cwd.as_deref() == Some(target.as_str()) || s.config.workdir == target {
-                return Ok(s);
+                return Self::open_dir(&s.dir);
             }
         }
         Err(anyhow!("no previous session found in {}", canon.display()))
@@ -520,28 +535,58 @@ impl SessionHandle {
     /// Update the session only at a turn boundary. In particular, never redirect an active request.
     pub fn set_connection(&mut self, mut config: SessionConfig, changed: bool) -> Result<()> {
         let _guard = lock_session(&self.dir)?;
-        let saved = Self::load_dir(&self.dir)?;
-        anyhow::ensure!(
-            serde_json::to_value(&saved.config)? == serde_json::to_value(&self.config)?,
-            "Session settings changed. Reload this chat before sending."
-        );
+        self.refresh_locked()?;
         if changed || config.provider != self.config.provider {
             let mut tm = crate::transcript::TranscriptManager::load_or_init(&self.dir)?;
-            tm.repair_tool_pairs(&self.config.provider, self.meta.turn)?;
-            crate::handoff::for_connection(
-                &config.provider,
-                tm.materialize_for_wire(),
-                tm.items.len(),
-            )?;
-            config
-                .extra
-                .insert("handoff_items".into(), json!(tm.items.len()));
+            self.prepare_handoff(&mut tm, &mut config)?;
         }
         write_atomic_0600(
             &self.dir.join("config.json"),
             &serde_json::to_vec_pretty(&config)?,
         )?;
         self.config = config;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_handoff(
+        &self,
+        tm: &mut crate::transcript::TranscriptManager,
+        config: &mut SessionConfig,
+    ) -> Result<()> {
+        tm.repair_tool_pairs(&self.config.provider, self.meta.turn)?;
+        crate::handoff::for_connection(
+            &config.provider,
+            tm.materialize_for_wire(),
+            tm.items.len(),
+        )?;
+        config
+            .extra
+            .insert("handoff_items".into(), json!(tm.items.len()));
+        Ok(())
+    }
+
+    pub fn lock_current(&mut self) -> Result<SessionGuard> {
+        let guard = SessionGuard {
+            _locks: lock_session(&self.dir)?,
+        };
+        self.refresh_locked()?;
+        Ok(guard)
+    }
+
+    /// Opening a chat is the user's explicit opportunity to see external changes before sending.
+    pub fn reload_if_idle(&mut self) -> Result<()> {
+        let _guard = lock_session(&self.dir)?;
+        *self = Self::load_dir(&self.dir)?;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_locked(&mut self) -> Result<()> {
+        let saved = Self::load_dir(&self.dir)?;
+        anyhow::ensure!(
+            serde_json::to_value(&saved.config)? == serde_json::to_value(&self.config)?,
+            "Session settings changed. Reload this chat before sending."
+        );
+        *self = saved;
         Ok(())
     }
 
@@ -610,9 +655,17 @@ impl SessionHandle {
         obj.insert("kind".into(), json!(kind));
         let mut line = serde_json::to_vec(&obj)?;
         line.push(b'\n');
-        file.write_all(&line)?;
         if durable {
-            file.sync_data()?;
+            // No other checkpoint writer may append while we hold the session lock. A complete
+            // but unflushed receipt is indistinguishable from acceptance on the next restart.
+            let start = file.metadata()?.len();
+            if let Err(err) = file.write_all(&line).and_then(|_| file.sync_data()) {
+                file.set_len(start)
+                    .context("Cannot roll back a failed journal append")?;
+                return Err(err.into());
+            }
+        } else {
+            file.write_all(&line)?;
         }
         Ok(())
     }
@@ -654,6 +707,7 @@ impl SessionHandle {
                     };
                     events.push(json!({
                         "type": "user",
+                        "queued": v["queued"] == true || v["context_only"] == true,
                         "text": clean_t,
                         "images": v.get("images").and_then(|i| i.as_u64()).unwrap_or(0),
                         "n": v.get("n").and_then(|n| n.as_u64()).unwrap_or(0),
@@ -774,7 +828,7 @@ impl SessionHandle {
                         .iter()
                         .enumerate()
                         .filter_map(|(idx, e)| {
-                            if e.get("type").and_then(|t| t.as_str()) == Some("user") {
+                            if e["type"] == "user" && e["queued"] != true {
                                 Some(idx)
                             } else {
                                 None
@@ -836,9 +890,20 @@ impl SessionHandle {
         commit: Option<String>,
         text: &str,
     ) -> Result<usize> {
+        self.index_message(items_len, commit, text, None)
+    }
+
+    pub(crate) fn index_message(
+        &self,
+        items_len: usize,
+        commit: Option<String>,
+        text: &str,
+        through_sha: Option<String>,
+    ) -> Result<usize> {
         let mut list = self.try_messages_index()?;
         let idx = list.len();
         list.push(MessageTurnIndex {
+            through_sha,
             items: items_len,
             commit,
             text: text.to_string(),
@@ -849,80 +914,6 @@ impl SessionHandle {
             &serde_json::to_vec_pretty(&list)?,
         )?;
         Ok(idx)
-    }
-
-    /// Rewinds the conversation history (`transcript.json`, `messages.json`, and `journal.jsonl`)
-    /// back to right before user turn `target_turn_idx`.
-    /// Returns `(original_user_prompt_text, remaining_transcript_items_count)`.
-    pub fn rewind_conversation(&mut self, target_turn_idx: usize) -> Result<(String, usize)> {
-        let _guard = lock_session(&self.dir)?;
-        let mut messages = self.try_messages_index()?;
-        if target_turn_idx >= messages.len() {
-            bail!(
-                "turn index {} is out of range (session has {} recorded user turns)",
-                target_turn_idx,
-                messages.len()
-            );
-        }
-
-        let target = messages[target_turn_idx].clone();
-        let original_prompt = target.text.clone();
-        let mut tm = crate::transcript::TranscriptManager::load_or_init(&self.dir)?;
-
-        // Determine cut index: prefer `target.items` if still aligned, else locate matching user snippet
-        let snippet: String = original_prompt.trim().chars().take(200).collect();
-        let mut cut_idx = target.items.min(tm.items.len());
-        if !snippet.is_empty() {
-            let matching_positions: Vec<usize> = tm
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| {
-                    if item.get("role").and_then(|r| r.as_str()) == Some("user")
-                        && crate::transcript::extract_item_text(item).contains(&snippet)
-                    {
-                        Some(idx)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !matching_positions.is_empty()
-                && !matching_positions
-                    .iter()
-                    .any(|&pos| pos >= target.items && pos <= target.items + 2)
-            {
-                cut_idx = matching_positions[target_turn_idx.min(matching_positions.len() - 1)];
-            }
-        }
-
-        tm.items.truncate(cut_idx);
-        tm.edited_pending = false;
-        tm.save(true)?;
-
-        messages.truncate(target_turn_idx);
-        write_atomic_0600(
-            &self.dir.join("messages.json"),
-            &serde_json::to_vec_pretty(&messages)?,
-        )?;
-
-        self.meta.last_context_tokens = if tm.items.is_empty() {
-            0
-        } else {
-            tm.estimated_tokens()
-        };
-        self.save_meta()?;
-
-        self.append_journal(
-            "rewind",
-            self.meta.turn,
-            json!({
-                "users": target_turn_idx,
-                "items": cut_idx,
-            }),
-        );
-
-        Ok((original_prompt, cut_idx))
     }
 
     pub fn updated_ts(&self) -> f64 {
@@ -938,6 +929,10 @@ impl SessionHandle {
     }
 
     pub fn fork(&self) -> Result<Self> {
+        self.fork_after(None)
+    }
+
+    pub fn fork_after(&self, turn: Option<usize>) -> Result<Self> {
         let _guard = lock_session(&self.dir)?;
         let new_id = generate_session_id();
         let new_dir = sessions_root().join(&new_id);
@@ -945,8 +940,26 @@ impl SessionHandle {
             .prefix(".fork-")
             .tempdir_in(sessions_root())?;
         copy_dir_recursive(&self.dir, staging.path())?;
-        fs::rename(staging.path(), &new_dir)?;
-        let mut forked = Self::load_dir(&new_dir)?;
+        let mut forked = Self::load_dir(staging.path())?;
+        let mut messages = forked.try_messages_index()?;
+        if let Some(index) = turn {
+            anyhow::ensure!(index < messages.len(), "No such turn to branch from");
+            if index + 1 < messages.len() {
+                forked.rewind_conversation(index + 1)?;
+                messages.truncate(index + 1);
+            }
+        }
+        // A fork shares the worktree, not the authority to undo any of the parent's work.
+        if !messages.is_empty() {
+            for message in &mut messages {
+                message.commit = None;
+            }
+            write_atomic_0600(
+                &staging.path().join("messages.json"),
+                &serde_json::to_vec_pretty(&messages)?,
+            )?;
+        }
+        forked.meta.extra.remove("failed_request");
         forked.id = new_id.clone();
         forked.record.id = new_id.clone();
         forked.record.created = now_unix();
@@ -956,6 +969,8 @@ impl SessionHandle {
         forked.meta.session_id = new_id;
         forked.save_record()?;
         forked.save_meta()?;
+        fs::rename(staging.path(), &new_dir)?;
+        forked.dir = new_dir;
         Ok(forked)
     }
 }
@@ -1039,6 +1054,11 @@ impl Drop for SessionFileLock {
     }
 }
 
+#[must_use]
+pub struct SessionGuard {
+    _locks: SessionLocks,
+}
+
 pub(crate) type SessionLocks = [SessionFileLock; 2];
 
 pub(crate) fn lock_session(dir: &Path) -> Result<SessionLocks> {
@@ -1066,7 +1086,9 @@ pub(crate) fn lock_session(dir: &Path) -> Result<SessionLocks> {
             .context("This session is busy in another Freehand process.")?;
         Ok(SessionFileLock(file))
     };
-    Ok([acquire("session.lock")?, acquire("checkpoint.lock")?])
+    let guards = [acquire("session.lock")?, acquire("checkpoint.lock")?];
+    checkpoint::recover(dir).context("Cannot recover the last session checkpoint")?;
+    Ok(guards)
 }
 
 fn move_session(session_id: &str, to_trash: bool) -> Result<()> {
@@ -1121,8 +1143,19 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         // A fork never inherits another outbox's pending actions or attachments.
         if name == "session.lock"
             || name == "checkpoint.lock"
+            || name == "snapshots.json"
+            || name == "snapshots.git"
             || (src.ends_with(".state")
-                && (name == "outbox.json" || name == "outbox.lock" || name == "queue"))
+                && [
+                    "outbox.json",
+                    "outbox.lock",
+                    "queue",
+                    "overwritten_backup.json",
+                    "workbench.json",
+                    "staging-input",
+                ]
+                .iter()
+                .any(|item| name == *item))
         {
             continue;
         }

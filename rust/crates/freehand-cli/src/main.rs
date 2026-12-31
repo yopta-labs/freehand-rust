@@ -375,14 +375,15 @@ impl ResumeOptions {
         if self.fork {
             session = session.fork()?;
         }
-        if let Some(model) = &self.model {
-            session.switch_model(model)?;
-        }
-        if let Some(effort) = &self.effort {
-            session.config.reasoning_effort = effort.clone();
-        }
         if self.model.is_some() || self.effort.is_some() {
-            session.save_config()?;
+            let mut config = session.config.clone();
+            if let Some(model) = self.model.as_ref().filter(|v| **v != config.model) {
+                config.select_model(model)?;
+            }
+            if let Some(effort) = &self.effort {
+                config.reasoning_effort = effort.clone();
+            }
+            session.set_connection(config, false)?;
         }
         Ok(session)
     }
@@ -449,6 +450,7 @@ async fn run_cli() -> Result<()> {
     let is_headless = task.is_some();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut picker = None;
+    let mut overrides = None;
     let previous = match cli.resume.as_deref().map(str::trim) {
         Some(id) if !id.is_empty() => Some(SessionHandle::load_by_id_or_prefix(id)?),
         _ if cli.continue_last || cli.resume.is_some() => match SessionHandle::latest_for_cwd(&cwd)
@@ -475,6 +477,14 @@ async fn run_cli() -> Result<()> {
         if cli.resume.as_deref().is_some_and(|id| id.trim().is_empty()) && !is_headless {
             picker = Some(options);
             previous
+        } else if is_headless {
+            let session = if options.fork {
+                previous.fork()?
+            } else {
+                previous
+            };
+            overrides = Some(options);
+            session
         } else {
             options.apply(previous)?
         }
@@ -492,7 +502,7 @@ async fn run_cli() -> Result<()> {
     };
 
     if let Some(task) = task {
-        let code = headless::run_headless(session, task, cli.json, resumed).await?;
+        let code = headless::run_headless(session, task, cli.json, resumed, overrides).await?;
         if code != 0 {
             std::process::exit(code);
         }

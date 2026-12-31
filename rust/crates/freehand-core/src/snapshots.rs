@@ -110,6 +110,8 @@ pub struct RewindCodeOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OverwrittenBackup {
+    #[serde(default)]
+    owner: Option<String>,
     before_commit: String,
     #[serde(default)]
     restored_commit: Option<String>,
@@ -195,7 +197,12 @@ impl SnapshotManager {
     }
 
     fn try_entries(&self) -> Result<Vec<SnapshotEntry>> {
-        let mut entries = read_optional_json(&self.snapshots_json_path())?.unwrap_or_default();
+        let mut entries: Vec<SnapshotEntry> =
+            read_optional_json(&self.snapshots_json_path())?.unwrap_or_default();
+        // Old forks copied the entire parent index. Even a forced Undo must stay in this session.
+        if let Some(parent) = entries.iter().rposition(|e| e.owner != self.session_id) {
+            entries.drain(..=parent);
+        }
         maintenance::retain(&mut entries, now_f64());
         Ok(entries)
     }
@@ -700,6 +707,14 @@ impl SnapshotManager {
     /// records a backup of overwritten user edits restorable via `put_back()`).
     pub fn rewind_code_to(&self, target_commit: &str, force: bool) -> Result<RewindCodeOutcome> {
         let _session = crate::session::lock_session(&self.session_dir)?;
+        self.rewind_locked(target_commit, force)
+    }
+
+    pub(crate) fn rewind_locked(
+        &self,
+        target_commit: &str,
+        force: bool,
+    ) -> Result<RewindCodeOutcome> {
         let _guard = self.lock_store()?;
         let entries = self.try_entries()?;
         let at = entries
@@ -743,6 +758,7 @@ impl SnapshotManager {
         }
         let backup_path = self.overwritten_backup_path();
         let mut backup = OverwrittenBackup {
+            owner: Some(self.session_id.clone()),
             before_commit: now_commit.clone(),
             restored_commit: None,
             paths: conflicts.clone(),
@@ -841,6 +857,13 @@ impl SnapshotManager {
         let backup: OverwrittenBackup =
             serde_json::from_str(&raw).context("corrupt overwritten backup metadata")?;
 
+        if backup
+            .owner
+            .as_ref()
+            .is_some_and(|id| id != &self.session_id)
+        {
+            bail!("The backup belongs to a different conversation.");
+        }
         let after = backup
             .restored_commit
             .as_deref()
