@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::http::{header::CONTENT_TYPE, Response as HttpResponse, StatusCode};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -98,6 +98,29 @@ struct NoticeCardPayload {
     pub lang: String,
 }
 
+// The first notification starts a WebKit process. Readiness and enqueue must be
+// atomic with respect to the IPC callback draining the startup queue.
+#[derive(Default)]
+struct NoticeDelivery {
+    ready: bool,
+    pending: Vec<NoticeCardPayload>,
+}
+
+impl NoticeDelivery {
+    fn enqueue(&mut self, note: NoticeCardPayload) -> Option<NoticeCardPayload> {
+        if self.ready {
+            return Some(note);
+        }
+        self.pending.push(note);
+        None
+    }
+
+    fn ready(&mut self) -> Vec<NoticeCardPayload> {
+        self.ready = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
 #[derive(Clone)]
 struct DesktopAppContext {
     bridge: Arc<TauriDesktopBridge>,
@@ -115,8 +138,7 @@ struct TauriDesktopBridge {
     cmd_seq: AtomicU64,
     bounds_save_gen: AtomicU64,
     unseen_turns: AtomicUsize,
-    notice_ready: AtomicBool,
-    pending_notices: Mutex<Vec<NoticeCardPayload>>,
+    notices: Mutex<NoticeDelivery>,
 }
 
 impl TauriDesktopBridge {
@@ -145,8 +167,7 @@ impl TauriDesktopBridge {
             cmd_seq: AtomicU64::new(0),
             bounds_save_gen: AtomicU64::new(0),
             unseen_turns: AtomicUsize::new(0),
-            notice_ready: AtomicBool::new(false),
-            pending_notices: Mutex::new(Vec::new()),
+            notices: Mutex::default(),
         })
     }
 
@@ -261,7 +282,7 @@ impl TauriDesktopBridge {
 
     fn clear_unseen_and_notices(&self) {
         self.unseen_turns.store(0, Ordering::SeqCst);
-        self.pending_notices.lock().unwrap().clear();
+        self.notices.lock().unwrap().pending.clear();
         let Some(app) = self.app_handle() else {
             return;
         };
@@ -297,18 +318,19 @@ impl TauriDesktopBridge {
             apply_unseen_badge(&main_win, count);
 
             if app_clone.get_webview_window("notice").is_none() {
-                ctx.bridge.notice_ready.store(false, Ordering::SeqCst);
-                let _ = create_notice_window(&app_clone);
+                *ctx.bridge.notices.lock().unwrap() = NoticeDelivery::default();
+                if create_notice_window(&app_clone).is_err() {
+                    return;
+                }
             }
 
-            if ctx.bridge.notice_ready.load(Ordering::SeqCst) {
+            let live = ctx.bridge.notices.lock().unwrap().enqueue(note);
+            if let Some(note) = live {
                 let _ = app_clone.emit_to(
                     EventTarget::webview_window("notice"),
                     "freehand://notice",
                     &note,
                 );
-            } else {
-                ctx.bridge.pending_notices.lock().unwrap().push(note);
             }
         });
     }
@@ -984,9 +1006,7 @@ async fn desktop_restart_service(
 
 #[tauri::command]
 async fn notice_ready(ctx: State<'_, DesktopAppContext>) -> Result<Vec<NoticeCardPayload>, String> {
-    ctx.bridge.notice_ready.store(true, Ordering::SeqCst);
-    let queued = std::mem::take(&mut *ctx.bridge.pending_notices.lock().unwrap());
-    Ok(queued)
+    Ok(ctx.bridge.notices.lock().unwrap().ready())
 }
 
 #[tauri::command]
@@ -1083,6 +1103,8 @@ fn build_notice_preload_init_script() -> String {
   let noticeListener = null;
   let clearListener = null;
   const earlyNotices = [];
+  let cleared = 0;
+  let ready = false;
 
   function invokeCmd(cmd, args) {
     const fn = window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
@@ -1094,7 +1116,7 @@ fn build_notice_preload_init_script() -> String {
 
   function deliverNotice(note) {
     if (!note || typeof note !== "object") return;
-    if (typeof noticeListener === "function") {
+    if (ready && typeof noticeListener === "function") {
       noticeListener(note);
     } else {
       earlyNotices.push(note);
@@ -1107,27 +1129,28 @@ fn build_notice_preload_init_script() -> String {
       ? currentWin.listen.bind(currentWin)
       : null) || window.__TAURI__?.event?.listen;
 
-  if (typeof listenFn === "function") {
+  const subscribed = typeof listenFn === "function" ? Promise.all([
     listenFn("freehand://notice", (ev) => {
       if (ev && ev.payload) deliverNotice(ev.payload);
-    });
+    }),
     listenFn("freehand://notice-clear", () => {
+      cleared++;
       earlyNotices.length = 0;
       if (typeof clearListener === "function") clearListener();
-    });
-  }
+    }),
+  ]).catch(() => null) : Promise.resolve();
 
   window.freehandNotice = {
     onNotice: (listener) => {
       if (typeof listener !== "function") return;
       noticeListener = listener;
-      while (earlyNotices.length) {
-        listener(earlyNotices.shift());
-      }
-      invokeCmd("notice_ready", {}).then((queued) => {
-        if (Array.isArray(queued)) {
+      const generation = cleared;
+      subscribed.then(() => invokeCmd("notice_ready", {})).then((queued) => {
+        if (generation === cleared && Array.isArray(queued)) {
           for (const note of queued) listener(note);
         }
+        ready = true;
+        for (const note of earlyNotices.splice(0)) listener(note);
       });
     },
     onClear: (listener) => {
@@ -1881,9 +1904,6 @@ fn main() {
             }
             let main_win = win_builder.build()?;
 
-            // Pre-create hidden floating notification window (`notice`)
-            let _ = create_notice_window(&handle);
-
             let win_for_events = main_win.clone();
             let bridge_for_events = Arc::clone(&bridge);
             let handle_for_events = handle.clone();
@@ -2075,6 +2095,21 @@ startxref\n271\n%%EOF\n";
     }
 
     #[test]
+    fn first_notices_wait_for_webkit_and_are_drained_once() {
+        let note = |id| sanitize_notice_payload("Test", "Done", id, NoticeLookPayload::default());
+        let mut delivery = NoticeDelivery::default();
+        assert!(delivery.enqueue(note("one")).is_none());
+        assert!(delivery.enqueue(note("two")).is_none());
+        let queued = delivery.ready();
+        assert_eq!(
+            queued.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        assert_eq!(delivery.enqueue(note("live")).unwrap().id, "live");
+        assert!(delivery.ready().is_empty());
+    }
+
+    #[test]
     fn test_persisted_state_and_notice_protocol() {
         let state = DesktopPersistedState {
             folder: Some("/tmp/project".to_string()),
@@ -2141,8 +2176,7 @@ startxref\n271\n%%EOF\n";
             cmd_seq: AtomicU64::new(0),
             bounds_save_gen: AtomicU64::new(0),
             unseen_turns: AtomicUsize::new(0),
-            notice_ready: AtomicBool::new(false),
-            pending_notices: Mutex::new(Vec::new()),
+            notices: Mutex::default(),
         };
 
         // Nested dictionary deltas merge rather than clobber
@@ -2269,6 +2303,7 @@ global.window.__TAURI__ = {{
         return "data:image/png;base64,iVBORw0KGgo=";
       }}
       if (cmd === "notice_ready") {{
+        listeners.get("freehand://notice")[0]({{ payload: {{ id: "s2" }} }});
         return [{{ title: "Queued", body: "Done", id: "s1", ok: true, dark: true, lang: "en" }}];
       }}
       return {{ ok: true }};
@@ -2333,8 +2368,8 @@ global.window.__TAURI__ = {{
   const seenNotices = [];
   window.freehandNotice.onNotice((n) => seenNotices.push(n));
   await new Promise((r) => setTimeout(r, 20));
-  assert.strictEqual(seenNotices.length, 1);
-  assert.strictEqual(seenNotices[0].id, "s1");
+  listeners.get("freehand://notice")[0]({{ payload: {{ id: "s3" }} }});
+  assert.deepStrictEqual(seenNotices.map(n => n.id), ["s1", "s2", "s3"]);
   window.freehandNotice.open("s1");
   assert(invoked.some(([c, a]) => c === "notice_open" && a.id === "s1"));
 }})().catch((err) => {{ console.error(err); process.exit(1); }});

@@ -307,8 +307,14 @@ impl SnapshotManager {
         Ok(())
     }
 
-    pub(super) fn capture(&self, shadow: &Path, msg: &str, budget: u64) -> Result<Capture> {
-        self.capture_paths(shadow, msg, budget, None)
+    pub(super) fn capture(
+        &self,
+        shadow: &Path,
+        msg: &str,
+        budget: u64,
+        before: Option<&str>,
+    ) -> Result<Capture> {
+        self.capture_paths(shadow, msg, budget, None, before)
     }
 
     pub(super) fn capture_restore(
@@ -318,7 +324,7 @@ impl SnapshotManager {
         paths: &[String],
     ) -> Result<Capture> {
         let selected = paths.iter().map(String::as_str).collect();
-        self.capture_paths(shadow, msg, MAX_TURN_BYTES, Some(&selected))
+        self.capture_paths(shadow, msg, MAX_TURN_BYTES, Some(&selected), None)
     }
 
     fn capture_paths(
@@ -327,10 +333,38 @@ impl SnapshotManager {
         msg: &str,
         budget: u64,
         paths: Option<&BTreeSet<&str>>,
+        before: Option<&str>,
     ) -> Result<Capture> {
         let available = disk_free_bytes(shadow)?;
         check_space(available, 0)?;
         let upgrade = self.prepare_index(shadow)?;
+        // A directory containing even one dotfile is not empty. In particular we never
+        // skip a real repository based on status, timestamps, or the absence of edits by us.
+        if paths.is_none() && fs::read_dir(&self.workdir)?.next().is_none() {
+            if let Some(start) = before {
+                if self.run_git(shadow, &["ls-tree", "-z", start])?.is_empty() {
+                    return Ok(Capture {
+                        commit: start.to_owned(),
+                        ignored: Vec::new(),
+                        bytes: 0,
+                    });
+                }
+            }
+            // A previous session may have populated the shared index. write-tree alone
+            // is sufficient only in a freshly initialized repository.
+            if shadow.join("index").try_exists()? {
+                self.run_git(shadow, &["read-tree", "--empty"])?;
+            }
+            let commit = self.commit_snapshot(shadow, msg)?;
+            if upgrade {
+                fs::write(shadow.join("bounded-index"), [])?;
+            }
+            return Ok(Capture {
+                commit,
+                ignored: Vec::new(),
+                bytes: 0,
+            });
+        }
         let Scan {
             mut ignored,
             mut remove,
@@ -339,6 +373,31 @@ impl SnapshotManager {
         // A restore only consults files in its plan. Leave unrelated user imports dirty for the next turn.
         if let Some(paths) = paths.filter(|_| !upgrade) {
             changed.retain(|name| paths.contains(name.trim_end_matches('/')));
+        }
+        if let Some(start) = before.filter(|_| changed.is_empty() && remove.is_empty() && !upgrade)
+        {
+            // A clean index may belong to a different chat. Verify it against this
+            // turn's pinned tree, including gitlinks, before eliding the end commit.
+            let equal = self
+                .git_cmd(shadow)
+                .args([
+                    "diff-index",
+                    "--cached",
+                    "--quiet",
+                    "--ignore-submodules=none",
+                    start,
+                    "--",
+                ])
+                .output()?
+                .status
+                .success();
+            if equal {
+                return Ok(Capture {
+                    commit: start.to_owned(),
+                    ignored: ignored.into_iter().collect(),
+                    bytes: 0,
+                });
+            }
         }
         let scratch = tempfile::Builder::new()
             .prefix("stage-")
@@ -414,7 +473,11 @@ impl SnapshotManager {
         check_space(disk_free_bytes(shadow)?, bytes)?;
         let objects = scratch.path().join("objects");
         fs::create_dir(&objects)?;
-        for chunk in blobs.chunks(64) {
+        // The staging paths are numeric siblings. Bound the argv size for deep profiles,
+        // not every batch to 64 Git invocations' worth of tiny file names.
+        let path_bytes = scratch.path().as_os_str().len() + 32;
+        let batch = (64 * 1024 / path_bytes).clamp(1, 512);
+        for chunk in blobs.chunks(batch) {
             let hashes =
                 self.store_blobs(shadow, &objects, chunk.iter().map(|(path, _, _)| path))?;
             for ((_, mode, rel), oid) in chunk.iter().zip(hashes.lines()) {

@@ -442,14 +442,18 @@ pub fn freehand_home() -> PathBuf {
 }
 
 pub fn ensure_dir_0700(path: &Path) -> Result<()> {
-    if !path.exists() {
+    let metadata = fs::metadata(path);
+    if metadata.is_err() {
         fs::create_dir_all(path)
             .with_context(|| format!("failed to create directory {}", path.display()))?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        // Even a no-op chmod changes ctime and invalidates directory monitors on each read.
+        if !metadata.is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o700) {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
@@ -972,6 +976,19 @@ pub fn lookup_pricing(cfg: &SessionConfig, input_tokens: u64) -> Option<TokenPri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_lookups_still_tighten_existing_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("sessions");
+        ensure_dir_0700(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        ensure_dir_0700(&dir)?;
+        assert_eq!(fs::metadata(dir)?.permissions().mode() & 0o7777, 0o700);
+        Ok(())
+    }
 
     #[test]
     fn python_notification_settings_keep_the_connection_on_round_trip() {

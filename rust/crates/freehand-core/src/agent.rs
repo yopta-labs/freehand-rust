@@ -719,7 +719,7 @@ impl Agent {
             // Update counters & cost
             self.session.meta.turn += 1;
             step_turns += 1;
-            self.apply_usage(&turn_out.usage, cred.is_chatgpt_plan);
+            Self::apply_usage(&mut self.session, &turn_out.usage, cred.is_chatgpt_plan);
             self.session.meta.last_context_tokens = match turn_out.context_input_tokens {
                 0 => self.transcript.estimated_tokens(),
                 tokens => tokens,
@@ -943,13 +943,10 @@ impl Agent {
         if checkpoint_commit.is_some() {
             match self.snapshots.finish_checkpoint() {
                 Ok(Some((start_sha, end_sha))) => {
-                    if let Ok(diff) = self
-                        .snapshots
-                        .diff_commits(Some(&start_sha), Some(&end_sha))
-                    {
-                        if !diff.files.is_empty() {
+                    if let Ok(files) = self.snapshots.changed_files(&start_sha, &end_sha) {
+                        if !files.is_empty() {
                             emit(AgentEvent::Changes {
-                                files: diff.files,
+                                files,
                                 commit: Some(start_sha),
                                 to: Some(end_sha),
                             });
@@ -1145,6 +1142,7 @@ impl Agent {
             return Ok(None);
         }
         let original_sha = self.transcript.transcript_sha.clone();
+        let cut_index = prepared.cut_index;
 
         emit(AgentEvent::CompactionStart);
 
@@ -1153,7 +1151,7 @@ impl Agent {
         let mut summary_parts: Vec<String> = Vec::new();
         let mut ws_off = true;
         let mut previous = prepared.previous_summary.as_str();
-        for (slice, is_split) in [(&prepared.history, false), (&prepared.split_prefix, true)] {
+        for (slice, is_split) in [(prepared.history, false), (prepared.split_prefix, true)] {
             if slice.is_empty() {
                 continue;
             }
@@ -1162,10 +1160,10 @@ impl Agent {
             let prev = std::mem::take(&mut previous);
             timings::preparing(true);
             let prompt_text = build_summary_prompt(slice, prev, is_split);
-            let mut tmp_tm = TranscriptManager::load_or_init(&self.session.dir)?;
-            tmp_tm.items.clear();
-            tmp_tm.push_user_message(&self.session.config.provider, &prompt_text, &[]);
-            let sum_wire = tmp_tm.items;
+            let sum_wire = [crate::transcript::text_message(
+                &self.session.config.provider,
+                prompt_text,
+            )];
 
             let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
             let out = call_provider_with_options(
@@ -1186,7 +1184,7 @@ impl Agent {
             )
             .await?;
 
-            self.apply_usage(&out.usage, cred.is_chatgpt_plan);
+            Self::apply_usage(&mut self.session, &out.usage, cred.is_chatgpt_plan);
             self.session.save_meta()?;
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
             // The archive and replacement cover both slices. Never commit half a checkpoint.
@@ -1194,14 +1192,15 @@ impl Agent {
                 return Ok(None);
             }
             if out.assistant_text.trim().is_empty() || !out.tool_calls.is_empty() {
-                self.reject_summary(&key, "No usable summary. Kept the original history.", emit)?;
-                return Ok(None);
+                summary_parts.clear();
+                break;
             }
             summary_parts.push(out.assistant_text.trim().to_string());
         }
 
         let summary = summary_parts.join("\n\n");
         if summary.trim().is_empty() {
+            self.reject_summary(&key, "No usable summary. Kept the original history.", emit)?;
             return Ok(None);
         }
 
@@ -1213,16 +1212,15 @@ impl Agent {
 
         let original_items = &self.transcript.items;
         let handoff = self.handoff_items();
-        let foreign = handoff
-            .saturating_sub(prepared.cut_index)
-            .min(prepared.kept.len());
+        let kept = &original_items[cut_index..];
+        let foreign = handoff.saturating_sub(cut_index).min(kept.len());
         // Converted history has its reasoning removed by handoff. Preserve its native offsets here.
         let mut replacement = build_compacted_transcript_items(
             &self.session.config.provider,
             &summary,
-            &prepared.kept[foreign..],
+            &kept[foreign..],
         );
-        replacement.splice(1..1, prepared.kept[..foreign].iter().cloned());
+        replacement.splice(1..1, kept[..foreign].iter().cloned());
         let tokens_after = estimate_history(&replacement);
         if tokens_after >= tokens_before || tokens_after >= estimate_history(original_items) {
             self.reject_summary(
@@ -1387,10 +1385,10 @@ impl Agent {
         }
     }
 
-    fn apply_usage(&mut self, usage: &TokenUsage, is_chatgpt_plan: bool) {
-        self.session.meta.input_tokens += usage.input_tokens;
-        self.session.meta.cached_tokens += usage.cached_tokens;
-        self.session.meta.output_tokens += usage.output_tokens;
+    fn apply_usage(session: &mut SessionHandle, usage: &TokenUsage, is_chatgpt_plan: bool) {
+        session.meta.input_tokens += usage.input_tokens;
+        session.meta.cached_tokens += usage.cached_tokens;
+        session.meta.output_tokens += usage.output_tokens;
 
         if is_chatgpt_plan {
             // ChatGPT Plus/Pro plan calls carry no per-token API bill
@@ -1400,12 +1398,12 @@ impl Agent {
         if let Some(direct) = usage.direct_cost_usd.filter(|d| {
             *d >= 0.
                 && d.is_finite()
-                && !(usage.is_byok && self.session.config.pricing_per_token.is_some())
+                && !(usage.is_byok && session.config.pricing_per_token.is_some())
         }) {
-            self.session.meta.cost_usd += direct;
+            session.meta.cost_usd += direct;
         } else if usage.input_tokens == 0 && usage.output_tokens == 0 {
-            self.session.meta.cost_known = false;
-        } else if let Some(rates) = lookup_pricing(&self.session.config, usage.input_tokens) {
+            session.meta.cost_known = false;
+        } else if let Some(rates) = lookup_pricing(&session.config, usage.input_tokens) {
             let uncached = usage
                 .input_tokens
                 .saturating_sub(usage.cached_tokens)
@@ -1414,9 +1412,9 @@ impl Agent {
                 + (usage.cached_tokens as f64) * rates.cached_input
                 + (usage.cache_write_tokens as f64) * rates.cache_write
                 + (usage.output_tokens as f64) * rates.output;
-            self.session.meta.cost_usd += turn_cost;
+            session.meta.cost_usd += turn_cost;
         } else {
-            self.session.meta.cost_known = false;
+            session.meta.cost_known = false;
         }
     }
 

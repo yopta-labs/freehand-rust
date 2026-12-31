@@ -16,6 +16,7 @@ dirs.workspace = true
 freehand-core = { path = "../freehand-core" }
 hex.workspace = true
 libc.workspace = true
+memchr.workspace = true
 open.workspace = true
 rand.workspace = true
 regex.workspace = true
@@ -34,3 +35,6 @@ uuid.workspace = true
 [dev-dependencies]
 reqwest.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

@@ -240,3 +240,68 @@ def test_many_hits_keep_the_full_count_and_only_one_page_of_highlights(page):
         assert page.eval('finder.ranges[finder.at].startOffset') == n - 1
         assert page.eval('finder.ranges.length') <= 200
         page.eval('closeFind()')
+
+
+def test_global_search_replays_visible_text_and_refreshes_external_changes(page):
+    import json
+    import os
+
+    sid = page.create_session([
+        dict(kind='user', text='<context>hidden-header</context>\nTask'),
+        dict(kind='user', text='secret-shared', context_only=True),
+        dict(kind='tool', name='bash', output='hidden-tool'),
+        dict(kind='user', text='queued detail', queued=True),
+        dict(kind='assistant', text='İstanbul\nКод: "Файл" C:\\repo'),
+        dict(kind='user', text='rolled-back'), dict(kind='rewind', users=1),
+    ])
+    directory = page.home / 'sessions' / sid
+    journal = directory / 'log/journal.jsonl'
+
+    def lines(term):
+        query = json.dumps(term)
+        hits = page.eval(f'api("/api/search?q="+encodeURIComponent({query})).then(x=>x.hits)')
+        return [r['line'] for r in hits if r['id'] == sid]
+
+    assert lines('кОд:') == lines('"файл"') == lines('C:\\repo') == ['Код: "Файл" C:\\repo']
+    assert lines('queued detail') == ['queued detail']
+    for term in ('hidden-header', 'hidden-tool', 'secret-shared', 'rolled-back', 'İstanbul\nКод'):
+        assert not lines(term)
+    with journal.open('a') as f:
+        print(json.dumps(dict(kind='user', text='edited-A')), file=f)
+    assert lines('edited-A') == ['edited-A']
+    before = journal.stat()
+    journal.write_bytes(journal.read_bytes().replace(b'edited-A', b'edited-B'))
+    os.utime(journal, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert lines('edited-B') == ['edited-B'] and not lines('edited-A')
+    with journal.open('a') as f:
+        print(json.dumps(dict(kind='rewind', users=1)), file=f)
+    assert not lines('edited-B')
+    path = directory / 'session.json'
+    path.write_text(json.dumps({**json.loads(path.read_text()), 'title': 'New external title'}))
+    assert lines('external title') == ['New external title']
+    directory.rename(directory.with_name('.removed'))
+    assert not lines('external title') and not lines('queued detail')
+
+
+def test_cached_sidebar_reads_live_git_head_and_project_label(page):
+    import json
+    import subprocess
+
+    def git(*args):
+        subprocess.run(['git', *args], cwd=page.project, check=True, capture_output=True)
+
+    git('init', '-q', '-b', 'original')
+    git('-c', 'user.name=Demo', '-c', 'user.email=demo@example.org', 'commit', '--allow-empty', '-qm', 'init')
+    sid = page.create_session([dict(kind='user', text='review this')])
+
+    def state():
+        return page.eval(f'api("/api/state").then(x=>x.sessions.find(s=>s.id==="{sid}"))')
+
+    assert state()['branch'] == 'original'
+    git('switch', '-qc', 'external')
+    assert state()['branch'] == 'external'
+    git('switch', '-q', '--detach')
+    config = page.home / 'config.json'
+    config.write_text(json.dumps({**json.loads(config.read_text()), 'project_names': {page.project: 'Renamed'}}))
+    assert state()['branch'] == '' and state()['project'] == 'Renamed'
+    assert page.eval('api("/api/search?q=Renamed").then(x=>x.hits[0].id)') == sid

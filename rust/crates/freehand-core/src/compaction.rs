@@ -5,7 +5,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -289,28 +291,29 @@ impl PendingCompaction {
     }
 }
 
-fn content_plain_text(content: Option<&Value>) -> String {
-    let Some(c) = content else {
-        return String::new();
-    };
-    if let Some(s) = c.as_str() {
-        return s.to_string();
-    }
-    if let Some(arr) = c.as_array() {
-        let mut out = String::new();
-        for part in arr {
-            if matches!(
-                part.get("type").and_then(|t| t.as_str()),
-                Some("text" | "input_text" | "output_text")
-            ) {
-                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                    out.push_str(t);
+fn content_plain_text(content: Option<&Value>) -> Cow<'_, str> {
+    match content {
+        Some(Value::String(s)) => Cow::Borrowed(s),
+        Some(Value::Array(parts)) => {
+            let mut out = Cow::Borrowed("");
+            for part in parts {
+                if matches!(
+                    part["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                ) {
+                    if let Some(t) = part["text"].as_str() {
+                        if out.is_empty() {
+                            out = Cow::Borrowed(t);
+                        } else {
+                            out.to_mut().push_str(t);
+                        }
+                    }
                 }
             }
+            out
         }
-        return out;
+        _ => Cow::Borrowed(""),
     }
-    String::new()
 }
 
 pub(crate) fn item_calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {
@@ -376,12 +379,12 @@ fn is_user_turn_start(item: &Value) -> bool {
 }
 
 #[derive(Debug, Clone)]
-pub struct PreparedCompaction {
+pub struct PreparedCompaction<'a> {
     pub cut_index: usize,
     pub previous_summary: String,
-    pub history: Vec<Value>,
-    pub split_prefix: Vec<Value>,
-    pub kept: Vec<Value>,
+    pub history: &'a [Value],
+    pub split_prefix: &'a [Value],
+    pub kept: &'a [Value],
 }
 
 /// Finds a safe cut boundary in `items` that keeps at least `keep_recent_tokens` of recent native
@@ -390,7 +393,7 @@ pub fn prepare_compaction(
     items: &[Value],
     keep_recent_tokens: u64,
     force_aggressive: bool,
-) -> Option<PreparedCompaction> {
+) -> Option<PreparedCompaction<'_>> {
     if items.len() < 2 {
         return None;
     }
@@ -475,13 +478,10 @@ pub fn prepare_compaction(
     let split = !is_user_turn_start(&items[cut]) && turn_start < cut;
 
     let history_end = if split { turn_start } else { cut };
-    let history = items[start..history_end].to_vec();
-    let split_prefix = if split {
-        items[turn_start..cut].to_vec()
-    } else {
-        Vec::new()
-    };
-    let kept = items[cut..].to_vec();
+    // The original transcript stays in memory until the entire checkpoint is accepted.
+    let history = &items[start..history_end];
+    let split_prefix = &items[history_end..cut];
+    let kept = &items[cut..];
 
     Some(PreparedCompaction {
         cut_index: cut,
@@ -494,7 +494,19 @@ pub fn prepare_compaction(
 
 /// Provider-neutral textual serialization of conversation items for the summarization prompt.
 pub fn serialize_items_for_summary(items: &[Value]) -> String {
-    let mut lines: Vec<String> = Vec::new();
+    let mut out = String::new();
+    append_summary_items(&mut out, items);
+    out
+}
+
+fn append_summary_items(out: &mut String, items: &[Value]) {
+    let start = out.len();
+    let mut line = |args: std::fmt::Arguments<'_>| {
+        if out.len() > start {
+            out.push_str("\n\n");
+        }
+        out.write_fmt(args).expect("writing to String");
+    };
     for item in items {
         let kind = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
@@ -508,16 +520,19 @@ pub fn serialize_items_for_summary(items: &[Value]) -> String {
                 .get("arguments")
                 .and_then(|v| v.as_str())
                 .unwrap_or("{}");
-            lines.push(format!("[Assistant tool call]: {name}({args})"));
+            line(format_args!("[Assistant tool call]: {name}({args})"));
             continue;
         }
         if kind == "function_call_output" || role == "tool" {
             let out_str = item
                 .get("output")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
+                .map(Cow::Borrowed)
                 .unwrap_or_else(|| content_plain_text(item.get("content")));
-            lines.push(format!("[Tool result]: {}", truncate_tool_text(&out_str)));
+            line(format_args!(
+                "[Tool result]: {}",
+                truncate_tool_text(&out_str)
+            ));
             continue;
         }
 
@@ -533,15 +548,18 @@ pub fn serialize_items_for_summary(items: &[Value]) -> String {
                             .get("input")
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "{}".into());
-                        lines.push(format!("[Assistant tool call]: {name}({inp})"));
+                        line(format_args!("[Assistant tool call]: {name}({inp})"));
                     }
                     "tool_result" => {
                         let res_txt = blk
                             .get("content")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
+                            .map(Cow::Borrowed)
                             .unwrap_or_else(|| content_plain_text(blk.get("content")));
-                        lines.push(format!("[Tool result]: {}", truncate_tool_text(&res_txt)));
+                        line(format_args!(
+                            "[Tool result]: {}",
+                            truncate_tool_text(&res_txt)
+                        ));
                     }
                     _ => {
                         if let Some(t) = blk.get("text").and_then(|v| v.as_str()) {
@@ -552,13 +570,13 @@ pub fn serialize_items_for_summary(items: &[Value]) -> String {
             }
             if !text_buf.trim().is_empty() {
                 let title_role = capitalize_role(if role.is_empty() { "user" } else { role });
-                lines.push(format!("[{title_role}]: {text_buf}"));
+                line(format_args!("[{title_role}]: {text_buf}"));
             }
         } else {
             let content = content_plain_text(item.get("content"));
             if !content.trim().is_empty() {
                 let title_role = capitalize_role(if role.is_empty() { "user" } else { role });
-                lines.push(format!("[{title_role}]: {content}"));
+                line(format_args!("[{title_role}]: {content}"));
             }
         }
 
@@ -567,12 +585,11 @@ pub fn serialize_items_for_summary(items: &[Value]) -> String {
                 if let Some(f) = tc.get("function") {
                     let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("bash");
                     let args = f.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                    lines.push(format!("[Assistant tool call]: {name}({args})"));
+                    line(format_args!("[Assistant tool call]: {name}({args})"));
                 }
             }
         }
     }
-    lines.join("\n\n")
 }
 
 fn truncate_tool_text(s: &str) -> String {
@@ -594,10 +611,9 @@ fn capitalize_role(role: &str) -> String {
 }
 
 pub fn build_summary_prompt(items: &[Value], previous_summary: &str, split: bool) -> String {
-    let mut prompt = format!(
-        "<conversation>\n{}\n</conversation>\n\n",
-        serialize_items_for_summary(items)
-    );
+    let mut prompt = String::from("<conversation>\n");
+    append_summary_items(&mut prompt, items);
+    prompt.push_str("\n</conversation>\n\n");
     if !previous_summary.trim().is_empty() {
         prompt.push_str("<previous-summary>\n");
         prompt.push_str(previous_summary.trim());
@@ -622,21 +638,7 @@ pub fn build_compacted_transcript_items(
         "{COMPACTION_PREFIX}{}{COMPACTION_SUFFIX}",
         summary_text.trim()
     );
-    let summary_item = match provider {
-        "openai-responses" | "azure" => json!({
-            "type": "message",
-            "role": "user",
-            "content": [{ "type": "input_text", "text": wrapped }]
-        }),
-        "anthropic" | "bedrock" | "azure-claude" | "vertex-claude" => json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": wrapped }]
-        }),
-        _ => json!({
-            "role": "user",
-            "content": wrapped
-        }),
-    };
+    let summary_item = crate::transcript::text_message(provider, wrapped);
 
     let is_anthropic_family = matches!(
         provider,

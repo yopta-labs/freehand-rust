@@ -241,7 +241,9 @@ impl SnapshotManager {
             fs::write(info_dir.join("exclude"), exclude)?;
 
             // Borrow project git object store zero-copy if inside a git repo
-            if let Ok(common_dir) = project_git_common_dir(&self.workdir) {
+            if let Some(common_dir) = crate::config::find_git_root(&self.workdir)
+                .and_then(|_| project_git_common_dir(&self.workdir).ok())
+            {
                 let obj_dir = common_dir.join("objects");
                 if obj_dir.is_dir() {
                     let alt_dir = shadow.join("objects").join("info");
@@ -309,7 +311,7 @@ impl SnapshotManager {
         let mut entries = self.try_entries()?;
         let shadow = self.ensure_repo()?;
         let short_label: String = label.chars().take(200).collect();
-        let before = match self.capture(&shadow, "before turn", MAX_TURN_BYTES) {
+        let before = match self.capture(&shadow, "before turn", MAX_TURN_BYTES, None) {
             Ok(capture) => capture,
             Err(err) => {
                 // A failed start must not make /undo silently select the previous successful turn.
@@ -356,6 +358,7 @@ impl SnapshotManager {
             &shadow,
             "after turn",
             MAX_TURN_BYTES.saturating_sub(last.bytes),
+            Some(&last.commit),
         ) {
             Ok(after) => after,
             Err(err) => {
@@ -381,6 +384,22 @@ impl SnapshotManager {
         &self,
         from_commit: Option<&str>,
         to_commit: Option<&str>,
+    ) -> Result<DiffReport> {
+        self.diff_report(from_commit, to_commit, true)
+    }
+
+    pub(crate) fn changed_files(&self, from: &str, to: &str) -> Result<Vec<ChangedFileInfo>> {
+        if from == to {
+            return Ok(Vec::new());
+        }
+        Ok(self.diff_report(Some(from), Some(to), false)?.files)
+    }
+
+    fn diff_report(
+        &self,
+        from_commit: Option<&str>,
+        to_commit: Option<&str>,
+        patch: bool,
     ) -> Result<DiffReport> {
         let Some(shadow) = &self.shadow_git else {
             return Ok(DiffReport::default());
@@ -421,6 +440,15 @@ impl SnapshotManager {
             }
             true
         });
+        let mut report = DiffReport {
+            commit: Some(from.to_owned()),
+            to: Some(to.to_owned()),
+            label: span[0].label.clone(),
+            ..Default::default()
+        };
+        if changes.is_empty() {
+            return Ok(report);
+        }
         let mut args = vec!["diff", "-z", "--numstat", "--no-renames", from];
         args.push(to);
         args.push("--");
@@ -440,7 +468,7 @@ impl SnapshotManager {
                 ),
             );
         }
-        let files = changes
+        report.files = changes
             .into_iter()
             .map(|(status, path)| {
                 let (binary, added, deleted) =
@@ -455,6 +483,10 @@ impl SnapshotManager {
             })
             .collect();
 
+        // Turn-end events only need the list. Generate the patch on demand in the review API.
+        if !patch {
+            return Ok(report);
+        }
         // A text patch can be much larger than the files. Bound memory before decoding UTF-8.
         const LIMIT: usize = 200_000;
         let mut git = self
@@ -480,14 +512,9 @@ impl SnapshotManager {
             patch.truncate(patch.floor_char_boundary(LIMIT));
         }
 
-        Ok(DiffReport {
-            commit: Some(from.to_string()),
-            to: Some(to.to_owned()),
-            files,
-            patch,
-            cut,
-            label: span[0].label.clone(),
-        })
+        report.patch = patch;
+        report.cut = cut;
+        Ok(report)
     }
 
     fn changed_paths(
@@ -496,6 +523,9 @@ impl SnapshotManager {
         from: &str,
         to: Option<&str>,
     ) -> Result<Vec<(String, String)>> {
+        if to == Some(from) {
+            return Ok(Vec::new());
+        }
         let mut args = vec!["diff", "-z", "--name-status", "--no-renames", from];
         args.extend(to);
         args.push("--");

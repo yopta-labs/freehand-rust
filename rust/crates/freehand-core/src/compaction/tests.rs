@@ -259,3 +259,43 @@ async fn enabling_threshold_after_restart_uses_only_the_measured_prefix() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn borrowed_checkpoint_keeps_the_same_prompt_and_provider_messages() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut tm = TranscriptManager::load_or_init(tmp.path())?;
+    let items = [
+        json!({"role":"user", "content":[{"type":"input_text","text":"Проверка"}]}),
+        json!({"type":"function_call", "name":"bash", "call_id":"a", "arguments":"{}"}),
+        json!({"type":"function_call_output", "call_id":"a", "output":"ok"}),
+        json!({"role":"assistant", "content":"done"}),
+        json!({"role":"user", "content":"next"}),
+    ];
+    let plan = prepare_compaction(&items, 1, false).unwrap();
+    assert!(std::ptr::eq(plan.history, &items[..4]));
+    assert!(std::ptr::eq(plan.kept, &items[4..]));
+    let text = build_summary_prompt(plan.history, "earlier", false);
+    assert_eq!(
+        text,
+        format!(
+            "<conversation>\n[User]: Проверка\n\n[Assistant tool call]: bash({{}})\n\n\
+        [Tool result]: ok\n\n[Assistant]: done\n</conversation>\n\n\
+        <previous-summary>\nearlier\n</previous-summary>\n\n{COMPACTION_FORMAT}"
+        )
+    );
+    for provider in [
+        "openai-responses",
+        "openai-chat",
+        "azure",
+        "anthropic",
+        "bedrock",
+        "vertex-claude",
+    ] {
+        tm.push_user_message(provider, &text, &[]);
+        assert_eq!(
+            tm.items.pop().unwrap(),
+            crate::transcript::text_message(provider, text.clone())
+        );
+    }
+    Ok(())
+}

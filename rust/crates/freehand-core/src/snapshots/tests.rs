@@ -659,3 +659,59 @@ async fn warming_index_never_freezes_the_baseline_before_the_turn() -> Result<()
     assert_eq!(fs::read_to_string(file)?, "later user edits");
     Ok(())
 }
+
+#[tokio::test]
+async fn empty_and_unchanged_turns_remain_distinct_undo_points() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let first = s.checkpoint("empty")?.unwrap();
+    let (a, b) = s.finish_checkpoint()?.unwrap();
+    assert_eq!(a, first.commit);
+    assert_eq!(a, b);
+    assert!(pinned(&s, &a));
+    let second = s.checkpoint("create")?.unwrap();
+    assert_ne!(second.commit, a);
+    let file = s.workdir.join(".hidden");
+    fs::write(&file, "keep")?;
+    let (from, to) = s.finish_checkpoint()?.unwrap();
+    assert_ne!(from, to);
+    assert_eq!(s.diff_commits(None, None)?.files[0].path, ".hidden");
+    s.checkpoint("no edit")?;
+    let (a, b) = s.finish_checkpoint()?.unwrap();
+    assert_eq!(a, b);
+    assert!(s.undo(false)?.files.is_empty());
+    assert_eq!(fs::read_to_string(&file)?, "keep");
+    s.undo(false)?;
+    assert!(!file.exists());
+    assert_eq!(s.load_entries().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_fast_path_does_not_trust_a_shared_shadow_index() -> Result<()> {
+    let _guard = env_lock().lock().await;
+    let (_tmp, s) = fixture()?;
+    let other = session(&s.workdir, "second")?;
+    let file = s.workdir.join("file");
+    fs::write(&file, "original")?;
+    s.checkpoint("delete all")?;
+    fs::remove_file(&file)?;
+    // Another session has already captured the post-edit state. A clean private
+    // index is not evidence that the first session didn't change anything.
+    let empty = other.checkpoint("empty")?.unwrap();
+    let repo = s.shadow_git.as_ref().unwrap();
+    assert!(s.run_git(repo, &["ls-tree", &empty.commit])?.is_empty());
+    other.finish_checkpoint()?;
+    let (a, b) = s.finish_checkpoint()?.unwrap();
+    assert_ne!(a, b);
+    assert_eq!(s.diff_commits(None, None)?.files[0].status, "D");
+    fs::write(&file, "previous")?;
+    s.checkpoint("modify")?;
+    fs::write(&file, "later")?;
+    other.checkpoint("already changed")?;
+    other.finish_checkpoint()?;
+    let (a, b) = s.finish_checkpoint()?.unwrap();
+    assert_ne!(a, b);
+    assert_eq!(s.diff_commits(None, None)?.files[0].status, "M");
+    Ok(())
+}

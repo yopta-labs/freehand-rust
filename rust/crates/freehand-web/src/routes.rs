@@ -7,6 +7,7 @@ use crate::html_preview::{is_html_file, HtmlPreviewHub};
 use crate::security::{
     api_error, apply_security_headers, bad_host_response, SecurityGate, TICKET_TTL,
 };
+use crate::session_index::{SessionIndex, Summary};
 use crate::workbench::{
     cleanup_workspace, compute_connection_credential, compute_models_scope, config_problem,
     connection_models, connections_with_signin, create_new_worktree, discover_models_for_config,
@@ -63,6 +64,7 @@ pub const MAX_IMAGE_INPUT_BYTES: usize = 20_000_000;
 pub struct AppState {
     pub security: SecurityGate,
     pub hub: ControllerHub,
+    pub(crate) sessions: SessionIndex,
     pub workbench_state: WorkbenchStateStore,
     pub terminals: TerminalHub,
     pub html_previews: HtmlPreviewHub,
@@ -363,7 +365,7 @@ async fn handle_state(
     {
         SnapshotManager::warm_project(dir);
     }
-    let all_sessions = list_all_sessions();
+    let all_sessions = st.sessions.list();
     let mut pinned = Vec::new();
     let mut no_project_rows = Vec::new();
     let mut no_project_archived = 0usize;
@@ -408,20 +410,21 @@ async fn handle_state(
         .as_ref()
         .map(|c| find_git_root(c).unwrap_or_else(|| c.clone()));
 
-    for (path_str, (rows, arch_cnt)) in &by_project {
-        let p = Path::new(path_str);
-        let name = project_label(&user_cfg, path_str);
+    for (path_str, (rows, arch_cnt)) in by_project {
+        let p = Path::new(&path_str);
+        let name = project_label(&user_cfg, &path_str);
         if active_proj_path.as_ref().map(|ap| ap == p).unwrap_or(false) {
             current_sessions = rows.clone();
         }
-        project_groups.push(json!({
+        let mut group = json!({
             "path": path_str,
             "name": name,
             "missing": !p.exists(),
-            "sessions": rows,
             "count": rows.len(),
             "archived": arch_cnt,
-        }));
+        });
+        group["sessions"] = Value::Array(rows);
+        project_groups.push(group);
     }
     if no_proj {
         current_sessions = no_project_rows.clone();
@@ -471,7 +474,7 @@ async fn handle_state(
         .and_then(|c| find_git_root(c))
         .is_some();
 
-    json_ok(json!({
+    let mut state = json!({
         "version": VERSION,
         "message_modes": ["steer", "queue"],
         "cwd": resolved_cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -479,12 +482,10 @@ async fn handle_state(
             "path": null,
             "name": "No project",
             "missing": false,
-            "sessions": no_project_rows,
             "count": no_project_rows.len(),
             "archived": no_project_archived,
         },
         "home": freehand_home().to_string_lossy(),
-        "sessions": current_sessions,
         "image_input_max": MAX_IMAGE_INPUT_BYTES,
         "image_max_bytes": image_budget(eff_conn.get("image_max_bytes")),
         "model": model,
@@ -494,9 +495,7 @@ async fn handle_state(
         "connection": active_conn,
         "connection_names": connection_names,
         "connection_icons": connection_icons,
-        "projects": project_groups,
         "projects_total": project_groups.len(),
-        "pinned": pinned,
         "trust": trust,
         "project": active_proj_path.map(|p| p.to_string_lossy().to_string()),
         "efforts": md.efforts,
@@ -505,7 +504,13 @@ async fn handle_state(
         "show_thinking": user_cfg.show_thinking.unwrap_or_else(|| "titles".into()),
         "ready": ready,
         "git": is_git,
-    }))
+    });
+    // json! serializes embedded Values again, cloning every field of the sidebar.
+    state["no_project"]["sessions"] = Value::Array(no_project_rows);
+    state["sessions"] = Value::Array(current_sessions);
+    state["projects"] = Value::Array(project_groups);
+    state["pinned"] = Value::Array(pinned);
+    json_ok(state)
 }
 
 async fn handle_models(
@@ -598,9 +603,9 @@ async fn handle_sidebar(
         for p in user_cfg.projects.keys() {
             by_proj.entry(p.clone()).or_insert((0, 0));
         }
-        for s in list_all_sessions() {
-            if let Some(proj) = s.record.project {
-                let entry = by_proj.entry(proj).or_insert((0, 0));
+        for s in st.sessions.list() {
+            if let Some(proj) = &s.record.project {
+                let entry = by_proj.entry(proj.clone()).or_insert((0, 0));
                 if s.record.archived {
                     entry.1 += 1;
                 } else {
@@ -650,7 +655,9 @@ async fn handle_sidebar(
     };
 
     let mut branches = HashMap::new();
-    let all_rows: Vec<Value> = list_all_sessions()
+    let all_rows: Vec<_> = st
+        .sessions
+        .list()
         .into_iter()
         .filter(|s| {
             if s.record.archived {
@@ -662,28 +669,23 @@ async fn handle_sidebar(
                 None => true,
             }
         })
-        .map(|s| session_to_row(&s, st.hub.activity(&s.id), &user_cfg, &mut branches))
         .collect();
-
     let total = all_rows.len();
-    let matched: Vec<Value> = all_rows
+    let matched: Vec<_> = all_rows
         .into_iter()
-        .filter(|r| {
+        .filter(|s| {
             query.is_empty()
-                || r.get("title")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&query)
-                || r.get("id")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&query)
+                || s.title().to_lowercase().contains(&query)
+                || s.id.to_lowercase().contains(&query)
         })
         .collect();
     let matches = matched.len();
-    let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+    let page: Vec<Value> = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|s| session_to_row(&s, st.hub.activity(&s.id), &user_cfg, &mut branches))
+        .collect();
     json_ok(json!({
         "rows": page,
         "total": total,
@@ -703,7 +705,9 @@ async fn handle_archived(
     let target_path = q.get("path").cloned();
     let user_cfg = UserConfig::load();
     let mut branches = HashMap::new();
-    let hits: Vec<Value> = list_all_sessions()
+    let hits: Vec<Value> = st
+        .sessions
+        .list()
         .into_iter()
         .filter(|s| {
             s.record.archived
@@ -898,48 +902,45 @@ async fn handle_search(
         .get("q")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let mut hits = Vec::new();
-    let user_cfg = UserConfig::load();
-    if !term.is_empty() {
+    if term.is_empty() || term.contains('\n') {
+        return json_ok(json!({"hits": [], "projects": []}));
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _stop = cancel.clone().drop_guard();
+    match tokio::task::spawn_blocking(move || {
+        let user_cfg = UserConfig::load();
+        let finder = memchr::memmem::Finder::new(&term);
         let mut branches = HashMap::new();
-        for s in list_all_sessions() {
-            if hits.len() >= 40 {
+        let mut hits = Vec::new();
+        for s in st.sessions.list() {
+            if hits.len() == 40 || cancel.is_cancelled() {
                 break;
             }
-            let mut row = session_to_row(&s, st.hub.activity(&s.id), &user_cfg, &mut branches);
-            let proj_str = row
-                .get("project")
-                .and_then(|p| p.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if s.record.title.to_lowercase().contains(&term) || proj_str.contains(&term) {
-                row["line"] = json!(s.record.title);
-                hits.push(row);
+            let project = session_project(&s, &user_cfg);
+            let line = if s.record.title.to_lowercase().contains(&term)
+                || project.to_lowercase().contains(&term)
+            {
+                s.record.title.clone()
+            } else if let Some(line) = st.sessions.matching_line(&s, &term, &finder, &cancel) {
+                line
+            } else {
                 continue;
-            }
-            let j_path = s.dir.join("log").join("journal.jsonl");
-            if let Ok(raw) = fs::read_to_string(&j_path) {
-                if raw.to_lowercase().contains(&term) {
-                    let matched_line = build_rich_history(&s.dir).into_iter().find_map(|ev| {
-                        let ty = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        if matches!(ty, "user" | "assistant") {
-                            let txt = ev.get("text").and_then(|t| t.as_str())?;
-                            txt.lines()
-                                .find(|ln| ln.to_lowercase().contains(&term))
-                                .map(|ln| ln.trim().chars().take(120).collect::<String>())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(line) = matched_line {
-                        row["line"] = json!(line);
-                        hits.push(row);
-                    }
-                }
-            }
+            };
+            let mut row = session_to_row(&s, st.hub.activity(&s.id), &user_cfg, &mut branches);
+            row["line"] = Value::String(line);
+            hits.push(row);
         }
+        hits
+    })
+    .await
+    {
+        Ok(hits) => json_ok(json!({ "hits": hits, "projects": [] })),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "search_failed",
+            "Could not search conversations.",
+        ),
     }
-    json_ok(json!({ "hits": hits, "projects": [] }))
 }
 
 async fn handle_files(
@@ -1848,7 +1849,8 @@ async fn handle_workbench_get(
                 })
                 .map(|s| {
                     let activity @ (since, _) = st.hub.activity(&s.id);
-                    let mut row = session_to_row(&s, activity, &user_cfg, &mut branches);
+                    let summary = Summary::new(&s, s.updated_ts());
+                    let mut row = session_to_row(&summary, activity, &user_cfg, &mut branches);
                     row["cost"] = json!(s.meta.cost_usd);
                     row["cost_known"] = json!(s.meta.cost_known);
                     row["model"] = json!(s.config.model);
@@ -1859,7 +1861,7 @@ async fn handle_workbench_get(
                     row["input"] = json!(s.meta.input_tokens);
                     row["output"] = json!(s.meta.output_tokens);
                     row["status"] = json!(if since.is_some() { "running" } else { "idle" });
-                    row["seen"] = json!(s.updated_ts());
+                    row["seen"] = json!(summary.updated);
                     row["summary"] = json!(s.record.title);
                     if action == "tasks" && since.is_none() {
                         if let Some(marker) = fs::read(s.dir.join(".state/workbench.json"))
@@ -3924,18 +3926,23 @@ fn project_label<'a>(cfg: &'a UserConfig, path: &'a str) -> &'a str {
         .unwrap_or(path)
 }
 
+fn session_project<'a>(s: &'a Summary, cfg: &'a UserConfig) -> &'a str {
+    s.record
+        .project
+        .as_deref()
+        .map(|p| project_label(cfg, p))
+        .unwrap_or("No project")
+}
+
 fn session_to_row(
-    s: &SessionHandle,
+    s: &Summary,
     (since, questions): (Option<f64>, bool),
     cfg: &UserConfig,
     branches: &mut HashMap<String, String>,
 ) -> Value {
-    let proj_name = s
-        .record
-        .project
-        .as_deref()
-        .map(|p| project_label(cfg, p))
-        .unwrap_or("No project");
+    let proj_name = session_project(s, cfg);
+    // HEAD (including a linked worktree's HEAD), labels and runtime activity can
+    // all change without touching the session. Deduplicate only within this response.
     let branch = s
         .record
         .cwd
@@ -3947,15 +3954,15 @@ fn session_to_row(
                 .as_str()
         })
         .unwrap_or_default();
-    let updated = s.updated_ts();
+    let updated = s.updated;
     json!({
         "id": s.id,
-        "title": if s.record.title.is_empty() { "New conversation" } else { &s.record.title },
+        "title": s.title(),
         "updated": updated,
         "asked": updated,
         "project": proj_name,
         "branch": branch,
-        "calls": s.meta.turn,
+        "calls": s.calls,
         "busy": since.is_some(),
         "has_questions":questions,
         "since": since,

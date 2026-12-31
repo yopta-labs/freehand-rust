@@ -8,6 +8,7 @@ pub mod pty_terminal;
 pub mod routes;
 pub mod security;
 mod selection;
+mod session_index;
 pub mod sqlite_state;
 mod updates;
 pub mod workbench;
@@ -94,6 +95,7 @@ pub async fn start_web_server(opts: WebServerOptions) -> Result<RunningWebServer
     let state = Arc::new(AppState {
         security,
         hub: ControllerHub::default(),
+        sessions: Default::default(),
         workbench_state: WorkbenchStateStore::load(),
         terminals: TerminalHub::default(),
         html_previews: HtmlPreviewHub::default(),

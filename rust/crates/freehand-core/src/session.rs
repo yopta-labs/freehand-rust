@@ -933,7 +933,6 @@ impl SessionHandle {
         ];
         candidates
             .iter()
-            .filter(|p| p.exists())
             .map(|p| file_mtime_f64(p))
             .fold(self.record.created, f64::max)
     }
@@ -977,11 +976,9 @@ pub fn list_all_sessions() -> Vec<SessionHandle> {
             }
         }
     }
-    out.sort_by(|a, b| {
-        b.updated_ts()
-            .partial_cmp(&a.updated_ts())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // Reading the same filesystem timestamps inside a sort comparator costs O(n log n)
+    // stats and can even break the ordering if a worker updates its session mid-sort.
+    out.sort_by_cached_key(|s| std::cmp::Reverse(s.updated_ts().to_bits()));
     out
 }
 

@@ -1749,13 +1749,13 @@ struct TurnBoundary {
     at: f64,
 }
 
-fn strip_context_prefix(text: &str) -> String {
+pub(crate) fn strip_context_prefix(text: &str) -> &str {
     if text.starts_with("<context>") {
         if let Some((_, rest)) = text.split_once("</context>") {
-            return rest.trim().to_string();
+            return rest.trim();
         }
     }
-    text.to_string()
+    text
 }
 
 // Keep only a lightweight turn index for pagination. Deserializing ignored fields

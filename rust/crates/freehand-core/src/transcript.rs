@@ -592,6 +592,26 @@ impl TranscriptManager {
     }
 }
 
+// A summary can be as large as the entire transcript. Move its text into the wire
+// message rather than reopening the transcript just to construct a temporary turn.
+pub(crate) fn text_message(provider: &str, text: String) -> Value {
+    let mut message = json!({"role":"user"});
+    let block = match provider {
+        "openai-responses" | "azure" => {
+            message["type"] = json!("message");
+            "input_text"
+        }
+        "anthropic" | "bedrock" | "azure-claude" | "vertex-claude" => "text",
+        _ => {
+            message["content"] = Value::String(text);
+            return message;
+        }
+    };
+    message["content"] = json!([{"type":block}]);
+    message["content"][0]["text"] = Value::String(text);
+    message
+}
+
 pub(crate) fn tool_result(provider: &str, call_id: &str, output: &str) -> Value {
     match provider {
         "openai-responses" | "azure" => {
