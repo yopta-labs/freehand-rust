@@ -1787,7 +1787,7 @@ async fn handle_check(
         api_key_env: resolved_key_env,
         effort: Some(effort),
     })?;
-    session.config.max_turns = 4;
+    session.config.max_turns = Some(4);
     let _ = session.save_config();
 
     let sess_dir = session.dir.clone();

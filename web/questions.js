@@ -1,7 +1,14 @@
 // A question is not the composer: changing conversations must not move either draft into the other.
 // Keep unsent answers in this window only. Server snapshots never contain other windows' drafts.
 const questionCards = (() => {
-  const drafts = new Map();
+  const drafts = new Map(), client = crypto.randomUUID();
+  let revision = 0;
+  function report(session, check) {
+    const ids = [];
+    for (const [id, draft] of drafts) if (draft.session === session && draft.active) ids.push(id);
+    api(`/api/sessions/${session}/questions/drafts`, { client, revision: ++revision, ids, check })
+      .catch(e => { if (view.session === session) toast(e.message); });
+  }
   const text = (tag, value) => {
     const node = el(tag, "", value);
     node.setAttribute("translate", "no");
@@ -32,7 +39,12 @@ const questionCards = (() => {
     const answers = () => questions.map((q, i) => q.options[draft.choices[i]] ?? (draft.written[i] || "").trim());
     const changed = () => {
       drafts.set(id, draft);
-      send.disabled = !answers().every(Boolean) || skip.disabled;
+      const values = answers(), active = values.some(Boolean);
+      send.disabled = !values.every(Boolean) || skip.disabled;
+      if (active !== Boolean(draft.active)) {
+        draft.active = active;
+        report(session);
+      }
     };
     questions.forEach((q, i) => {
       const field = el("fieldset"), title = text("legend", q.title), options = el("div", "question-options");
@@ -101,7 +113,7 @@ const questionCards = (() => {
     return form;
   }
 
-  return (state) => {
+  function draw(state) {
     const root = $("questions"), groups = state?.questions || [];
     const wanted = new Set(groups.map(g => g.id));
     for (const [id, draft] of drafts) {
@@ -122,5 +134,7 @@ const questionCards = (() => {
         root.scrollTop = 0;
       }
     }
-  };
+  }
+  draw.report = report;
+  return draw;
 })();

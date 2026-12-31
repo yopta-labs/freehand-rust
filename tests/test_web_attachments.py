@@ -58,3 +58,51 @@ def test_only_acknowledged_previews_are_released_when_leaving_a_chat(page):
     assert page.eval('revoked.includes(sent) && !revoked.includes(unsent)')
     page.eval('openSession(oldId)')
     assert page.eval('view.images[0].url === unsent && !revoked.includes(unsent)')
+
+
+def test_missing_file_url_is_not_replayed_to_responses(page):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received = []
+
+    class Responses(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            received.append(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['input'])
+            output = [dict(type='message', role='assistant', content=[dict(type='output_text', text='Done')])]
+            event = dict(type='response.completed', response=dict(output=output))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            sid = page.create_session()
+            folder = page.home / 'sessions' / sid
+            cfg = folder / 'config.json'
+            data = json.loads(cfg.read_text(encoding='utf-8'))
+            data.update(api_base=f'http://127.0.0.1:{server.server_port}/v1', mid_turn_steering=False)
+            cfg.write_text(json.dumps(data), encoding='utf-8')
+            url = (folder / 'images' / 'missing.png').as_uri()
+            transcript = folder / 'transcript.json'
+            old = dict(type='message', role='user', content=[dict(type='input_text', text='old'),
+                                                            dict(type='input_image', image_url=url)])
+            transcript.write_text(json.dumps(dict(items=[old])), encoding='utf-8')
+            page.eval(f'openSession("{sid}")')
+            page.eval("setInput('continue'); void send()")
+            page.wait_for('!view.state.busy && view.state.model_calls === 1')
+            assert len(received) == 1
+            assert received[0][0]['content'] == old['content'][:1]
+            assert received[0][-1]['content'][0]['text'] == 'continue'
+            assert json.loads(transcript.read_text(encoding='utf-8'))['items'][0] == old
+            assert page.tab.locator('.image-warning').count() == 1
+            page.eval(f'openSession("{sid}")')
+            assert page.tab.locator('.image-warning').count() == 1
+        finally:
+            server.shutdown()

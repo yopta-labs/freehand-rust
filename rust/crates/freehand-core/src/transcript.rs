@@ -401,33 +401,25 @@ impl TranscriptManager {
         for item in &mut self.items[start..] {
             if item["role"] == "user" {
                 visit_images(&mut item["content"], &mut |url| {
-                    if url.starts_with("data:")
-                        || url.starts_with("freehand-image:")
-                        || url.starts_with("http://")
-                        || url.starts_with("https://")
-                    {
-                        return None;
+                    if !is_local_path(url) {
+                        return ImageAction::Keep;
                     }
-                    let project = workdir.get_or_insert_with(|| {
-                        let cfg: Value = crate::session::read_optional_json(
-                            &self.session_dir.join("config.json"),
-                        )
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                        cfg["workdir"]
-                            .as_str()
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| self.session_dir.clone())
-                    });
+                    let project = workdir.get_or_insert_with(|| image_workdir(&self.session_dir));
                     freeze_path(url, &self.session_dir, project)
+                        .map_or(ImageAction::Keep, ImageAction::Replace)
                 });
             }
         }
     }
 
     pub fn materialize_for_wire(&self) -> Cow<'_, [Value]> {
-        if !self.items.iter().any(|item| {
+        self.wire_images(false).0
+    }
+
+    /// Local paths are valid in the editable transcript, never on the wire. Retry missing paths on
+    /// each request so restoring the file fixes a saved chat without rewriting its history.
+    pub(crate) fn wire_images(&self, inline_only: bool) -> (Cow<'_, [Value]>, usize) {
+        let has_images = |item: &Value| {
             item["role"] == "user"
                 && item["content"].as_array().is_some_and(|blocks| {
                     blocks.iter().any(|b| {
@@ -437,23 +429,60 @@ impl TranscriptManager {
                         )
                     })
                 })
-        }) {
-            return Cow::Borrowed(&self.items);
+        };
+        if !self.items.iter().any(has_images) {
+            return (Cow::Borrowed(&self.items), 0);
         }
         let blobs = self.session_dir.join("image-blobs");
+        let mut workdir = None;
+        let mut skipped = 0;
         let mut items = self.items.clone();
         for item in &mut items {
             if item["role"] == "user" {
-                visit_images(&mut item["content"], &mut |url| {
-                    let digest = url.strip_prefix("freehand-image:")?;
-                    let bytes = verified_image_blob(&blobs, digest)?;
-                    let mime = image_mime(&bytes)?;
+                let omitted = visit_images(&mut item["content"], &mut |url| {
+                    if url.starts_with("data:") {
+                        return if valid_inline_image(url) {
+                            ImageAction::Keep
+                        } else {
+                            ImageAction::Skip
+                        };
+                    }
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        return if inline_only {
+                            ImageAction::Skip
+                        } else {
+                            ImageAction::Keep
+                        };
+                    }
+                    let frozen = if is_local_path(url) {
+                        let project =
+                            workdir.get_or_insert_with(|| image_workdir(&self.session_dir));
+                        freeze_path(url, &self.session_dir, project)
+                    } else {
+                        None
+                    };
+                    let bytes = frozen
+                        .as_deref()
+                        .unwrap_or(url)
+                        .strip_prefix("freehand-image:")
+                        .and_then(|digest| verified_image_blob(&blobs, digest));
+                    let Some(bytes) = bytes else {
+                        return ImageAction::Skip;
+                    };
+                    let Some(mime) = image_mime(&bytes) else {
+                        return ImageAction::Skip;
+                    };
                     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    Some(format!("data:{mime};base64,{data}"))
+                    ImageAction::Replace(format!("data:{mime};base64,{data}"))
                 });
+                if omitted > 0 && item["content"].as_array().is_some_and(Vec::is_empty) {
+                    // Preserve offsets used by provider handoff without sending an empty block array.
+                    item["content"] = Value::String(String::new());
+                }
+                skipped += omitted;
             }
         }
-        Cow::Owned(items)
+        (Cow::Owned(items), skipped)
     }
 
     pub fn push_user_message(&mut self, provider: &str, text: &str, image_data_urls: &[String]) {
@@ -802,27 +831,70 @@ pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn visit_images(content: &mut Value, convert: &mut impl FnMut(&str) -> Option<String>) {
-    let Some(blocks) = content.as_array_mut() else {
-        return;
+fn image_workdir(session: &Path) -> PathBuf {
+    crate::session::read_optional_json::<Value>(&session.join("config.json"))
+        .ok()
+        .flatten()
+        .and_then(|cfg| cfg["workdir"].as_str().map(PathBuf::from))
+        .unwrap_or_else(|| session.to_path_buf())
+}
+
+fn valid_inline_image(url: &str) -> bool {
+    let Some((mime, data)) = url
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(";base64,"))
+    else {
+        return false;
     };
-    for block in blocks {
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .is_ok_and(|bytes| image_mime(&bytes) == Some(mime))
+}
+
+fn is_local_path(url: &str) -> bool {
+    !["data:", "freehand-image:", "http://", "https://"]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+}
+
+enum ImageAction {
+    Keep,
+    Replace(String),
+    Skip,
+}
+
+fn visit_images(content: &mut Value, convert: &mut impl FnMut(&str) -> ImageAction) -> usize {
+    let Some(blocks) = content.as_array_mut() else {
+        return 0;
+    };
+    let mut skipped = 0;
+    blocks.retain_mut(|block| {
         if block["type"] == "tool_result" {
-            visit_images(&mut block["content"], convert);
-            continue;
+            skipped += visit_images(&mut block["content"], convert);
+            return true;
+        }
+        let input = block["type"] == "input_image";
+        if input && block["file_id"].is_string() && block.get("image_url").is_none() {
+            return true;
         }
         let source = match block["type"].as_str() {
             Some("input_image" | "image_url") => &mut block["image_url"],
             Some("image") if block["source"]["type"] == "url" => &mut block["source"],
-            _ => continue,
+            _ => return true,
         };
-        let Some(url) = source.as_str().or_else(|| source["url"].as_str()) else {
-            continue;
+        let url = source
+            .as_str()
+            .or_else(|| source["url"].as_str())
+            .unwrap_or_default();
+        let new_url = match convert(url) {
+            ImageAction::Keep => return true,
+            ImageAction::Skip => {
+                skipped += 1;
+                return false;
+            }
+            ImageAction::Replace(url) => url,
         };
-        let Some(new_url) = convert(url) else {
-            continue;
-        };
-        if source.is_string() {
+        if source.is_string() || input {
             *source = Value::String(new_url);
         } else if source["type"] == "url" && new_url.starts_with("data:") {
             if let Some((mime, data)) = parse_data_url(&new_url) {
@@ -831,7 +903,9 @@ fn visit_images(content: &mut Value, convert: &mut impl FnMut(&str) -> Option<St
         } else {
             source["url"] = Value::String(new_url);
         }
-    }
+        true
+    });
+    skipped
 }
 
 fn read_local_image(path: &Path) -> Option<Vec<u8>> {

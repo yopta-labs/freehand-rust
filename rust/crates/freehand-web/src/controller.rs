@@ -91,6 +91,7 @@ pub struct ControllerInner {
     pub(crate) pending: Option<freehand_core::config::SessionConfig>,
     live_steers: VecDeque<QueuedMessage>,
     questions: Vec<questions::Group>,
+    draft_poll: Option<questions::DraftPoll>,
     claimed: Option<QueuedMessage>,
     outbox: crate::outbox::Outbox,
     pub cancel: Option<CancellationToken>,
@@ -239,6 +240,7 @@ impl SessionController {
                 pending: None,
                 live_steers: VecDeque::new(),
                 questions: Vec::new(),
+                draft_poll: None,
                 cancel: None,
                 doing: None,
                 retry: None,
@@ -610,6 +612,10 @@ impl SessionController {
             let ctrl_for_events = Arc::clone(&self);
             let relay = tokio::spawn(async move {
                 while let Some(aev) = ev_rx.recv().await {
+                    if matches!(&aev, AgentEvent::TurnEnd {status,..} if matches!(status.as_str(), "replied"|"done"))
+                    {
+                        ctrl_for_events.check_question_drafts().await;
+                    }
                     ctrl_for_events.handle_turn_event(aev, queue_id.as_deref());
                 }
             });
@@ -637,6 +643,7 @@ impl SessionController {
             }
 
             if let Err(err) = turn_res {
+                self.inner.lock().unwrap().clear_questions();
                 last_problem = Some(err.to_string());
                 let st = self.state_json();
                 self.emit(json!({
@@ -861,6 +868,9 @@ impl SessionController {
                 }
                 self.emit(ev);
             }
+            AgentEvent::ImageWarning => {
+                self.emit(json!({"type":"image_warning"}));
+            }
             AgentEvent::SnapshotWarning { detail } => {
                 self.emit(json!({"type":"snapshot_warning", "detail":detail}));
             }
@@ -936,12 +946,11 @@ impl SessionController {
                     g.retry = None;
                     g.transport_notice = None;
                     g.said.clear();
-                    if !matches!(status.as_str(), "replied" | "done") {
-                        g.clear_questions();
-                    }
                     g.suggestion_turn = if matches!(status.as_str(), "replied" | "done") {
+                        g.finish_questions();
                         Some(uuid::Uuid::new_v4().simple().to_string())
                     } else {
+                        g.clear_questions();
                         None
                     };
                     (g.session.dir.clone(), g.suggestion_turn.clone())
@@ -2063,6 +2072,7 @@ fn parse_journal(
                     "at": at,
                 }));
             }
+            "image_warning" => events.push(json!({"type":"image_warning", "at":at})),
             "snapshot_warning" => events.push(json!({
                 "type": "snapshot_warning", "detail": v["detail"], "at": at,
             })),

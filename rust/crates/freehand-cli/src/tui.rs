@@ -688,6 +688,9 @@ impl TuiApp {
                     "Transport fallback: {message} ({detail})"
                 )));
             }
+            AgentEvent::ImageWarning => self.entries.push(ChatEntry::Notice(
+                "Some images could not be sent. Reattach them if needed.".into(),
+            )),
             AgentEvent::SnapshotWarning { detail } => {
                 self.entries.push(ChatEntry::Notice(format!(
                     "File Undo unavailable for this turn. {detail}"

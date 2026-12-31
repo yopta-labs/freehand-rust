@@ -861,7 +861,7 @@ function paceFrame(now) {
 // result, never retain a delta sequence, a state snapshot or a discarded attempt. More complex edits
 // (including interleaved user messages) stay mounted until we have the authoritative journal on reload.
 const JOURNAL_ONLY = new Set(["retry", "transport_fallback", "context_edit", "compaction_start", "compaction",
-  "interrupt", "finish", "returned", "shared", "shell", "snapshot_warning", "turn_resume"]);
+  "interrupt", "finish", "returned", "shared", "shell", "snapshot_warning", "image_warning", "turn_resume"]);
 
 function rememberBlock(block) {
   view.recording?.events.push({ ...block, at: view.clock / 1000 });
@@ -2159,6 +2159,9 @@ function showEvent(ev) {
       closeBlocks();
       endGroup();
       if (ev.summary.trim()) add(sayNode(ev.summary, "say finish"));
+      break;
+    case "image_warning":
+      add(el("div", "note image-warning", "Some images could not be sent. Reattach them if needed."));
       break;
     case "snapshot_warning": {
       const note = el("div", "note snapshot-warning");
@@ -4504,6 +4507,10 @@ async function openSession(id, carry = false, onOpen) {
         return;
       }
       const ev = JSON.parse(message.data);
+      if (ev.type === "question_drafts") {
+        questionCards.report(id, ev.check);
+        return;
+      }
       if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
       if (ev.type === "hello") {
         if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state });

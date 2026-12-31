@@ -5,14 +5,18 @@ use crate::selection::{self, Selection};
 use anyhow::{ensure, Context, Result};
 use freehand_core::questions::{Host, Question, Request, Response};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
 pub(super) struct Group {
     id: String,
     questions: Vec<Question>,
     waiting: Option<oneshot::Sender<Value>>,
     scope: String,
+    drafts: HashMap<Uuid, (u64, bool)>,
 }
 
 impl ControllerInner {
@@ -25,6 +29,12 @@ impl ControllerInner {
                 })
             })
             .collect()
+    }
+
+    pub(super) fn finish_questions(&mut self) {
+        self.questions.retain(|group| {
+            group.waiting.is_some() || group.drafts.values().any(|(_, active)| *active)
+        });
     }
 
     pub(crate) fn clear_questions(&mut self) {
@@ -66,6 +76,7 @@ impl Host for SessionController {
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     questions,
                     waiting: None,
+                    drafts: HashMap::new(),
                     scope,
                 });
                 (g.questions.len() - 1, wait)
@@ -85,7 +96,80 @@ impl Host for SessionController {
     }
 }
 
+pub(super) struct DraftPoll {
+    check: String,
+    replies: mpsc::Sender<Uuid>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftReport {
+    client: String,
+    revision: u64,
+    ids: Vec<String>,
+    check: Option<String>,
+}
+
 impl SessionController {
+    // Draft contents stay in the window. Keep separate revisions so a slow request, an empty
+    // second window or a chat switch cannot discard another window's unfinished answers.
+    pub(crate) fn question_drafts(&self, body: Value) -> Result<()> {
+        let report: DraftReport = serde_json::from_value(body)?;
+        let client = Uuid::parse_str(&report.client)?;
+        ensure!(report.ids.len() <= 3, "Invalid question groups");
+        let mut g = self.inner.lock().unwrap();
+        if report.check.is_some()
+            && g.draft_poll.as_ref().map(|p| &p.check) != report.check.as_ref()
+        {
+            return Ok(());
+        }
+        for group in &mut g.questions {
+            if group.drafts.len() >= 64 && !group.drafts.contains_key(&client) {
+                continue;
+            }
+            let state = group.drafts.entry(client).or_default();
+            if report.revision > state.0 {
+                *state = (report.revision, report.ids.contains(&group.id));
+            }
+        }
+        if let Some(poll) = &g.draft_poll {
+            if report.check.is_some() {
+                let _ = poll.replies.try_send(client);
+            }
+        }
+        Ok(())
+    }
+
+    // Sample open windows after the model finishes: a final keystroke can race a separate HTTP
+    // request. Never replay a poll or let a suspended tab indefinitely delay a queued task.
+    pub(super) async fn check_question_drafts(&self) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let count = {
+            let mut g = self.inner.lock().unwrap();
+            if g.questions.is_empty() || g.stopping || self.broadcast_tx.receiver_count() == 0 {
+                return;
+            }
+            let check = Uuid::new_v4().simple().to_string();
+            let event = super::SequencedEvent {
+                seq: 0,
+                payload: json!({"type":"question_drafts", "check":check}),
+            };
+            g.draft_poll = Some(DraftPoll { check, replies: tx });
+            self.broadcast_tx.send(event).unwrap_or_default()
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let mut seen = HashSet::new();
+            while seen.len() < count {
+                let Some(client) = rx.recv().await else {
+                    break;
+                };
+                seen.insert(client);
+            }
+        })
+        .await;
+        self.inner.lock().unwrap().draft_poll = None;
+    }
+
     pub(super) fn questions_changed(&self, g: &mut ControllerInner) {
         let snapshot = g.question_snapshot();
         self.emit_locked(g, json!({"type":"questions","questions":snapshot}));

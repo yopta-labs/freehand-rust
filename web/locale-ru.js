@@ -1,4 +1,6 @@
 export default {
+  "Some images could not be sent. Reattach them if needed.":
+    "Некоторые изображения не отправлены. При необходимости прикрепите их заново.",
   "Tool results": "Результаты команд",
   "Model replies": "Ответы модели",
   "Your messages": "Мои сообщения",

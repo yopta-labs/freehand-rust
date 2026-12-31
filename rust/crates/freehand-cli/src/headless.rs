@@ -161,6 +161,7 @@ pub async fn run_headless(
                         "type": "compaction",
                         "note": note,
                     })),
+                    AgentEvent::ImageWarning => Some(json!({"type":"image_warning"})),
                     AgentEvent::SnapshotWarning { detail } => Some(json!({
                         "type": "snapshot_warning", "detail": detail,
                     })),
@@ -213,6 +214,9 @@ pub async fn run_headless(
                     }
                     AgentEvent::Compaction { note } => {
                         eprintln!("\x1b[33m✂ {note}\x1b[0m");
+                    }
+                    AgentEvent::ImageWarning => {
+                        eprintln!("Some images could not be sent. Reattach them if needed.")
                     }
                     AgentEvent::SnapshotWarning { detail } => {
                         eprintln!("\x1b[33mFile Undo unavailable for this turn. {detail}\x1b[0m");

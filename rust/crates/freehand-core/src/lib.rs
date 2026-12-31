@@ -67,7 +67,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use url::Url;
 
-    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+    pub(crate) async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
         let mut buf = Vec::with_capacity(8192);
         let mut chunk = [0u8; 8192];
         let mut header_end = None;
@@ -1057,6 +1057,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_interactive_tasks_default_to_unlimited_model_calls() -> anyhow::Result<()> {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir()?;
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        for (interactive, limit) in [(true, None), (false, Some(500)), (true, Some(2))] {
+            if limit == Some(2) {
+                fs::write(tmp.path().join("config.json"), r#"{"max_turns":2}"#)?;
+            }
+            let session = SessionHandle::create(CreateSessionOpts {
+                interactive,
+                no_project: true,
+                ..Default::default()
+            })?;
+            let saved = SessionHandle::load_dir(&session.dir)?;
+            assert_eq!(saved.config.max_turns, limit);
+            assert_eq!(saved.config.model_call_limit(), limit);
+        }
+        for raw in [
+            json!({"interactive":true}),
+            json!({"interactive":true,"max_turns":null}),
+        ] {
+            let cfg: SessionConfig = serde_json::from_value(raw)?;
+            assert_eq!(cfg.model_call_limit(), None);
+        }
+        let old: SessionConfig =
+            serde_json::from_value(json!({"interactive":true,"max_turns":500}))?;
+        assert_eq!(old.model_call_limit(), Some(500));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn split_compaction_keeps_previous_context_and_requires_both_parts() -> anyhow::Result<()>
     {
         let _guard = env_lock().lock().await;
@@ -1538,7 +1569,7 @@ for raw in sys.stdin:
         // Seed prior history so compaction has turns to summarize
         agent
             .transcript
-            .push_user_message("copilot", "older turn 1", &[]);
+            .push_user_message("copilot", &"older turn 1".repeat(60), &[]);
         agent
             .transcript
             .items
@@ -1917,7 +1948,7 @@ for raw in sys.stdin:
         assert!(loaded.record.created > 1_700_000_000.0);
         assert_eq!(loaded.config.model, "gpt-6.3-astra");
         assert_eq!(loaded.config.reasoning_effort, "max");
-        assert_eq!(loaded.config.max_turns, 500);
+        assert_eq!(loaded.config.model_call_limit(), Some(500));
         assert_eq!(loaded.meta.turn, 4);
         assert_eq!(loaded.meta.commands_run, 2);
 
@@ -2155,7 +2186,53 @@ for raw in sys.stdin:
         assert_eq!(content[1]["image_url"]["url"], content[0]["image_url"]);
         assert_eq!(content[2]["source"]["type"], "base64");
         fs::write(tmp.path().join("image-blobs").join(digest), b"corrupted").unwrap();
-        assert_eq!(tm.materialize_for_wire()[1], tm.items[1]);
+        let (wire, skipped) = tm.wire_images(true);
+        assert_eq!(skipped, 3);
+        assert_eq!(wire[1]["content"], "");
+        assert_eq!(tm.items[1]["content"][0]["image_url"], reference);
+    }
+
+    #[test]
+    fn retry_missing_file_images_without_sending_paths_or_losing_valid_images() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("missing picture.png");
+        let file = url::Url::from_file_path(&path).unwrap().to_string();
+        let remote = "https://example.invalid/picture.png";
+        let mut tm = TranscriptManager::load_or_init(tmp.path())?;
+        tm.push_user_message(
+            "openai-responses",
+            "keep me",
+            &[
+                file.clone(),
+                remote.into(),
+                "data:image/png;base64,invalid!".into(),
+            ],
+        );
+        tm.save(true)?;
+        let tm = TranscriptManager::load_or_init(tmp.path())?;
+        let (wire, skipped) = tm.wire_images(true);
+        assert_eq!(skipped, 3);
+        assert_eq!(
+            wire[0]["content"],
+            json!([{"type":"input_text","text":"keep me"}])
+        );
+        assert_eq!(
+            tm.wire_images(false).0[0]["content"][1]["image_url"],
+            remote
+        );
+        fs::write(
+            &path,
+            include_bytes!("../../freehand-desktop/icons/icon.png"),
+        )?;
+        let (wire, skipped) = tm.wire_images(true);
+        assert_eq!(skipped, 2);
+        assert!(wire[0]["content"][1]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(tm.items[0]["content"][1]["image_url"], file);
+        Ok(())
     }
 
     #[tokio::test]

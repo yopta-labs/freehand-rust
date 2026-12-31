@@ -350,10 +350,11 @@ impl SessionHandle {
                 .get("pricing_per_token")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok()),
-            max_turns: limit("max_turns", 500),
+            max_turns: user_cfg.extra.get("max_turns").and_then(Value::as_u64),
             extra,
         };
 
+        config.max_turns = config.model_call_limit();
         config.initialize_model(&eff_conn)?;
         if let Some(effort) = opts.effort {
             config.reasoning_effort = effort;

@@ -216,21 +216,74 @@ def test_cancel_wait_closes_tool_pair_and_denies_stale_answer(page):
         assert 'interrupted' in results(requests[1])['unused']
 
 
+@pytest.mark.parametrize('draft', ['none', 'cleared', 'typed', 'selected'])
+def test_completed_turn_closes_only_untouched_background_questions(page, draft):
+    release = threading.Event()
+    reports = []
+
+    def script(requests):
+        if len(requests) == 1:
+            return [call('ask', questions=QUESTIONS)]
+        release.wait(10)
+
+    def track(request):
+        if request.url.endswith('/questions/drafts'):
+            reports.append(request.post_data_json)
+
+    page.tab.on('request', track)
+    with chat(page, script) as (requests, sid):
+        try:
+            page.wait_for('view.state.questions?.length === 1')
+            key = page.eval('view.state.questions[0].id')
+            if draft == 'selected':
+                page.tab.locator('.question-options label').first.click()
+            if draft in ('typed', 'cleared'):
+                box = page.tab.locator('#questions textarea').last
+                box.fill('unsubmitted text')
+                if draft == 'cleared':
+                    box.fill('   ')
+        finally:
+            release.set()
+        page.wait_for('!view.state.busy')
+        assert len(requests) == 2
+        assert any(report.get('check') for report in reports)
+        assert 'unsubmitted text' not in json.dumps([reports, requests])
+        assert 'unsubmitted text' not in (page.home / 'sessions' / sid / 'log/journal.jsonl').read_text()
+        if draft in ('none', 'cleared'):
+            assert page.eval('$("questions").hidden && !view.state.questions.length')
+            assert page.eval(f'api(at("questions/{key}"), {{skip:true}}).catch(e=>e.httpStatus)') == 409
+        else:
+            assert page.eval('view.state.questions[0].id') == key
+            page.tab.locator('.question-actions .skip').click()
+            page.wait_for('$("questions").hidden')
+            assert len(requests) == 2
+
+
 def test_idle_question_survives_other_chats_and_failed_outbox_write(page):
+    release = threading.Event()
+
     def script(requests):
         if len(requests) == 1:
             return [call('ask', questions=QUESTIONS[:1])]
+        if len(requests) == 2:
+            release.wait(10)
 
     with chat(page, script) as (requests, sid):
-        page.wait_for('!!document.querySelector(".question-card[data-phase=idle]")')
-        key = page.eval('view.state.questions[0].id')
-        page.tab.locator('.question-options label').first.click()
-        page.tab.locator('#questions textarea').fill('TSV')
-        assert not page.tab.locator('.question-options input').first.is_checked()
+        try:
+            page.wait_for('!!document.querySelector(".question-card[data-phase=working]")')
+            key = page.eval('view.state.questions[0].id')
+            with page.tab.expect_response(lambda r: r.url.endswith('/questions/drafts')):
+                page.tab.locator('.question-options label').first.click()
+            page.tab.locator('#questions textarea').fill('TSV')
+            assert not page.tab.locator('.question-options input').first.is_checked()
+            page.eval(f'openSession("{page.create_session()}")')
+        finally:
+            release.set()
         # Cross the idle-controller eviction threshold, not just the current sidebar page.
         for _ in range(10):
             page.eval(f'openSession("{page.create_session()}")')
         page.eval(f'openSession("{sid}")')
+        page.wait_for('!!document.querySelector(".question-card[data-phase=idle]")')
         assert page.tab.locator('#questions textarea').input_value() == 'TSV'
         outbox = page.home / 'sessions' / sid / '.state/outbox.json'
         saved = outbox.read_bytes()
@@ -271,6 +324,7 @@ def test_multiple_questions_are_scoped_and_localized_without_translating_data(pa
         assert not cards.first.locator('textarea').is_visible()
         assert page.eval('view.state.busy && !view.state.stopping')
         cards.first.locator('.question-head').click()
+        cards.last.locator('label').first.click()
         cards.first.locator('textarea').fill('<img src=x>')
         cards.first.locator('.ink').click()
         page.wait_for('!view.state.busy && view.state.questions.length === 1')

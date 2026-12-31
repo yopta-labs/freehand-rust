@@ -3,6 +3,7 @@ use crate::providers::ProviderError;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -185,32 +186,99 @@ pub(crate) fn context_overflow_message(lower: &str) -> bool {
     OVERFLOW_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
-pub fn estimate_compaction_tokens(val: &Value) -> u64 {
-    fn count_chars(v: &Value) -> usize {
-        match v {
-            Value::String(s) => s.len(),
-            Value::Array(arr) => arr.iter().map(count_chars).sum(),
-            Value::Object(map) => {
-                if matches!(
-                    map.get("type").and_then(|t| t.as_str()),
-                    Some("image" | "input_image" | "image_url")
-                ) {
-                    return 4800;
-                }
-                map.iter()
-                    .filter(|(k, _)| {
-                        !matches!(
-                            k.as_str(),
-                            "id" | "signature" | "encrypted_content" | "thought_signature"
-                        )
-                    })
-                    .map(|(_, val)| count_chars(val))
-                    .sum()
+/// Match the provider-neutral estimate in FreeHand. Neither UTF-8 bytes, encrypted fields nor
+/// base64 length measure the size of the model's context.
+fn content_chars(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.chars().count(),
+        Value::Array(arr) => arr.iter().map(content_chars).sum(),
+        Value::Object(map) => {
+            if matches!(
+                v["type"].as_str(),
+                Some("image" | "input_image" | "image_url")
+            ) {
+                return 4800;
             }
-            _ => 0,
+            map.iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "id" | "signature" | "encrypted_content" | "thought_signature"
+                    )
+                })
+                .map(|(_, val)| content_chars(val))
+                .sum()
+        }
+        _ => 0,
+    }
+}
+
+pub fn estimate_compaction_tokens(val: &Value) -> u64 {
+    content_chars(val).div_ceil(4) as u64
+}
+
+pub(crate) fn estimate_history(items: &[Value]) -> u64 {
+    items.iter().map(content_chars).sum::<usize>().div_ceil(4) as u64
+}
+
+pub(crate) fn fingerprint(value: impl Serialize) -> String {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &value).expect("serializable request fields");
+    hex::encode(hash.finalize())
+}
+
+/// Count reported input once, and estimate only the tail not yet seen by the provider.
+/// A context edit, provider change or a different tool set invalidates the measurement.
+pub(crate) struct RequestSize {
+    request: String,
+    overhead: u64,
+}
+
+impl RequestSize {
+    pub fn new(cfg: &SessionConfig, prompt: &str, tools: &Value) -> Self {
+        Self {
+            request: fingerprint((&cfg.provider, &cfg.model, &cfg.api_base, prompt, tools)),
+            overhead: prompt.chars().count().div_ceil(4) as u64 + estimate_compaction_tokens(tools),
         }
     }
-    count_chars(val).div_ceil(4) as u64
+
+    pub fn checkpoint(&self, items: &[Value], tokens: u64) -> Value {
+        json!({"request": self.request, "tokens":tokens, "count":items.len(), "prefix":fingerprint(items)})
+    }
+
+    pub fn estimate(&self, items: &[Value], checkpoint: Option<&Value>) -> u64 {
+        if let Some(saved) = checkpoint {
+            let count = saved["count"].as_u64().unwrap_or(u64::MAX) as usize;
+            let tokens = saved["tokens"].as_u64().unwrap_or_default();
+            if tokens > 0
+                && count <= items.len()
+                && saved["request"] == self.request
+                && saved["prefix"] == fingerprint(&items[..count])
+            {
+                return tokens.saturating_add(estimate_history(&items[count..]));
+            }
+        }
+        self.overhead + estimate_history(items)
+    }
+}
+
+/// The first real request can follow a restart, or additional queued user messages. Never mistake
+/// a later manual rewrite for a rejected summary, or a retained tail for part of the summary charge.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PendingCompaction {
+    pub key: String,
+    pub count: usize,
+    pub prefix: String,
+    pub handoff: Option<usize>,
+    pub edited_archive: Option<String>,
+}
+
+impl PendingCompaction {
+    pub fn matching(value: Option<&Value>, items: &[Value]) -> Option<Self> {
+        let pending: Self = serde_json::from_value(value?.clone()).ok()?;
+        let prefix = items.get(..pending.count)?;
+        (fingerprint(prefix) == pending.prefix).then_some(pending)
+    }
 }
 
 fn content_plain_text(content: Option<&Value>) -> String {
@@ -571,6 +639,9 @@ pub fn build_compacted_transcript_items(
     out.push(summary_item);
 
     for item in kept_items {
+        if matches!(provider, "openai-responses" | "azure") && item["type"] == "reasoning" {
+            continue;
+        }
         if is_anthropic_family && item.get("role").and_then(|r| r.as_str()) == Some("assistant") {
             let mut copy = item.clone();
             if let Some(arr) = copy.get_mut("content").and_then(|c| c.as_array_mut()) {
@@ -602,7 +673,16 @@ pub fn archive_pre_compaction_items(
     fs::create_dir_all(&out_dir)?;
     let hex8 = &Uuid::new_v4().simple().to_string()[..8];
     let archive_path = out_dir.join(format!("compaction-{turn:04}-{hex8}.json"));
-    let bytes = serde_json::to_vec_pretty(&json!({ "items": original_items }))?;
+    #[derive(Serialize)]
+    struct Archive<'a> {
+        items: &'a [Value],
+    }
+    let bytes = serde_json::to_vec_pretty(&Archive {
+        items: original_items,
+    })?;
     write_atomic_0600(&archive_path, &bytes)?;
     Ok(archive_path)
 }
+
+#[cfg(test)]
+mod tests;

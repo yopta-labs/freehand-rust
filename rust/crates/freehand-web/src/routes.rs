@@ -1182,7 +1182,10 @@ async fn handle_session_events(
                 msg = rx.recv() => {
                     match msg {
                         Ok(ev) => {
-                            if ev.seq > min_live_seq {
+                            if ev.seq == 0 {
+                                // Ephemeral draft check: never advance Last-Event-ID or replay it after reconnect.
+                                yield Ok(format!("data: {}\n\n", ev.payload));
+                            } else if ev.seq > min_live_seq {
                                 let line = serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".into());
                                 yield Ok(format!("id: {}\ndata: {}\n\n", ev.seq, line));
                             }
@@ -3403,7 +3406,12 @@ async fn handle_answer(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    match ctrl.answer(&id, &body) {
+    let result = if id == "drafts" {
+        ctrl.question_drafts(body)
+    } else {
+        ctrl.answer(&id, &body)
+    };
+    match result {
         Ok(()) => json_ok(json!({"ok":true})),
         Err(err) => api_error(StatusCode::CONFLICT, "refused", err.to_string()),
     }

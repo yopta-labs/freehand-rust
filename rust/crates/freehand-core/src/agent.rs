@@ -3,8 +3,9 @@ use crate::bash::{bash_tool_spec, execute_bash_with_policy, parse_bash_args};
 use crate::calltrace::CallTrace;
 use crate::compaction::{
     archive_pre_compaction_items, build_compacted_transcript_items, build_summary_prompt,
-    effective_compaction_threshold, estimate_compaction_tokens, is_context_overflow_error,
-    prepare_compaction, resolve_compaction_settings, CompactionOutcome, COMPACTION_SYSTEM_PROMPT,
+    effective_compaction_threshold, estimate_history, fingerprint, is_context_overflow_error,
+    prepare_compaction, resolve_compaction_settings, CompactionOutcome, PendingCompaction,
+    RequestSize, COMPACTION_SYSTEM_PROMPT,
 };
 use crate::config::{lookup_pricing, UserConfig};
 use crate::hooks::{run_post_bash_hooks, run_pre_bash_hooks, run_turn_end_hooks};
@@ -78,6 +79,7 @@ pub enum AgentEvent {
         message: String,
         detail: String,
     },
+    ImageWarning,
     SnapshotWarning {
         detail: String,
     },
@@ -265,7 +267,7 @@ impl Agent {
         };
         let _guard = crate::session::lock_session(&self.session.dir)?;
         let mut trace = CallTrace::open_for_session_dir(&self.session.dir).ok();
-        self.compact_internal(true, "manual", trace.as_mut(), &emit, cancel)
+        self.compact_internal(None, "manual", trace.as_mut(), &emit, cancel)
             .await
     }
 
@@ -434,6 +436,7 @@ impl Agent {
         let mut final_reply = String::new();
         let mut overflow_compacted_this_step = false;
         let mut restored_this_step = false;
+        let mut warned_images = false;
         let end_status: String;
 
         loop {
@@ -441,7 +444,12 @@ impl Agent {
                 end_status = "interrupted".into();
                 break;
             }
-            if step_turns >= self.session.config.max_turns {
+            if self
+                .session
+                .config
+                .model_call_limit()
+                .is_some_and(|max| step_turns >= max)
+            {
                 end_status = "stopped_max_turns".into();
                 break;
             }
@@ -449,35 +457,37 @@ impl Agent {
             // Detect any transcript.json edit right before model call
             self.process_transcript_edit(false, trace.as_mut(), &emit);
 
-            // Re-compacting the same rejected snapshot would loop without consuming a turn.
-            if !restored_this_step {
-                let comp_settings = resolve_compaction_settings(&self.session.config);
-                let allow_edge = self.session.config.compaction.is_some();
-                if let Some(limit) =
-                    effective_compaction_threshold(&self.session.config, &comp_settings, allow_edge)
-                {
-                    let cur_tokens = self
-                        .session
-                        .meta
-                        .last_context_tokens
-                        .max(self.transcript.estimated_tokens());
-                    if cur_tokens > limit {
-                        if let Err(err) = self
-                            .compact_internal(
-                                false,
-                                "threshold",
-                                trace.as_mut(),
-                                &emit,
-                                cancel.clone(),
-                            )
-                            .await
-                        {
-                            // Do not resend the original history after a refusal to summarize it.
-                            if is_prompt_refusal(&err) {
-                                end_status = "stopped_refusal".into();
-                                final_reply = format!("Context compaction: {err}");
-                                break;
-                            }
+            let system_prompt = render_runtime_prompt(
+                &self.session.dir,
+                &self.session.config.provider,
+                self.session.config.progress_updates,
+                questions.is_some(),
+            );
+            let cfg = &self.session.config;
+            let comp_settings = resolve_compaction_settings(cfg);
+            let threshold =
+                effective_compaction_threshold(cfg, &comp_settings, cfg.compaction.is_some());
+            let sizing = threshold.map(|_| RequestSize::new(cfg, &system_prompt, &tool_spec));
+            if let (Some(limit), Some(size)) = (threshold, &sizing) {
+                let tokens = size.estimate(
+                    &self.transcript.items,
+                    self.session.meta.extra.get("compaction_usage"),
+                );
+                if tokens > limit && !restored_this_step {
+                    if let Err(err) = self
+                        .compact_internal(
+                            Some(tokens),
+                            "threshold",
+                            trace.as_mut(),
+                            &emit,
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        if is_prompt_refusal(&err) {
+                            end_status = "stopped_refusal".into();
+                            final_reply = format!("Context compaction: {err}");
+                            break;
                         }
                     }
                 }
@@ -508,15 +518,19 @@ impl Agent {
                 self.add_updates(&emit)?;
             }
             timings::preparing(false);
-            let system_prompt = render_runtime_prompt(
-                &self.session.dir,
-                &self.session.config.provider,
-                self.session.config.progress_updates,
-                questions.is_some(),
-            );
+            let (items, skipped) = self.transcript.wire_images(cred.is_chatgpt_plan);
+            if skipped > 0 && !warned_images {
+                self.session.append_journal(
+                    "image_warning",
+                    self.session.meta.turn,
+                    json!({"skipped":skipped}),
+                );
+                emit(AgentEvent::ImageWarning);
+                warned_images = true;
+            }
             let wire_items = crate::handoff::for_connection(
                 &self.session.config.provider,
-                self.transcript.materialize_for_wire(),
+                items,
                 self.handoff_items(),
             )?;
 
@@ -577,11 +591,13 @@ impl Agent {
 
             let _ = forward_handle.await;
 
+            let pending = self.pending_compaction();
             let turn_out = match provider_res {
                 Ok(out) => {
                     overflow_compacted_this_step = false;
                     restored_this_step = false;
                     self.transcript.mark_call_accepted()?;
+                    self.session.meta.extra.remove("pending_compaction");
                     out
                 }
                 Err(err @ ProviderError::InvalidPrompt { .. }) => {
@@ -593,10 +609,23 @@ impl Agent {
                     end_status = "interrupted".into();
                     break;
                 }
+                Err(ref err)
+                    if pending.is_some()
+                        && (is_context_overflow_error(err)
+                            || matches!(err, ProviderError::TranscriptRejected { .. })) =>
+                {
+                    // Do not immediately resubmit the restored over-limit history or bill another summary.
+                    self.restore_compaction(pending.unwrap(), &emit)?;
+                    end_status = "error".into();
+                    final_reply = format!(
+                        "The provider rejected the compacted conversation. Restored the original. {err}"
+                    );
+                    break;
+                }
                 Err(ref err) if is_context_overflow_error(err) && !overflow_compacted_this_step => {
                     overflow_compacted_this_step = true;
                     match self
-                        .compact_internal(true, "overflow", trace.as_mut(), &emit, cancel.clone())
+                        .compact_internal(None, "overflow", trace.as_mut(), &emit, cancel.clone())
                         .await
                     {
                         Ok(Some(_)) => continue,
@@ -666,6 +695,14 @@ impl Agent {
                 0 => self.transcript.estimated_tokens(),
                 tokens => tokens,
             };
+            if let Some(size) = sizing.filter(|_| turn_out.context_input_tokens > 0) {
+                self.session.meta.extra.insert(
+                    "compaction_usage".into(),
+                    size.checkpoint(&self.transcript.items, turn_out.context_input_tokens),
+                );
+            } else {
+                self.session.meta.extra.remove("compaction_usage");
+            }
             self.session.save_meta()?;
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
 
@@ -966,40 +1003,113 @@ impl Agent {
         }
     }
 
+    fn pending_compaction(&self) -> Option<PendingCompaction> {
+        if !self.transcript.edited_pending {
+            return None;
+        }
+        PendingCompaction::matching(
+            self.session.meta.extra.get("pending_compaction"),
+            &self.transcript.items,
+        )
+    }
+
+    fn reject_summary(&mut self, key: &str, note: &str, emit: &impl Fn(AgentEvent)) -> Result<()> {
+        self.session
+            .meta
+            .extra
+            .insert("rejected_compaction".into(), json!(key));
+        self.session.save_meta()?;
+        self.session.append_journal(
+            "compaction_failed",
+            self.session.meta.turn,
+            json!({"note":note}),
+        );
+        emit(AgentEvent::Compaction {
+            note: note.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn restore_compaction(
+        &mut self,
+        pending: PendingCompaction,
+        emit: &impl Fn(AgentEvent),
+    ) -> Result<()> {
+        if let Some(name) = pending.edited_archive {
+            // Another edit was awaiting acceptance before compaction. Its own rollback checkpoint
+            // is still needed, so restore that edit from the private archive, plus any new input.
+            let name = std::path::Path::new(&name);
+            anyhow::ensure!(
+                name.file_name() == Some(name.as_os_str()),
+                "Invalid compaction archive"
+            );
+            let raw = fs::read(self.session.dir.join("log/outputs").join(name))?;
+            let mut original = crate::transcript::parse_transcript_bytes(&raw)?;
+            original.extend_from_slice(&self.transcript.items[pending.count..]);
+            crate::transcript::validate_tool_pairs(&original)?;
+            self.transcript.items = original;
+            self.transcript.save(false)?;
+        } else {
+            // save_user_turn also appends late steering to this snapshot.
+            self.transcript.revert_to_last_good()?;
+        }
+        if let Some(prefix) = pending.handoff {
+            self.session
+                .config
+                .extra
+                .insert("handoff_items".into(), json!(prefix));
+            self.session.save_config()?;
+        }
+        self.session.meta.extra.remove("pending_compaction");
+        self.session.meta.last_context_tokens = estimate_history(&self.transcript.items);
+        self.reject_summary(
+            &pending.key,
+            "Compacted context rejected. Restored the previous history.",
+            emit,
+        )
+    }
+
     async fn compact_internal(
         &mut self,
-        force: bool,
+        threshold_tokens: Option<u64>,
         reason: &str,
         mut trace: Option<&mut CallTrace>,
         emit: &impl Fn(AgentEvent),
         cancel: CancellationToken,
     ) -> Result<Option<CompactionOutcome>> {
         let settings = resolve_compaction_settings(&self.session.config);
-        let tokens_before = self
-            .session
-            .meta
-            .last_context_tokens
-            .max(self.transcript.estimated_tokens());
-
-        if !force {
-            let allow_edge = self.session.config.compaction.is_some();
-            let Some(limit) =
-                effective_compaction_threshold(&self.session.config, &settings, allow_edge)
-            else {
-                return Ok(None);
-            };
-            if tokens_before <= limit {
-                return Ok(None);
-            }
+        if self.pending_compaction().is_some() {
+            return Ok(None);
         }
-
+        let force = threshold_tokens.is_none();
+        let tokens_before =
+            threshold_tokens.unwrap_or_else(|| estimate_history(&self.transcript.items));
         let Some(prepared) =
             prepare_compaction(&self.transcript.items, settings.keep_recent_tokens, force)
         else {
             return Ok(None);
         };
 
-        let original_items = self.transcript.items.clone();
+        let cfg = &self.session.config;
+        // Follow-ups in the retained tail do not change what we ask the summarizer to process.
+        let key = fingerprint((
+            &cfg.provider,
+            &cfg.model,
+            &cfg.api_base,
+            &prepared.previous_summary,
+            &prepared.history,
+            &prepared.split_prefix,
+        ));
+        if self
+            .session
+            .meta
+            .extra
+            .get("rejected_compaction")
+            .and_then(Value::as_str)
+            == Some(&key)
+        {
+            return Ok(None);
+        }
         let original_sha = self.transcript.transcript_sha.clone();
 
         emit(AgentEvent::CompactionStart);
@@ -1046,10 +1156,11 @@ impl Agent {
             self.session.save_meta()?;
             emit(AgentEvent::Usage(self.session.meta.token_totals()));
             // The archive and replacement cover both slices. Never commit half a checkpoint.
-            if out.assistant_text.trim().is_empty()
-                || !out.tool_calls.is_empty()
-                || cancel.is_cancelled()
-            {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if out.assistant_text.trim().is_empty() || !out.tool_calls.is_empty() {
+                self.reject_summary(&key, "No usable summary. Kept the original history.", emit)?;
                 return Ok(None);
             }
             summary_parts.push(out.assistant_text.trim().to_string());
@@ -1066,52 +1177,77 @@ impl Agent {
             return Ok(None);
         }
 
-        let replacement = build_compacted_transcript_items(
+        let original_items = &self.transcript.items;
+        let handoff = self.handoff_items();
+        let foreign = handoff
+            .saturating_sub(prepared.cut_index)
+            .min(prepared.kept.len());
+        // Converted history has its reasoning removed by handoff. Preserve its native offsets here.
+        let mut replacement = build_compacted_transcript_items(
             &self.session.config.provider,
             &summary,
-            &prepared.kept,
+            &prepared.kept[foreign..],
         );
-
-        let est_before = estimate_compaction_tokens(&Value::Array(original_items.clone()));
-        let est_after = estimate_compaction_tokens(&Value::Array(replacement.clone()));
-        if !force && est_after >= est_before {
+        replacement.splice(1..1, prepared.kept[..foreign].iter().cloned());
+        let tokens_after = estimate_history(&replacement);
+        if tokens_after >= tokens_before || tokens_after >= estimate_history(original_items) {
+            self.reject_summary(
+                &key,
+                "Summary did not reduce context. Kept the original history.",
+                emit,
+            )?;
             return Ok(None);
         }
+        crate::transcript::validate_tool_pairs(&replacement)?;
 
         let archive_path = archive_pre_compaction_items(
             &self.session.dir,
             self.session.meta.turn,
-            &original_items,
+            original_items,
         )?;
 
         if let Some(tr) = trace {
             let _ = tr.record_edit(
                 self.session.meta.turn,
                 "compaction",
-                &original_items,
+                original_items,
                 &replacement,
             );
         }
 
         let old_items = original_items.len();
         let new_items = replacement.len();
+        let edited_archive = self.transcript.edited_pending.then(|| {
+            archive_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        });
         self.transcript.items = replacement;
         self.transcript.edited_pending = true;
         self.transcript.save(false)?;
-        if self.handoff_items() > 0 {
-            // Compaction replaces a prefix with one summary item. Never split the live tool batch.
-            let remaining = self.handoff_items().saturating_sub(prepared.cut_index);
+        let pending = PendingCompaction {
+            key,
+            count: new_items,
+            prefix: fingerprint(&self.transcript.items),
+            handoff: (handoff > 0).then_some(handoff),
+            edited_archive,
+        };
+        self.session
+            .meta
+            .extra
+            .insert("pending_compaction".into(), serde_json::to_value(pending)?);
+        if handoff > 0 {
             self.session.config.extra.insert(
                 "handoff_items".into(),
-                json!(if remaining == 0 { 0 } else { remaining + 1 }),
+                json!(if foreign == 0 { 0 } else { foreign + 1 }),
             );
             self.session.save_config()?;
         }
-
-        let tokens_after = self.transcript.estimated_tokens();
         self.session.meta.last_context_tokens = tokens_after;
         self.session.meta.transcript_edits += 1;
-        let _ = self.session.save_meta();
+        self.session.save_meta()?;
 
         let note = format!(
             "Compacted context ({old_items} → {new_items} items, ~{} → ~{} tokens)",

@@ -125,8 +125,8 @@ pub struct SessionConfig {
     pub compaction: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_per_token: Option<TokenPricing>,
-    #[serde(default = "default_max_turns", deserialize_with = "de_max_turns")]
-    pub max_turns: u64,
+    #[serde(default)]
+    pub max_turns: Option<u64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -171,9 +171,6 @@ fn default_tool_output_max() -> usize {
 }
 fn default_true() -> bool {
     true
-}
-fn default_max_turns() -> u64 {
-    500
 }
 
 fn de_provider<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
@@ -220,8 +217,12 @@ fn de_bool_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<b
 fn de_bool_false<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
-fn de_max_turns<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
-    Ok(Option::<u64>::deserialize(d)?.unwrap_or_else(default_max_turns))
+
+impl SessionConfig {
+    // Python sessions also store null. Only interactive users can interrupt an uncapped run.
+    pub fn model_call_limit(&self) -> Option<u64> {
+        self.max_turns.or((!self.interactive).then_some(500))
+    }
 }
 
 impl Default for SessionConfig {
@@ -248,7 +249,7 @@ impl Default for SessionConfig {
             web: false,
             compaction: None,
             pricing_per_token: None,
-            max_turns: 500,
+            max_turns: None,
             extra: Map::new(),
         }
     }
