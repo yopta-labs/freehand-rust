@@ -107,6 +107,7 @@ def test_try_again_keeps_tool_results_and_rejects_stale_requests(page, changed, 
                 assert len(json.loads((folder / 'messages.json').read_text())) == 1 + queued
                 events = [json.loads(row) for row in (folder / 'log/journal.jsonl').read_text().splitlines()]
                 assert [e['kind'] for e in events].count('user') == 1 + queued
+                assert [e['kind'] for e in events].count('turn_resume') == 1
             assert Path(page.project, 'ran').read_text() == 'x'
             assert not page.exceptions
         finally:

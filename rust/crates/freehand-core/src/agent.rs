@@ -244,6 +244,9 @@ impl Agent {
             !agent.transcript.items.is_empty() && agent.transcript.transcript_sha == sha,
             "This failed request is no longer current."
         );
+        // A client can reopen immediately after the controller broadcasts turn_resume. The
+        // journal must already invalidate the old retry button, even during a slow Git snapshot.
+        agent.session.checkpoint_event("turn_resume", json!({}))?;
         agent.turn_lock = Some(guard);
         agent.retry = true;
         agent.turn_effort = effort;
@@ -433,10 +436,6 @@ impl Agent {
             .ok()
             .and_then(Option::as_ref)
             .map(|cp| cp.commit.clone());
-        if resuming {
-            self.session
-                .append_journal("turn_resume", self.session.meta.turn, json!({}));
-        }
         if let (Some(input), Some(admission)) = (user_input, admission) {
             if self.save_settings {
                 self.session.save_config()?;
@@ -1557,6 +1556,34 @@ fn derive_title(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_is_journaled_before_the_worker_starts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        fs::write(dir.join("config.json"), r#"{"workdir":"/"}"#)?;
+        let mut session = SessionHandle::load_dir(dir)?;
+        let mut transcript = TranscriptManager::load_or_init(dir)?;
+        transcript.push_user_message(&session.config.provider, "one", &[]);
+        transcript.save_user_turn()?;
+        session.meta.status = "idle".into();
+        let marker = Agent::retry_marker(&session, &transcript.transcript_sha, "current", None)?;
+        session.meta.extra.insert("failed_request".into(), marker);
+        session.save_meta()?;
+
+        let journal = dir.join("log/journal.jsonl");
+        fs::create_dir_all(&journal)?;
+        assert!(Agent::prepare_retry(dir, "current").is_err());
+        fs::remove_dir(&journal)?;
+        assert!(Agent::prepare_retry(dir, "stale").is_err());
+        assert!(!journal.exists());
+
+        let _admitted = Agent::prepare_retry(dir, "current")?;
+        let event: Value = serde_json::from_slice(&fs::read(journal)?)?;
+        assert_eq!(event["kind"], "turn_resume");
+        assert_eq!(event["turn"], session.meta.turn);
+        Ok(())
+    }
 
     #[test]
     fn cancelled_tools_and_unread_steers_survive_turn_end() {
