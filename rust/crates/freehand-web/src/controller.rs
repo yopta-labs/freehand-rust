@@ -103,6 +103,7 @@ pub struct ControllerInner {
     pub ring: VecDeque<SequencedEvent>,
     pub queue: VecDeque<QueuedMessage>,
     pub(crate) pending: Option<freehand_core::config::SessionConfig>,
+    preferences: serde_json::Map<String, Value>,
     live_steers: VecDeque<QueuedMessage>,
     questions: Vec<questions::Group>,
     draft_poll: Option<questions::DraftPoll>,
@@ -119,6 +120,71 @@ pub struct ControllerInner {
 }
 
 impl ControllerInner {
+    pub(crate) fn set_preference(&mut self, key: &str, value: &Value) -> anyhow::Result<()> {
+        let supported = match key {
+            "progress_updates" | "next_question" => value.is_boolean(),
+            "compaction" => value.is_boolean() || value.is_object() || value.is_null(),
+            _ => false,
+        };
+        anyhow::ensure!(supported, "Invalid conversation setting");
+        self.preferences.insert(key.to_owned(), value.clone());
+        if !self.busy {
+            self.flush_preferences()?;
+        }
+        Ok(())
+    }
+
+    fn flush_preferences(&mut self) -> anyhow::Result<()> {
+        // Compaction is part of the immutable outbox connection fingerprint; do not
+        // invalidate tasks already accepted with the previous settings.
+        let deferred = if self.busy && !self.queue.is_empty() {
+            self.preferences.remove("compaction")
+        } else {
+            None
+        };
+        let changes = std::mem::take(&mut self.preferences);
+        if let Some(value) = deferred {
+            self.preferences.insert("compaction".into(), value);
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.session.lock_current()?;
+        let mut next = self.session.clone();
+        let apply = |cfg: &mut freehand_core::config::SessionConfig| {
+            if let Some(v) = changes.get("progress_updates").and_then(Value::as_bool) {
+                cfg.progress_updates = v;
+            }
+            if let Some(v) = changes.get("next_question") {
+                cfg.extra.insert("next_question".into(), v.clone());
+            }
+            if let Some(v) = changes.get("compaction") {
+                cfg.compaction = (!v.is_null()).then(|| v.clone());
+            }
+        };
+        apply(&mut next.config);
+        let defaults = changes
+            .get("next_question")
+            .map(|v| -> anyhow::Result<_> {
+                let mut cfg = UserConfig::try_load()?;
+                cfg.next_question = v.as_bool();
+                Ok(cfg)
+            })
+            .transpose()?;
+        next.save_config()?;
+        if let Some(defaults) = defaults {
+            if let Err(err) = defaults.save() {
+                self.session.save_config()?;
+                return Err(err);
+            }
+        }
+        self.session = next;
+        if let Some(pending) = &mut self.pending {
+            apply(pending);
+        }
+        Ok(())
+    }
+
     fn check_outbox(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.outbox.recovered,
@@ -269,6 +335,7 @@ impl SessionController {
                 outbox,
                 claimed: None,
                 pending: None,
+                preferences: Default::default(),
                 live_steers: VecDeque::new(),
                 questions: Vec::new(),
                 draft_poll: None,
@@ -537,8 +604,12 @@ impl SessionController {
                 let name = pic["picture"]
                     .as_str()
                     .context("Missing queued image name")?;
-                let (bytes, mime) = crate::routes::read_stored_picture(&folder, name, true)
-                    .context("Missing queued image")?;
+                let (bytes, mime) = crate::routes::read_stored_picture(
+                    &folder,
+                    name,
+                    crate::routes::PictureUse::Queue,
+                )
+                .context("Missing queued image")?;
                 ensure!(
                     pic["sha256"] == hex::encode(Sha256::digest(&bytes)),
                     "Queued image changed."
@@ -606,6 +677,14 @@ impl SessionController {
                     g.busy = false;
                     g.cancel = None;
                     break;
+                }
+                if resume.is_none() {
+                    if let Err(e) = g.flush_preferences() {
+                        last_problem = Some(format!("Failed to save conversation settings: {e}"));
+                        drop(g);
+                        self.pause_waiting();
+                        break;
+                    }
                 }
                 // A manual retry uses the existing transcript. It must not consume queued messages.
                 let next = if resume.is_some() {
@@ -736,6 +815,10 @@ impl SessionController {
             }
         }
 
+        // Failure and interruption leave the loop without another admission boundary.
+        if let Err(e) = self.inner.lock().unwrap().flush_preferences() {
+            last_problem = Some(format!("Failed to save conversation settings: {e}"));
+        }
         let st = self.state_json();
         let mut idle_ev = json!({
             "type": "idle",
@@ -758,6 +841,7 @@ impl SessionController {
                 images,
                 pictures,
                 turn_index,
+                operation,
             } => {
                 let sent_at = queue_id.and_then(|_| {
                     let mut g = self.inner.lock().unwrap();
@@ -770,7 +854,7 @@ impl SessionController {
                     "text": text,
                     "images": images,
                     "pictures": pictures,
-                    "n": turn_index, "queue_id": queue_id,
+                    "n": turn_index, "queue_id": queue_id, "operation": operation,
                 }));
             }
             AgentEvent::SteeringChanged => self.queue_changed(),
@@ -1435,7 +1519,7 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
     let s = &inner.session;
     let md = lookup_model_metadata(&s.config.model);
     let selected = inner.pending.as_ref().unwrap_or(&s.config);
-    let pending = inner
+    let mut pending = inner
         .pending
         .as_ref()
         .map(|cfg| {
@@ -1443,6 +1527,9 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
             "connection":selection::connection(cfg),"models_scope":selection::scope(cfg)})
         })
         .unwrap_or_else(|| json!({}));
+    if let Some(fields) = pending.as_object_mut() {
+        fields.extend(inner.preferences.clone());
+    }
     let window = s
         .config
         .context_window
@@ -1583,7 +1670,7 @@ pub fn describe_service_and_account(
 // Session Images (`<session>/images/0001.png` & `.state/queue/images/0001.png`)
 // =========================================================================
 
-pub(crate) const MAX_IMAGE_BYTES: usize = 4_000_000;
+pub(crate) use freehand_core::attachments::MAX_IMAGE_BYTES;
 
 pub(crate) fn image_budget(setting: Option<&Value>) -> usize {
     setting
@@ -1864,6 +1951,7 @@ fn parse_journal(
                             "images": img_cnt,
                             "pictures": pics,
                             "n": turn_n,
+                            "operation": v["operation"],
                             "at": at,
                         }));
                     } else {

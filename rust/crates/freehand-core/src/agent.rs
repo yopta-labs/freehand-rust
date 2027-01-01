@@ -38,6 +38,8 @@ pub enum AgentEvent {
         images: usize,
         pictures: Vec<String>,
         turn_index: usize,
+        #[serde(default)]
+        operation: String,
     },
     SteeringChanged,
     Steered {
@@ -479,6 +481,7 @@ impl Agent {
             self.session.save_meta()?;
             let attachments =
                 crate::attachments::capture(&self.session.dir, &input.image_data_urls)?;
+            let operation = admission.operation().to_owned();
             admission.commit(
                 &self.session,
                 "user",
@@ -510,6 +513,7 @@ impl Agent {
                 images: input.image_data_urls.len(),
                 pictures: attachments.into_iter().map(|p| p.name).collect(),
                 turn_index: turn_idx,
+                operation,
             });
         } else {
             self.session.meta.extra.remove("failed_request");

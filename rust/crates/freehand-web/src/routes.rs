@@ -1037,7 +1037,16 @@ async fn handle_get_session(
         let mut g = ctrl.inner.lock().unwrap();
         if !g.busy && before.is_none() && mode != Some("sent") && !q.contains_key("around") {
             // A live CLI writer may hold the lock. Viewing is still allowed; admission checks it again.
-            let _ = g.session.reload_if_idle();
+            let previous = g
+                .pending
+                .as_ref()
+                .map(|_| serde_json::to_value(&g.session.config).ok());
+            if g.session.reload_if_idle().is_ok()
+                && previous.is_some_and(|cfg| cfg != serde_json::to_value(&g.session.config).ok())
+            {
+                // A pending model selection is a copy of the previous config, including its budget.
+                g.pending = None;
+            }
         }
         (
             g.session.dir.clone(),
@@ -1091,7 +1100,16 @@ async fn handle_session_image(
     {
         return resp;
     }
-    serve_stored_session_picture(&st, &sid, &name, false)
+    serve_stored_session_picture(
+        &st,
+        &sid,
+        &name,
+        if q.contains_key("reattach") {
+            PictureUse::Send
+        } else {
+            PictureUse::Display
+        },
+    )
 }
 
 async fn handle_session_queued_image(
@@ -1107,43 +1125,58 @@ async fn handle_session_queued_image(
     {
         return resp;
     }
-    serve_stored_session_picture(&st, &sid, &name, true)
+    serve_stored_session_picture(&st, &sid, &name, PictureUse::Queue)
+}
+
+pub(crate) enum PictureUse {
+    Queue,
+    Display,
+    Send,
 }
 
 pub(crate) fn read_stored_picture(
     session: &Path,
     name: &str,
-    queued: bool,
+    usage: PictureUse,
 ) -> Option<(Vec<u8>, &'static str)> {
     let mime = picture_mime_from_filename(name)?;
-    let mut dir = session.to_owned();
-    let parts: &[&str] = if queued {
-        &[".state", "queue", "images"]
-    } else {
-        &["images"]
-    };
-    for part in parts {
-        dir.push(part);
-        if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+    let bytes = if matches!(usage, PictureUse::Queue) {
+        let mut dir = session.to_owned();
+        for part in [".state", "queue", "images"] {
+            dir.push(part);
+            if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+                return None;
+            }
+        }
+        let file = dir.join(name);
+        let meta = fs::symlink_metadata(&file).ok()?;
+        if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
             return None;
         }
-    }
-    let file = dir.join(name);
-    let meta = fs::symlink_metadata(&file).ok()?;
-    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
-        return None;
-    }
-    let bytes = fs::read(file).ok()?;
+        fs::read(file).ok()?
+    } else {
+        freehand_core::attachments::read_upload(
+            session,
+            name,
+            MAX_IMAGE_BYTES as u64,
+            matches!(usage, PictureUse::Send),
+        )?
+    };
     let (_, actual) = crate::controller::detect_image_ext_and_mime(&bytes)?;
     (actual == mime).then_some((bytes, mime))
 }
 
-fn serve_stored_session_picture(st: &AppState, sid: &str, name: &str, queued: bool) -> Response {
+fn serve_stored_session_picture(
+    st: &AppState,
+    sid: &str,
+    name: &str,
+    usage: PictureUse,
+) -> Response {
     let Ok(ctrl) = st.hub.get_or_load(sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
     };
     let sess_dir = ctrl.inner.lock().unwrap().session.dir.clone();
-    let Some((bytes, mime)) = read_stored_picture(&sess_dir, name, queued) else {
+    let Some((bytes, mime)) = read_stored_picture(&sess_dir, name, usage) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
     };
     let mut resp = Response::new(Body::from(bytes));
@@ -1153,7 +1186,7 @@ fn serve_stored_session_picture(st: &AppState, sid: &str, name: &str, queued: bo
         .insert("Content-Type", HeaderValue::from_static(mime));
     resp.headers_mut().insert(
         "Cache-Control",
-        HeaderValue::from_static("private, max-age=86400"),
+        HeaderValue::from_static("private, no-store"),
     );
     resp
 }
@@ -1292,6 +1325,12 @@ async fn handle_session_changes(
             &g.session.id,
         )
     };
+    if q.contains_key("undo") {
+        return match snaps.undo_preview() {
+            Ok(preview) => json_ok(json!(preview)),
+            Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+        };
+    }
     let report = snaps
         .diff_commits(
             q.get("commit").map(|s| s.as_str()),
@@ -1322,7 +1361,7 @@ async fn handle_session_rewind_preview(
         );
     };
 
-    let (workdir, snaps, messages) = {
+    let session = {
         let g = ctrl.inner.lock().unwrap();
         if g.busy {
             return api_error(
@@ -1331,45 +1370,18 @@ async fn handle_session_rewind_preview(
                 "This waits until the model is done.",
             );
         }
-        let wd = PathBuf::from(&g.session.config.workdir);
-        let sm = SnapshotManager::new(&wd, &g.session.dir, &g.session.id);
-        (wd, sm, g.session.load_messages_index())
+        g.session.clone()
     };
-
-    if turn_n >= messages.len() {
-        return api_error(
-            StatusCode::CONFLICT,
-            "refused",
-            "There is no such message to go back to.",
-        );
-    }
-    if st.hub.any_busy_in_workdir(&workdir, Some(&ctrl.id)) {
-        return json_ok(json!({
-            "files": [],
-            "off": "Another conversation is working in this folder. Only the conversation will be undone.",
-        }));
-    }
-    if let Some(reason) = snaps.disabled_reason {
-        return json_ok(json!({
-            "files": [],
-            "off": reason,
-        }));
-    }
-    let Some(commit) = messages[turn_n]
-        .commit
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return json_ok(
-            json!({ "files": [], "off": "No saved file checkpoint for this message." }),
-        );
-    };
-    match snaps.rewind_preview_commit(commit) {
-        Ok(files) => json_ok(json!({ "files": files })),
-        Err(e) => json_ok(json!({
-            "files": [],
-            "off": e.to_string(),
-        })),
+    let off = st
+        .hub
+        .any_busy_in_workdir(Path::new(&session.config.workdir), Some(&ctrl.id))
+        .then(|| {
+            "Another conversation is working in this folder. Only the conversation will be undone."
+                .into()
+        });
+    match session.rewind_preview(turn_n, off) {
+        Ok(preview) => json_ok(json!(preview)),
+        Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
     }
 }
 
@@ -2796,11 +2808,12 @@ async fn handle_session_message(
             let Some(pic_name) = pic_val.as_str() else {
                 return api_error(StatusCode::BAD_REQUEST, "bad_image", "Missing image name.");
             };
-            let Some((bytes, mime)) = read_stored_picture(&sess_dir, pic_name, false) else {
+            let Some((bytes, mime)) = read_stored_picture(&sess_dir, pic_name, PictureUse::Send)
+            else {
                 return api_error(
                     StatusCode::NOT_FOUND,
                     "not_found",
-                    "An image of that message is no longer there.",
+                    "The original image could not be verified. Please select it again.",
                 );
             };
             if bytes.len() > budget {
@@ -2907,44 +2920,50 @@ async fn handle_session_undo(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
-    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+    apply_confirmed_undo(&st, &sid, &body, None)
+}
+
+fn apply_confirmed_undo(
+    st: &AppState,
+    sid: &str,
+    body: &Value,
+    paths: Option<&[String]>,
+) -> Response {
+    let Ok(ctrl) = st.hub.get_or_load(sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    ctrl.invalidate_suggestion();
-    let (snaps, sess_dir, provider) = {
-        let g = ctrl.inner.lock().unwrap();
-        if g.busy {
-            return api_error(
-                StatusCode::CONFLICT,
-                "refused",
-                "Session is currently running",
-            );
-        }
-        (
-            SnapshotManager::new(
-                &PathBuf::from(&g.session.config.workdir),
-                &g.session.dir,
-                &g.session.id,
-            ),
-            g.session.dir.clone(),
-            g.session.config.provider.clone(),
-        )
+    let Some(revision) = body["revision"].as_str() else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "Review the changes again before undoing them.",
+        );
     };
-    if st.hub.any_busy_in_workdir(&snaps.workdir, Some(&ctrl.id)) {
+    let workdir = PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
+    if st.hub.any_busy_in_workdir(&workdir, Some(&ctrl.id)) {
         return api_error(
             StatusCode::CONFLICT,
             "folder_busy",
             "Another conversation is working in this folder.",
         );
     }
-    match snaps.undo(false) {
-        Ok(outcome) => {
+    let mut g = ctrl.inner.lock().unwrap();
+    if g.busy {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "Session is currently running",
+        );
+    }
+    match g.session.undo_confirmed(revision, paths) {
+        Ok((outcome, session_guard)) => {
             if !outcome.files.is_empty() {
-                if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
+                if let Ok(mut tm) = TranscriptManager::load_or_init(&g.session.dir) {
                     let list: Vec<&str> = outcome
                         .files
                         .iter()
@@ -2956,10 +2975,13 @@ async fn handle_session_undo(
                         outcome.label,
                         list.join(", ")
                     );
-                    tm.push_harness_note(&provider, &note);
+                    tm.push_harness_note(&g.session.config.provider, &note);
                     let _ = tm.save(true);
                 }
             }
+            drop(session_guard);
+            drop(g);
+            ctrl.invalidate_suggestion();
             json_ok(json!({
                 "label": outcome.label,
                 "files": outcome.files,
@@ -3002,31 +3024,14 @@ async fn handle_session_rewind(
     let want_code = matches!(what, "code" | "both");
     let want_conv = matches!(what, "conversation" | "both");
 
-    let (workdir, sess_dir, provider, messages) = {
-        let g = ctrl.inner.lock().unwrap();
-        if g.busy {
-            return api_error(
-                StatusCode::CONFLICT,
-                "refused",
-                "This waits until the model is done.",
-            );
-        }
-        (
-            PathBuf::from(&g.session.config.workdir),
-            g.session.dir.clone(),
-            g.session.config.provider.clone(),
-            g.session.load_messages_index(),
-        )
-    };
-
-    if turn_n >= messages.len() {
+    let Ok(confirmation) = serde_json::from_value(body["confirmation"].clone()) else {
         return api_error(
             StatusCode::CONFLICT,
             "refused",
-            "There is no such message to go back to.",
+            "Review the conversation again before rewinding.",
         );
-    }
-
+    };
+    let workdir = PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
     if want_code && st.hub.any_busy_in_workdir(&workdir, Some(&ctrl.id)) {
         return api_error(
             StatusCode::CONFLICT,
@@ -3034,22 +3039,6 @@ async fn handle_session_rewind(
             "Another conversation is working in this folder. Uncheck 'Revert file changes' to undo the conversation only, or stop that conversation first.",
         );
     }
-
-    // Capture original user message's stored pictures before rewinding journal
-    let prior_history = build_rich_history(&sess_dir);
-    let pictures: Vec<String> = prior_history
-        .iter()
-        .find(|ev| {
-            ev.get("type").and_then(|t| t.as_str()) == Some("user")
-                && ev.get("n").and_then(|n| n.as_u64()) == Some(turn_n as u64)
-        })
-        .and_then(|ev| ev.get("pictures").and_then(|p| p.as_array()))
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
 
     let mut g = ctrl.inner.lock().unwrap();
     if g.busy {
@@ -3059,10 +3048,16 @@ async fn handle_session_rewind(
             "This waits until the model is done.",
         );
     }
-    let result = match g.session.rewind_to(turn_n, want_conv, want_code, force) {
-        Ok(outcome) => outcome,
-        Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
-    };
+    let sess_dir = g.session.dir.clone();
+    let provider = g.session.config.provider.clone();
+    let result =
+        match g
+            .session
+            .rewind_confirmed(turn_n, want_conv, want_code, force, &confirmation)
+        {
+            Ok(outcome) => outcome,
+            Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+        };
     if want_conv {
         g.clear_questions();
     }
@@ -3100,7 +3095,8 @@ async fn handle_session_rewind(
         "files": files_restored,
         "conversation": want_conv,
         "overwritten": overwritten,
-        "pictures": if want_conv { pictures } else { Vec::<String>::new() },
+        "pictures": result.pictures,
+        "missing_pictures": result.missing_pictures,
         "state": state_val,
         "history": history,
     }))
@@ -3115,81 +3111,14 @@ async fn handle_session_revert_files(
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
-    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
-        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
-    };
-    let paths: Vec<String> = body
-        .get("paths")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if paths.is_empty() {
+    let Ok(paths) = serde_json::from_value::<Vec<String>>(body["paths"].clone()) else {
         return api_error(
             StatusCode::BAD_REQUEST,
             "missing_paths",
             "Choose the files to put back.",
         );
-    }
-
-    ctrl.invalidate_suggestion();
-    let (snaps, sess_dir, provider) = {
-        let g = ctrl.inner.lock().unwrap();
-        if g.busy {
-            return api_error(
-                StatusCode::CONFLICT,
-                "refused",
-                "This waits until the model is done.",
-            );
-        }
-        (
-            SnapshotManager::new(
-                &PathBuf::from(&g.session.config.workdir),
-                &g.session.dir,
-                &g.session.id,
-            ),
-            g.session.dir.clone(),
-            g.session.config.provider.clone(),
-        )
     };
-
-    if st.hub.any_busy_in_workdir(&snaps.workdir, Some(&ctrl.id)) {
-        return api_error(
-            StatusCode::CONFLICT,
-            "folder_busy",
-            "Another conversation is working in this folder.",
-        );
-    }
-    match snaps.revert_specific_files(&paths) {
-        Ok(outcome) => {
-            if !outcome.files.is_empty() {
-                if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
-                    let list: Vec<&str> = outcome
-                        .files
-                        .iter()
-                        .take(20)
-                        .map(|f| f.path.as_str())
-                        .collect();
-                    let note = format!(
-                        "[harness] the user undid the file changes made since their message \"{}\"; these files are back to their earlier state: {}.",
-                        outcome.label,
-                        list.join(", ")
-                    );
-                    tm.push_harness_note(&provider, &note);
-                    let _ = tm.save(true);
-                }
-            }
-            json_ok(json!({
-                "label": outcome.label,
-                "files": outcome.files,
-                "state": ctrl.state_json(),
-            }))
-        }
-        Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
-    }
+    apply_confirmed_undo(&st, &sid, &body, Some(&paths))
 }
 
 async fn handle_session_put_back(
@@ -3415,67 +3344,52 @@ async fn handle_session_config(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    if let Some(key) = body.get("key").and_then(|k| k.as_str()) {
+    let Some(key) = body.get("key").and_then(Value::as_str) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Missing conversation setting",
+        );
+    };
+    let mut g = ctrl.inner.lock().unwrap();
+    if matches!(key, "model" | "connection" | "reasoning_effort") {
+        let current = g.pending.as_ref().unwrap_or(&g.session.config);
+        if body["from_scope"]
+            .as_str()
+            .is_some_and(|v| v != crate::selection::scope(current))
         {
-            let mut g = ctrl.inner.lock().unwrap();
-            if matches!(key, "model" | "connection" | "reasoning_effort") {
-                let current = g.pending.as_ref().unwrap_or(&g.session.config);
-                if body["from_scope"]
-                    .as_str()
-                    .is_some_and(|v| v != crate::selection::scope(current))
-                {
-                    return api_error(
-                        StatusCode::CONFLICT,
-                        "refused",
-                        "The current connection changed. Reload this chat.",
-                    );
-                }
-                let next = match crate::selection::configure(current, key, &body) {
-                    Ok(cfg) => cfg,
-                    Err(err) => return api_error(StatusCode::CONFLICT, "refused", err.to_string()),
-                };
-                if g.busy {
-                    g.pending = Some(next);
-                } else {
-                    let changed = crate::selection::scope(&g.session.config)
-                        != crate::selection::scope(&next);
-                    if let Err(err) = g.session.set_connection(next, changed) {
-                        return api_error(StatusCode::CONFLICT, "refused", err.to_string());
-                    }
-                    g.pending = None;
-                }
-                drop(g);
-                ctrl.invalidate_suggestion();
-                let state = ctrl.state_json();
-                ctrl.emit(json!({"type":"queue_changed","state":state}));
-                return json_ok(json!({"state":state}));
-            }
-            match key {
-                "progress_updates" => {
-                    if let Some(b) = body.get("value").and_then(|v| v.as_bool()) {
-                        g.session.config.progress_updates = b;
-                    }
-                }
-                "next_question" => {
-                    if let Some(b) = body.get("value").and_then(|v| v.as_bool()) {
-                        g.session
-                            .config
-                            .extra
-                            .insert("next_question".into(), json!(b));
-                        let mut ucfg = UserConfig::load();
-                        ucfg.next_question = Some(b);
-                        let _ = ucfg.save();
-                    }
-                }
-                "compaction" => {
-                    g.session.config.compaction = body.get("value").cloned();
-                }
-                _ => {}
-            }
-            let _ = g.session.save_config();
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "The current connection changed. Reload this chat.",
+            );
         }
+        let next = match crate::selection::configure(current, key, &body) {
+            Ok(cfg) => cfg,
+            Err(err) => return api_error(StatusCode::CONFLICT, "refused", err.to_string()),
+        };
+        if g.busy {
+            g.pending = Some(next);
+        } else {
+            let changed =
+                crate::selection::scope(&g.session.config) != crate::selection::scope(&next);
+            if let Err(err) = g.session.set_connection(next, changed) {
+                return api_error(StatusCode::CONFLICT, "refused", err.to_string());
+            }
+            g.pending = None;
+        }
+    } else if let Some(value) = body.get("value") {
+        if let Err(err) = g.set_preference(key, value) {
+            return api_error(StatusCode::CONFLICT, "refused", err.to_string());
+        }
+    } else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid", "Missing setting value");
     }
-    json_ok(json!({ "state": ctrl.state_json() }))
+    drop(g);
+    ctrl.invalidate_suggestion();
+    let state = ctrl.state_json();
+    ctrl.emit(json!({"type":"queue_changed","state":state}));
+    json_ok(json!({"state":state}))
 }
 
 async fn handle_session_title(

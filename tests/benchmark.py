@@ -213,7 +213,8 @@ def turn(binary, model, case):
             if case == 'edit':
                 assert (work / 'f0001').read_text() == 'revised\n' and (work / 'extra').exists()
                 assert not (work / 'f0014').exists()
-                _, ms = request(path + '/undo', {})
+                plan, _ = request(path + '/changes?undo=1')
+                _, ms = request(path + '/undo', dict(revision=plan.get('revision')))
                 assert original == {f.name: f.read_bytes() for f in work.iterdir() if f.is_file()}
                 yield 'undo', ms
 

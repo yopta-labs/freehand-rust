@@ -4,7 +4,8 @@
   const nativeRemove = Storage.prototype.removeItem;
   const known = (key) => key.startsWith("freehand.") || ["folded", "next", "noside"].includes(key);
   const dictionary = new Set(["freehand.commitDrafts", "freehand.drafts",
-    "freehand.draftImages", "freehand.draftFiles", "freehand.pendingSends", "freehand.seen"]);
+    "freehand.draftImages", "freehand.draftFiles", "freehand.pendingSends",
+    "freehand.recoveredDrafts", "freehand.seen"]);
   const saved = window.freehandSavedState || {};
   const values = { ...saved };
   let pending = {}, timer = 0, flight = null, sending = null, lastError = "", seq = 0;
@@ -26,7 +27,7 @@
     } else pending[key] = value;
     // Each revision replaces the pending patch for the next SQLite flush, not other clients' deltas.
     if (window.freehandDesktop?.saveUIState) {
-      const version = { client, seq: seq + 1, revision: ++revision };
+      const version = { client, seq: seq + 1, revision: ++revision, base: window.freehandDraftRevision ?? 0 };
       window.freehandDesktop.saveUIState(pending, version).then(() => {
         if (version.revision === revision && backupError) { backupError = ""; report(); }
       }, () => {

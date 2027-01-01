@@ -2884,6 +2884,57 @@
   const inbox = $("inbox");
   inbox.prepend(activityGlyph());
   inbox.addEventListener("click", () => open("tasks"));
+  // Recovery never injects unconfirmed text or files into a live editor. Keep the copy
+  // available for inspection and export until the user explicitly discards it.
+  const recoveryKey = "freehand.recoveredDrafts";
+  const recovery = button("Review recovered drafts", () => openDialog((box, done) => {
+    box.append(el("h2", "", "Recovered drafts"),
+      text("A newer draft was saved in another window. These recovery copies were kept separately."));
+    const list = el("div", "recovery-list");
+    for (const [id, copy] of Object.entries(recall(recoveryKey, {}))) {
+      if (!copy || typeof copy.draft !== "string") continue;
+      const row = el("section");
+      const controls = el("div", "row");
+      row.append(el("h3", "", copy.draft));
+      const value = copy.value;
+      if (typeof value === "string") {
+        const field = el("textarea");
+        field.readOnly = true;
+        field.value = value;
+        row.append(field);
+        if (copy.key === "freehand.drafts" && draftKey() === copy.draft) {
+          controls.append(button("Add to current draft", () => {
+            if (draftKey() !== copy.draft) return;
+            done();
+            putInInput(value);
+            keepDraft();
+          }));
+        }
+      } else if (Array.isArray(value)) {
+        row.append(text(value.map(file => file?.name).filter(Boolean).join(", ")));
+      }
+      controls.append(button("Download copy", () => {
+        const blob = new Blob([JSON.stringify(copy)], { type: "application/json" });
+        saveBlob(blob, "recovered-draft.json");
+      }), button("Discard copy", async () => {
+        done();
+        if (!await confirmDialog("Discard this recovery copy?", "The saved draft will not change.", "Discard copy",
+          { danger: true })) return;
+        const copies = recall(recoveryKey, {});
+        delete copies[id];
+        keep(recoveryKey, copies);
+        await window.freehandStorage.flush();
+        updateRecovery();
+      }, "danger"));
+      row.append(controls);
+      list.append(row);
+    }
+    box.append(list, button("Close", () => done()));
+  }, "draft-recovery"), "draft-storage-status");
+  const updateRecovery = () => { recovery.hidden = !Object.keys(recall(recoveryKey, {})).length; };
+  updateRecovery();
+  $("dock").prepend(recovery);
+  addEventListener("storage", event => { if (event.key === recoveryKey) updateRecovery(); });
   const storageStatus = el("button", "draft-storage-status");
   storageStatus.textContent = window.freehandStorage?.error || "";
   storageStatus.hidden = !storageStatus.textContent;

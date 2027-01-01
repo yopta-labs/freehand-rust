@@ -1394,7 +1394,7 @@ function userNode(ev) {
   action("copy", "Copy", (e) => copy(ev.text, "message copied", e.currentTarget));
   if (ev.n !== undefined) {
     node.dataset.n = ev.n;
-    action("rewind", "Go back to before this message", () => rewind(ev.n, ev.text), "back");
+    action("rewind", "Go back to before this message", () => rewind(ev.n, ev.text, ev.operation), "back");
   }
   node.append(actions);
   return node;
@@ -1959,8 +1959,9 @@ function showEvent(ev) {
       }
       mine.dataset.at = view.clock;
       if (!view.replaying && !ev.queued) {
-        const { type, text, n, pictures, images, pics, sent_at } = ev;
-        view.recording = { mine, events: [{ type, text, n, pictures, images, pics, sent_at, at: view.clock / 1000 }] };
+        const { type, text, n, pictures, images, pics, sent_at, operation } = ev;
+        const user = { type, text, n, pictures, images, pics, sent_at, operation, at: view.clock / 1000 };
+        view.recording = { mine, events: [user] };
         scheduleWindow();
       }
       if (!view.replaying) {                          // just sent: it settles into place; history is simply there
@@ -5012,8 +5013,8 @@ async function attachStored(names) {
   drawThumbs();
   for (const read of reads) {
     try {
-      const response = await fetch(`/api/sessions/${sid}/images/${read.name}`,
-                                   { headers: window.freehandAuthHeaders() });
+      const response = await fetch(`/api/sessions/${sid}/images/${read.name}?reattach=1`,
+                                   { cache: "no-store", headers: window.freehandAuthHeaders() });
       if (!response.ok) throw new Error("This image could not be read back");
       const blob = await response.blob();
       const data = await new Promise((resolve, reject) => {
@@ -5027,7 +5028,9 @@ async function attachStored(names) {
         draftImages[key] = images;
         attachmentReads.splice(attachmentReads.indexOf(read), 1);
       }
-    } catch { if (!read.cancelled) read.error = "This image could not be read back"; }
+    } catch {
+      if (!read.cancelled) read.error = "The original image could not be verified. Please select it again.";
+    }
     if (draftKey() === key) drawThumbs();
   }
 }
@@ -6247,11 +6250,18 @@ const showChanges = guard(async (commit, to, background = false, current = null)
   drawChanges(same);
 });
 async function revertFiles(paths) {
+  const load = sessionLoad, shown = diffData?.data;
+  const plan = await api(at("changes?undo=1"));
+  if (load !== sessionLoad) return;
+  if (!plan.revision || plan.commit !== shown?.commit || plan.to !== shown?.to) {
+    throw new Error("Files or checkpoint changed. Review the changes again.");
+  }
   const sure = await confirmDialog(`Revert ${paths.length === 1 ? paths[0] : plural(paths.length, "file")}?`,
-    `Back as ${paths.length === 1 ? "it was" : "they were"} ${since(diffData?.data?.label)}. The other files keep `
+    `Back as ${paths.length === 1 ? "it was" : "they were"} ${since(shown.label)}. The other files keep `
     + "their changes; the model is told with your next message.", "Revert", { danger: true });
-  if (!sure) return;
-  const done = await api(at("revert-files"), { paths });
+  if (!sure || load !== sessionLoad) return;
+  const done = await api(at("revert-files"), { paths, revision: plan.revision });
+  if (load !== sessionLoad) return;
   toast(done.files.length ? `Reverted ${plural(done.files.length, "file")}` : "Nothing to revert");
   showChanges(null, null, true);
 }
@@ -6389,10 +6399,11 @@ const undo = guard(async () => {
   if (!view.session || !view.state) { toast("no session yet"); return; }
   if (view.state.busy) { toast("this waits until the model is done"); return; }
   const load = sessionLoad;
-  const data = await api(at("changes"));
+  const data = await api(at("changes?undo=1"));
   if (load !== sessionLoad) return;
   if (data.off) { notice(data.off); return; }
   if (!data.files.length) { toast("no file has changed since your last message"); return; }
+  if (!data.revision) throw new Error("Restart the local service to confirm file changes safely.");
   const verbs = { A: "remove ", M: "restore", D: "restore" };
   const lines = data.files.map((f) => `${verbs[f.status] || f.status}  ${f.path}`);
   const listing = el("div", "files-list", lines.join("\n"));
@@ -6401,45 +6412,14 @@ const undo = guard(async () => {
     + "The model is told with your next message.";
   const sure = await confirmDialog("Undo these changes?", about, "Yes, restore these files", { extra: listing });
   if (!sure || load !== sessionLoad) return;
-  const done = await api(at("undo"), {});
+  const done = await api(at("undo"), { revision: data.revision });
   if (load !== sessionLoad) return;
   setState(done.state);
   toast(`${plural(done.files.length, "file")} restored`);
   await refreshChanged();
 });
 
-async function rewindPreview(id, n) {
-  const base = `/api/sessions/${id}`;
-  try { return await api(`${base}/rewind-preview?n=${n}`); }
-  catch (error) { if (error.httpStatus !== 404) throw error; }
-  // Source-mode desktop can show new UI while an older service keeps a turn alive. Its existing diff API
-  // can preview a recorded checkpoint; never substitute the latest turn for the message the person chose.
-  const { history, state } = await api(base);
-  if (state && atWork(state)) throw new Error("This waits until the model is done.");
-  const start = history.findIndex(event => event.type === "user" && event.n === n);
-  if (start < 0) throw new Error("There is no such message to go back to.");
-  const later = history.slice(start + 1);
-  const next = later.findIndex(event => event.type === "user" && Number.isInteger(event.n));
-  const turn = next < 0 ? later : later.slice(0, next);
-  const checkpoint = turn.find(event => event.type === "changes" && /^[a-f0-9]{7,64}$/.test(event.commit || ""));
-  if (!checkpoint) {
-    if (next < 0) {
-      const current = await api(`${base}/changes`);
-      if (!current.off && current.label === history[start].text.slice(0, 200) && !current.files.length) return current;
-    }
-    throw Object.assign(new Error("This running service cannot preview this message. "
-      + "You can still choose whether to revert files; they will be checked when you confirm."),
-      { code: "preview_unsupported" });
-  }
-  const owned = new Set(later.filter(event => event.type === "changes")
-    .flatMap(event => (event.files || []).map(file => file.path)));
-  const data = await api(`${base}/changes?commit=${encodeURIComponent(checkpoint.commit)}`);
-  if (!Array.isArray(data.files)) throw new Error("The service returned an invalid file preview.");
-  return { ...data, files: data.files.filter(file => owned.has(file.path)), legacy: true,
-    partial: later.some(event => event.type === "changes" && event.files?.length >= 200) };
-}
-
-function confirmRewind(id, n) {
+function confirmRewind(id, n, text, operation) {
   return openDialog((box, done) => {
     const form = el("form"), header = el("div", "rewind-header");
     const title = el("h2", "", "Confirm Undo");
@@ -6456,7 +6436,7 @@ function confirmRewind(id, n) {
     files.type = "checkbox";
     files.name = "revert-files";
     files.checked = true;
-    let desiredFiles = true, loading = true, conflicts = 0;
+    let desiredFiles = true, confirmation = null, conflicts = 0;
     label.append(files, el("span", "", "Revert file changes"));
     const listing = el("div", "rewind-files");
     const status = el("p", "rewind-status", "Loading changes…");
@@ -6478,7 +6458,7 @@ function confirmRewind(id, n) {
       event.preventDefault();
       const revert = files.checked && !files.disabled;
       if (confirm.disabled || !active()) return;
-      done({ what: revert ? "both" : "conversation", force: revert && conflicts > 0 });
+      done({ what: revert ? "both" : "conversation", force: revert && conflicts > 0, confirmation });
     });
     box.onkeydown = (event) => {
       if (event.key === "Enter" && event.target === box && !composing(event)) {
@@ -6495,17 +6475,22 @@ function confirmRewind(id, n) {
     files.addEventListener("change", () => {
       desiredFiles = files.checked;
       listing.classList.toggle("not-restoring", !files.checked);
-      confirm.disabled = loading && desiredFiles;
+      confirm.disabled = !confirmation;
       relabel();
     });
     const load = async () => {
       status.textContent = "Loading changes…";
       status.hidden = false;
-      loading = true;
-      confirm.disabled = desiredFiles;
+      confirmation = null;
+      confirm.disabled = true;
       try {
-        const data = await rewindPreview(id, n);
-        if (!Array.isArray(data.files)) throw new Error("The service returned an invalid file preview.");
+        const data = await api(`/api/sessions/${id}/rewind-preview?n=${n}`);
+        if (!Array.isArray(data.files) || !data.confirmation?.history) {
+          throw new Error("Restart the local service to confirm changes safely.");
+        }
+        if (operation ? operation !== data.operation : text != null && text !== data.text) {
+          throw new Error("The conversation changed. Reload this chat before rewinding.");
+        }
         if (!active()) return;
         listing.replaceChildren();
         for (const file of data.files) {
@@ -6532,10 +6517,8 @@ function confirmRewind(id, n) {
         status.textContent = data.off || (conflicts
           ? `${plural(conflicts, "file")} also changed after the agent edited ${conflicts > 1 ? "them" : "it"}, in the `
             + "same places. Reverting replaces those changes; you can put them back afterwards."
-          : data.partial
-          ? "Some file changes may not be listed. Files are checked again when you confirm."
-          : data.files.length ? (data.legacy ? "Files are checked again when you confirm." : "")
-            : "No file changes to revert.");
+          : data.files.length ? "" : "No file changes to revert.");
+        confirmation = data.confirmation;
         status.hidden = !status.textContent;
       } catch (error) {
         if (!active()) return;
@@ -6549,15 +6532,8 @@ function confirmRewind(id, n) {
         retry.type = "button";
         retry.addEventListener("click", load);
         status.append(retry);
-        if (error.code === "preview_unsupported" && window.freehandWorkbench) {
-          const health = el("button", "btn", "Service health");
-          health.type = "button";
-          health.addEventListener("click", () => { done(null); window.freehandWorkbench.open("health"); });
-          status.append(health);
-        }
       }
-      loading = false;
-      if (active()) confirm.disabled = false;
+      if (active()) confirm.disabled = !confirmation;
     };
     void load();
   }, "rewind-dialog");
@@ -6572,7 +6548,7 @@ function restoreUserMessage(text) {
   drawThumbs();
 }
 
-const rewind = guard(async (n, text) => {
+const rewind = guard(async (n, text, operation) => {
   if (!view.state) return;
   const id = view.session, load = sessionLoad;
   const current = () => load === sessionLoad && view.session === id;
@@ -6585,9 +6561,9 @@ const rewind = guard(async (n, text) => {
     return;
   }
   notice("");
-  const choice = await confirmRewind(id, n);
+  const choice = await confirmRewind(id, n, text, operation);
   if (!choice || !current()) return;
-  const done = await api(`/api/sessions/${id}/rewind`, { n, what: choice.what, force: choice.force });
+  const done = await api(`/api/sessions/${id}/rewind`, { n, ...choice });
   if (!current()) return;
   if (done.conversation) drawHistory(done.history);
   setState(done.state);
@@ -6595,6 +6571,7 @@ const rewind = guard(async (n, text) => {
   if (done.pictures && done.pictures.length) await attachStored(done.pictures);   // its images, back with it
   if (!current()) return;
   keepDraft();
+  if (done.missing_pictures) notice("The original image could not be verified. Please select it again.");
   const overwritten = done.overwritten || [];
   toast(overwritten.length ? `rewound; your changes to ${plural(overwritten.length, "file")} were replaced`
     : done.conversation ? "rewound" : `${plural(done.files, "file")} restored`,

@@ -7,7 +7,7 @@ use crate::config::{
 use crate::prompt::compose_session_prompt_file;
 use anyhow::{anyhow, bail, Context, Result};
 use rand::Rng;
-pub use rewind::RewindResult;
+pub use rewind::{RewindConfirmation, RewindPreview, RewindResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
@@ -157,7 +157,7 @@ impl SessionMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageTurnIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_sha: Option<String>,
@@ -1087,7 +1087,8 @@ pub(crate) fn lock_session(dir: &Path) -> Result<SessionLocks> {
         Ok(SessionFileLock(file))
     };
     let guards = [acquire("session.lock")?, acquire("checkpoint.lock")?];
-    checkpoint::recover(dir).context("Cannot recover the last session checkpoint")?;
+    checkpoint::recover(dir)
+        .map_err(|e| anyhow!("Cannot recover the last session checkpoint: {e:#}"))?;
     Ok(guards)
 }
 

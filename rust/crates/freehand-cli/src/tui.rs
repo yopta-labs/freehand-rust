@@ -17,10 +17,10 @@ use freehand_core::export::{export_session_html, export_session_markdown};
 use freehand_core::mcp::{get_mcp_server, list_mcp_servers, list_mcp_tools_with_config};
 use freehand_core::prompt::discover_skills;
 use freehand_core::session::{
-    list_all_sessions, trash_session, CreateSessionOpts, MessageTurnIndex, SessionHandle,
-    SessionMeta,
+    list_all_sessions, trash_session, CreateSessionOpts, MessageTurnIndex, RewindPreview,
+    SessionHandle, SessionMeta,
 };
-use freehand_core::snapshots::{RewindFilePreview, SnapshotManager};
+use freehand_core::snapshots::SnapshotManager;
 use freehand_core::stats_gc::collect_usage_stats;
 use freehand_core::transcript::{TranscriptEditOutcome, TranscriptManager};
 use freehand_core::VERSION;
@@ -241,7 +241,7 @@ struct RewindModalState {
     messages: Vec<MessageTurnIndex>,
     selected_idx: usize,
     mode: RewindMode,
-    preview: std::result::Result<Vec<RewindFilePreview>, String>,
+    preview: std::result::Result<RewindPreview, String>,
     awaiting_force_confirm: bool,
 }
 
@@ -536,7 +536,7 @@ impl TuiApp {
             return;
         }
         let selected_idx = messages.len() - 1;
-        let preview = compute_rewind_preview(&self.session, selected_idx);
+        let preview = compute_rewind_preview(&self.session, &messages, selected_idx);
         self.modal = Some(ActiveModal::Rewind(RewindModalState {
             messages,
             selected_idx,
@@ -742,17 +742,16 @@ impl TuiApp {
 
 fn compute_rewind_preview(
     session: &SessionHandle,
+    messages: &[MessageTurnIndex],
     turn_idx: usize,
-) -> std::result::Result<Vec<RewindFilePreview>, String> {
-    let snaps = SnapshotManager::new(
-        &PathBuf::from(&session.config.workdir),
-        &session.dir,
-        &session.id,
-    );
-    if let Some(reason) = snaps.disabled_reason {
-        return Err(reason);
+) -> std::result::Result<RewindPreview, String> {
+    let preview = session
+        .rewind_preview(turn_idx, None)
+        .map_err(|e| e.to_string())?;
+    if messages != session.load_messages_index() {
+        return Err("The conversation changed. Reopen the preview.".into());
     }
-    snaps.rewind_preview(turn_idx).map_err(|e| e.to_string())
+    Ok(preview)
 }
 
 fn filter_sessions_for_resume(workdir: &str, all_folders: bool) -> Vec<SessionHandle> {
@@ -1543,14 +1542,16 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
             KeyCode::Up | KeyCode::Char('k') => {
                 if st.selected_idx > 0 {
                     st.selected_idx -= 1;
-                    st.preview = compute_rewind_preview(&app.session, st.selected_idx);
+                    st.preview =
+                        compute_rewind_preview(&app.session, &st.messages, st.selected_idx);
                     st.awaiting_force_confirm = false;
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if st.selected_idx + 1 < st.messages.len() {
                     st.selected_idx += 1;
-                    st.preview = compute_rewind_preview(&app.session, st.selected_idx);
+                    st.preview =
+                        compute_rewind_preview(&app.session, &st.messages, st.selected_idx);
                     st.awaiting_force_confirm = false;
                 }
             }
@@ -1568,7 +1569,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                 let has_conflict = st
                     .preview
                     .as_ref()
-                    .map(|list| list.iter().any(|f| f.conflict))
+                    .map(|preview| preview.files.iter().any(|f| f.conflict))
                     .unwrap_or(false);
 
                 if mode.includes_code() && has_conflict && !st.awaiting_force_confirm {
@@ -1577,11 +1578,18 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                     return;
                 }
 
-                let result = match app.session.rewind_to(
+                let Ok(preview) = &st.preview else {
+                    app.entries.push(ChatEntry::Error(
+                        "Reopen the preview before rewinding.".into(),
+                    ));
+                    return;
+                };
+                let result = match app.session.rewind_confirmed(
                     target_idx,
                     mode.includes_conversation(),
                     mode.includes_code(),
                     st.awaiting_force_confirm,
+                    &preview.confirmation,
                 ) {
                     Ok(result) => result,
                     Err(e) => {
@@ -3135,7 +3143,11 @@ fn draw_rewind_modal(f: &mut Frame, screen: Rect, st: &RewindModalState, pal: &T
             Style::default().fg(pal.dim),
         )));
     } else {
-        match &st.preview {
+        let files = st.preview.as_ref().and_then(|preview| match &preview.off {
+            Some(reason) => Err(reason),
+            None => Ok(&preview.files),
+        });
+        match files {
             Ok(files) if files.is_empty() => {
                 prev_lines.push(Line::from(Span::styled(
                     " Affected files: none (working tree matches checkpoint).",

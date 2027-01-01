@@ -1,4 +1,21 @@
 export default {
+  "Review recovered drafts": "Проверить восстановленные черновики",
+  "Recovered drafts": "Восстановленные черновики",
+  "A newer draft was saved in another window. These recovery copies were kept separately.":
+    "В другом окне сохранён более новый черновик. Резервные копии сохранены отдельно.",
+  "Add to current draft": "Добавить к текущему черновику",
+  "Download copy": "Скачать копию",
+  "Discard copy": "Удалить копию",
+  "Discard this recovery copy?": "Удалить эту резервную копию?",
+  "The saved draft will not change.": "Сохранённый черновик не изменится.",
+  "The original image could not be verified. Please select it again.":
+    "Не удалось проверить исходное изображение. Прикрепите его заново.",
+  "Files or checkpoint changed. Review the changes again.":
+    "Файлы или снимок изменились. Проверьте изменения заново.",
+  "The conversation changed. Reload this chat and review the changes again.":
+    "Переписка изменилась. Откройте чат заново и проверьте изменения.",
+  "The conversation changed. Reload this chat before rewinding.":
+    "Переписка изменилась. Перед откатом откройте чат заново.",
   "Some images could not be sent. Reattach them if needed.":
     "Некоторые изображения не отправлены. При необходимости прикрепите их заново.",
   "Tool results": "Результаты команд",

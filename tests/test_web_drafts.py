@@ -238,3 +238,33 @@ def test_reload_after_dropped_post_to_new_port_returns_the_message_once(page):
         assert composer(page) == ['pending\n\nfollow up', ['pending'], ['pending.png']]
         assert page.eval('!view.sent.length && !view.waiting.length')
         flush(page)
+
+
+def test_desktop_recovery_uses_bootstrap_revision_and_keeps_conflicting_text_separate(open_page):
+    page = open_page('''window.backups = []; window.freehandDesktop = {
+        saveUIState: async (_, version) => { backups.push(version); }, ackUIState: async () => {},
+    };''')
+    page.open_session()
+    sid = page.eval('view.session')
+    copies = {'conflict': {'draft': sid, 'key': 'freehand.drafts', 'value': 'recovered'}}
+    patch = {'freehand.drafts': {sid: 'confirmed'}, 'freehand.recoveredDrafts': copies}
+    assert page.eval('freehandStorage.flush()')
+    page.eval(f'api("/api/workbench/state", {{changes:{json.dumps(patch)}}})')
+    page.restart()
+    page.wait_for('input.value === "confirmed"')
+    assert page.eval('freehandDraftRevision > 0')
+    page.tab.get_by_text('Review recovered drafts', exact=True).click(timeout=4000)
+    assert page.tab.locator('.draft-recovery textarea').input_value(timeout=4000) == 'recovered'
+    assert page.eval('input.value') == 'confirmed'
+    page.tab.get_by_text('Add to current draft', exact=True).click(timeout=4000)
+    assert page.eval('input.value') == 'recovered\n\nconfirmed'
+    flush(page)
+    assert page.eval('backups.at(-1).base === freehandDraftRevision')
+    page.tab.get_by_text('Review recovered drafts', exact=True).click(timeout=4000)
+    page.tab.get_by_text('Discard copy', exact=True).click(timeout=4000)
+    page.tab.locator('dialog[open]').get_by_text('Discard copy', exact=True).click(timeout=4000)
+    page.wait_for('!Object.keys(recall("freehand.recoveredDrafts", {})).length')
+    flush(page)
+    page.restart()
+    page.wait_for('input.value === "recovered\\n\\nconfirmed"')
+    assert not page.tab.get_by_text('Review recovered drafts', exact=True).is_visible()

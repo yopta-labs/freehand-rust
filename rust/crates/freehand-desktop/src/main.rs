@@ -2155,7 +2155,8 @@ startxref\n271\n%%EOF\n";
             .update_ui_recovery(&json!({"changes": {"freehand.drafts": null}}), false)
             .unwrap();
         bridge.replay_recovery_into(&store).unwrap();
-        assert!(!store.bootstrap_js().contains("draft two"));
+        // A legacy blanket delete has no base and cannot prove that the saved text is obsolete.
+        assert!(store.bootstrap_js().contains("draft two"));
     }
 
     #[test]

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod capture;
+pub(crate) mod worktree;
+use crate::session::checkpoint::Checkpoint;
 pub(crate) mod maintenance;
 #[cfg(test)]
 mod tests;
@@ -548,12 +550,38 @@ impl SnapshotManager {
 
     pub fn undo(&self, force: bool) -> Result<UndoOutcome> {
         let _session = crate::session::lock_session(&self.session_dir)?;
-        let _guard = self.lock_store()?;
-        let entries = self.try_entries()?;
-        let last = entries.last().context("Nothing to undo in this session.")?;
-        let result = self.restore_steps(&entries, entries.len() - 1, force, None)?;
+        self.undo_locked(force, None, None)
+    }
+
+    pub fn undo_preview(&self) -> Result<FilePreview> {
+        let _session = crate::session::lock_session(&self.session_dir)?;
+        self.preview_locked(None)
+    }
+
+    pub(crate) fn undo_locked(
+        &self,
+        force: bool,
+        selected: Option<&[String]>,
+        expected: Option<&str>,
+    ) -> Result<UndoOutcome> {
+        // The review drawer previews the full turn. Check that plan before narrowing it
+        // to the chosen paths; a different latest turn may also have edited the same path.
+        let filter = if expected.is_some() { None } else { selected };
+        let mut plan = self.plan_locked(None, filter, expected)?;
+        if let (Some(paths), Some(_)) = (selected, expected) {
+            anyhow::ensure!(
+                !paths.is_empty()
+                    && paths
+                        .iter()
+                        .all(|rel| plan.steps.iter().any(|s| &s.path == rel)),
+                "Review the changes again before restoring these files."
+            );
+            plan.steps.retain(|step| paths.contains(&step.path));
+        }
+        let label = plan.entries[plan.at].label.clone();
+        let result = self.apply_files(plan, force, selected.is_some())?;
         Ok(UndoOutcome {
-            label: last.label.clone(),
+            label,
             files: result.files,
         })
     }
@@ -646,17 +674,63 @@ impl SnapshotManager {
 
     /// Previews what rewinding files back to `target_commit` would do to each file.
     pub fn rewind_preview_commit(&self, target_commit: &str) -> Result<Vec<RewindFilePreview>> {
-        let _guard = self.lock_store()?;
+        Ok(self.preview_locked(Some(target_commit))?.files)
+    }
+
+    pub(crate) fn plan_locked(
+        &self,
+        target: Option<&str>,
+        selected: Option<&[String]>,
+        expected: Option<&str>,
+    ) -> Result<RestorePlan> {
+        let guard = self.lock_store()?;
         let shadow = self.ensure_repo()?;
         let entries = self.try_entries()?;
-        let at = entries
-            .iter()
-            .position(|e| e.commit == target_commit)
-            .ok_or_else(|| {
-                anyhow!("That file checkpoint is no longer in this session; only the conversation can go back.")
-            })?;
+        let at = match target {
+            Some(id) => entries.iter().position(|e| e.commit == id)
+                .context("That file checkpoint is no longer in this session; only the conversation can go back.")?,
+            None => entries.len().checked_sub(1).context("Nothing to undo in this session.")?,
+        };
+        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..], selected)?;
+        // A capture gets a random commit ID every time. Bind the actual source blob IDs,
+        // including conflict contents, not just filenames or line counts from the preview.
+        let mut digest = Sha256::new();
+        serde_json::to_writer(
+            &mut digest,
+            &(&self.session_id, &self.workdir, &entries[at..]),
+        )?;
+        for step in &steps {
+            serde_json::to_writer(&mut digest, &(&step.path, &step.original, step.how))?;
+            if let PlannedTarget::Merged(data) = &step.target {
+                digest.update(Sha256::digest(data));
+            }
+        }
+        let revision = hex::encode(digest.finalize());
+        anyhow::ensure!(
+            expected.is_none_or(|v| v == revision),
+            "Files or checkpoint changed. Review the changes again."
+        );
+        Ok(RestorePlan {
+            guard,
+            shadow,
+            entries,
+            at,
+            now_commit,
+            steps,
+            revision,
+        })
+    }
 
-        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..], None)?;
+    pub(crate) fn preview_locked(&self, target: Option<&str>) -> Result<FilePreview> {
+        let RestorePlan {
+            guard: _guard,
+            shadow,
+            entries,
+            at,
+            now_commit,
+            steps,
+            revision,
+        } = self.plan_locked(target, None, None)?;
         let mut previews = Vec::with_capacity(steps.len());
 
         for step in steps {
@@ -699,7 +773,14 @@ impl SnapshotManager {
             });
         }
 
-        Ok(previews)
+        let entry = &entries[at];
+        Ok(FilePreview {
+            files: previews,
+            revision,
+            commit: entry.commit.clone(),
+            to: entry.end.clone(),
+            label: entry.label.clone(),
+        })
     }
 
     /// Rewinds working-tree files back to `target_commit` across one or more turns, preserving unrelated
@@ -707,36 +788,44 @@ impl SnapshotManager {
     /// records a backup of overwritten user edits restorable via `put_back()`).
     pub fn rewind_code_to(&self, target_commit: &str, force: bool) -> Result<RewindCodeOutcome> {
         let _session = crate::session::lock_session(&self.session_dir)?;
-        self.rewind_locked(target_commit, force)
+        let plan = self.plan_locked(Some(target_commit), None, None)?;
+        self.apply_files(plan, force, false)
     }
 
-    pub(crate) fn rewind_locked(
+    pub(crate) fn apply_files(
         &self,
-        target_commit: &str,
+        plan: RestorePlan,
         force: bool,
+        selective: bool,
     ) -> Result<RewindCodeOutcome> {
-        let _guard = self.lock_store()?;
-        let entries = self.try_entries()?;
-        let at = entries
-            .iter()
-            .position(|e| e.commit == target_commit)
-            .ok_or_else(|| {
-                anyhow!("That file checkpoint is no longer in this session; only the conversation can go back.")
-            })?;
-
-        self.restore_steps(&entries, at, force, None)
+        let mut cp = Checkpoint::begin(&self.session_dir)?;
+        match self.restore_steps(plan, force, selective, &mut cp) {
+            Ok(outcome) => {
+                cp.commit_files()?;
+                Ok(outcome)
+            }
+            Err(err) => Err(cp.abort(err)),
+        }
     }
 
-    fn restore_steps(
+    pub(crate) fn restore_steps(
         &self,
-        entries: &[SnapshotEntry],
-        at: usize,
+        plan: RestorePlan,
         force: bool,
-        selected: Option<&[String]>,
+        selective: bool,
+        cp: &mut Checkpoint,
     ) -> Result<RewindCodeOutcome> {
-        let shadow = self.ensure_repo()?;
+        let RestorePlan {
+            guard,
+            shadow,
+            entries,
+            at,
+            now_commit,
+            steps,
+            ..
+        } = plan;
+        cp.store = Some(guard);
         let target_commit = &entries[at].commit;
-        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..], selected)?;
         let conflicts: Vec<String> = steps
             .iter()
             .filter(|s| s.how == StepHow::Conflict)
@@ -766,44 +855,7 @@ impl SnapshotManager {
         if !conflicts.is_empty() {
             write_atomic_0600(&backup_path, &serde_json::to_vec_pretty(&backup)?)?;
         }
-        let mut actions = Vec::with_capacity(steps.len());
-        for step in steps {
-            match step.target {
-                PlannedTarget::Absent => {
-                    self.remove_file_and_empty_parents(&step.path)?;
-                    actions.push(UndoFileAction {
-                        status: "D".into(),
-                        path: step.path,
-                    });
-                }
-                PlannedTarget::Commit { commit, .. } => {
-                    let existed_now = self.tree_entry(&shadow, &now_commit, &step.path)?.is_some();
-                    let lit = format!(":(literal){}", step.path);
-                    self.run_git(&shadow, &["checkout", &commit, "--", &lit])?;
-                    actions.push(UndoFileAction {
-                        status: if existed_now { "M".into() } else { "A".into() },
-                        path: step.path,
-                    });
-                }
-                PlannedTarget::Merged(bytes) => {
-                    let target = self.workdir.join(&step.path);
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let mode = fs::symlink_metadata(&target)?.permissions();
-                    let mut tmp = tempfile::NamedTempFile::new_in(
-                        target.parent().context("missing parent")?,
-                    )?;
-                    std::io::Write::write_all(&mut tmp, &bytes)?;
-                    tmp.as_file().set_permissions(mode)?;
-                    tmp.persist(&target)?;
-                    actions.push(UndoFileAction {
-                        status: "K".into(),
-                        path: step.path,
-                    });
-                }
-            }
-        }
+        let actions = worktree::apply(self, &shadow, &cp.pending_dir(), &now_commit, &steps)?;
 
         if !conflicts.is_empty() {
             backup.restored_commit = Some(
@@ -812,7 +864,7 @@ impl SnapshotManager {
             );
             write_atomic_0600(&backup_path, &serde_json::to_vec_pretty(&backup)?)?;
         }
-        if selected.is_none() {
+        if !selective {
             self.save_entries(&entries[..at])?;
         }
         Ok(RewindCodeOutcome {
@@ -832,16 +884,7 @@ impl SnapshotManager {
             validate_safe_rel_path(&self.workdir, rel)?;
         }
         let _session = crate::session::lock_session(&self.session_dir)?;
-        let _guard = self.lock_store()?;
-        let entries = self.try_entries()?;
-        let last = entries
-            .last()
-            .context("There is no checkpoint to restore these files from.")?;
-        let result = self.restore_steps(&entries, entries.len() - 1, false, Some(paths))?;
-        Ok(UndoOutcome {
-            label: last.label.clone(),
-            files: result.files,
-        })
+        self.undo_locked(false, Some(paths), None)
     }
 
     /// Restores user edits that were overwritten by a forced `rewind_code_to(..., true)`.
@@ -1119,6 +1162,7 @@ impl SnapshotManager {
                 steps.push(PlannedStep {
                     path,
                     how,
+                    original: now_oid,
                     target: cur_target,
                 });
             }
@@ -1128,7 +1172,26 @@ impl SnapshotManager {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestorePlan {
+    guard: fs::File,
+    shadow: PathBuf,
+    entries: Vec<SnapshotEntry>,
+    at: usize,
+    now_commit: String,
+    steps: Vec<PlannedStep>,
+    revision: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FilePreview {
+    pub files: Vec<RewindFilePreview>,
+    pub revision: String,
+    pub commit: String,
+    pub to: Option<String>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 enum StepHow {
     Restore,
     Kept,
@@ -1144,6 +1207,7 @@ enum PlannedTarget {
 
 #[derive(Debug, Clone)]
 struct PlannedStep {
+    original: Option<String>,
     path: String,
     how: StepHow,
     target: PlannedTarget,

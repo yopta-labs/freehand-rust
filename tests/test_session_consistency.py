@@ -33,6 +33,13 @@ def open_chat(page, folder):
     page.wait_for(f'view.session === "{folder.name}" && !!view.state')
 
 
+def rewind(page, n, what='conversation', force=False, confirmation=None):
+    if confirmation is None:
+        confirmation = page.eval(f'api(at("rewind-preview?n={n}"))')["confirmation"]
+    body = json.dumps(dict(n=n, what=what, force=force, confirmation=confirmation))
+    return page.eval(f'api(at("rewind"), {body}).catch(e => ({{status:e.httpStatus, error:e.message}}))')
+
+
 def run(home, project, *args):
     env = {'PATH': os.environ['PATH'], 'HOME': str(home.parent), 'FREEHAND_HOME': str(home)}
     return subprocess.run([BIN, *args], env=env, cwd=project, stdin=subprocess.DEVNULL,
@@ -75,9 +82,15 @@ def chat(page):
                 if release.wait(15):
                     self.send_error(400, 'Local test error')
                 return
-            if last.get('content') == 'edit-file':
+            edits = {
+                'edit-file': 'printf later > later.txt',
+                'edit-other': 'printf first > first.txt',
+                'edit-many': 'printf added > added; printf changed > changed; rm removed',
+            }
+            command = edits.get(str(last.get('content')))
+            if command:
                 tool = {'index': 0, 'id': 'case2', 'type': 'function', 'function': {
-                    'name': 'bash', 'arguments': json.dumps({'command': 'printf later > later.txt'})}}
+                    'name': 'bash', 'arguments': json.dumps({'command': command})}}
                 choice = {'delta': {'tool_calls': [tool]}, 'finish_reason': 'tool_calls'}
             else:
                 choice = {'delta': {'content': f'ok-{len(calls)}'}, 'finish_reason': 'stop'}
@@ -227,7 +240,7 @@ def test_a04_rewind_before_compacted_turn_excludes_later_input(page, chat):
     transcript = folder / 'transcript.json'
     assert len(calls) == 4 and '<summary>' in transcript.read_text()
     open_chat(page, folder)
-    result = page.eval('api(at("rewind"), {n:1, what:"conversation"})')
+    result = rewind(page, 1)
     assert result['text'] == 'second-turn' and len(read(folder / 'messages.json')) == 1
     assert 'future-turn' not in transcript.read_text()
     configure(folder, compaction=False)
@@ -246,7 +259,7 @@ def test_edited_context_blocks_combined_rewind_before_touching_worktree(page, ch
     data['items'][1]['content'] = 'edited manually'
     transcript.write_text(json.dumps(data))
     open_chat(page, folder)
-    status = page.eval('api(at("rewind"), {n:1, what:"both", force:true}).then(() => 200, e => e.httpStatus)')
+    status = rewind(page, 1, 'both', force=True)['status']
     assert status == 409 and read(transcript) == data
     assert len(read(folder / 'messages.json')) == 2
     assert Path(page.project, 'later.txt').read_text() == 'later'
@@ -263,7 +276,7 @@ def test_legacy_index_requires_an_unambiguous_boundary(page, chat):
         del msg['through_sha']
     index.write_text(json.dumps(messages))
     open_chat(page, folder)
-    assert page.eval('api(at("rewind"), {n:1, what:"conversation"}).then(d => d.text)') == 'second'
+    assert rewind(page, 1)['text'] == 'second'
     assert len(read(index)) == 1 and 'second' not in (folder / 'transcript.json').read_text()
 
 
@@ -272,7 +285,7 @@ def test_identical_prompts_on_distinct_turns_keep_only_the_selected_prefix(page,
     for _ in range(3):
         assert resume(page, folder, 'repeat').returncode == 0
     open_chat(page, folder)
-    assert page.eval('api(at("rewind"), {n:1, what:"conversation"}).then(d => d.text)') == 'repeat'
+    assert rewind(page, 1)['text'] == 'repeat'
     assert resume(page, folder, 'verify').returncode == 0
     messages = calls[-1]['messages']
     assert [m['content'] for m in messages if m['role'] == 'assistant'] == ['ok-1']
@@ -286,6 +299,7 @@ def test_a05_branch_undo_does_not_revert_later_parent_changes(page, chat):
     marker = Path(page.project, 'later.txt')
     assert marker.exists()
     open_chat(page, folder)
+    plan = page.eval('api(at("changes?undo=1"))')
     sid = page.eval('api(at("branch"), {n:0}).then(d => d.id)')
     fork = page.home / 'sessions' / sid
     assert len(read(fork / 'messages.json')) == 1
@@ -294,8 +308,9 @@ def test_a05_branch_undo_does_not_revert_later_parent_changes(page, chat):
     assert not read(fork / 'messages.json')[0].get('commit')
     # Old versions copied the entire parent index. It must not grant Undo in an existing fork either.
     (fork / 'snapshots.json').write_bytes((folder / 'snapshots.json').read_bytes())
-    status = page.eval('api(at("undo"), {}).then(() => 200, e => e.httpStatus)')
-    assert status == 409
+    assert page.eval('api(at("changes?undo=1")).then(() => 200, e => e.httpStatus)') == 409
+    body = json.dumps(dict(revision=plan['revision']))
+    assert page.eval(f'api(at("undo"), {body}).then(() => 200, e => e.httpStatus)') == 409
     assert marker.exists(), 'Undo in a branch removed a file created later in the parent'
 
 
@@ -314,7 +329,7 @@ def test_a06_html_export_uses_only_the_replacement_image(page, chat, legacy):
         }}]}})''')
         wait_turn(page, folder, i + 1)
         if i == 0:
-            page.eval('api(at("rewind"), {n:0, what:"conversation"})')
+            assert rewind(page, 0)['conversation']
     if legacy:
         journal = folder / 'log/journal.jsonl'
         events = [json.loads(line) for line in journal.read_text().splitlines()]
@@ -575,3 +590,221 @@ def test_active_shell_is_not_daemon_idle_time(tmp_path):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def test_undo_requires_the_previewed_turn_and_allows_a_fresh_confirmation(page, chat):
+    folder, _, _ = chat
+    first, later = (Path(page.project, name) for name in ('first.txt', 'later.txt'))
+    assert resume(page, folder, 'first').returncode == 0
+    assert resume(page, folder, 'edit-file').returncode == 0 and later.exists()
+    open_chat(page, folder)
+    page.eval('void undo()')
+    page.wait_for('document.querySelector(".files-list")?.textContent.includes("later.txt")')
+    assert resume(page, folder, 'edit-other').returncode == 0
+    with page.tab.expect_response('**/undo', timeout=4000) as response:
+        page.tab.get_by_text('Yes, restore these files', exact=False).click(timeout=4000)
+    assert response.value.status == 409 and first.exists() and later.exists()
+    assert page.eval('api(at("undo"), {}).then(() => 200, e => e.httpStatus)') == 409
+    page.eval('void undo()')
+    page.wait_for('document.querySelector(".files-list")?.textContent.includes("first.txt")')
+    with page.tab.expect_response('**/undo', timeout=4000) as response:
+        page.tab.get_by_text('Yes, restore these files', exact=False).click(timeout=4000)
+    assert response.value.status == 200 and not first.exists() and later.exists()
+
+
+def test_stale_rewind_cannot_remove_an_identical_replacement(page, chat):
+    from test_web_drafts import another_window
+    folder, _, _ = chat
+    for text in ['first', 'edit-file']:
+        assert resume(page, folder, text).returncode == 0
+    open_chat(page, folder)
+    second = another_window(page)
+    open_chat(second, folder)
+    page.eval('void rewind(1,"edit-file")')
+    page.wait_for('!document.querySelector(".rewind-confirm")?.disabled && !!document.querySelector(".rewind-file")')
+    assert rewind(second, 1)['conversation']
+    assert resume(page, folder, 'edit-file').returncode == 0
+    before = (folder / 'messages.json').read_bytes()
+    with page.tab.expect_response('**/rewind', timeout=4000) as response:
+        page.tab.locator('.rewind-confirm').click(timeout=4000)
+    assert response.value.status == 409
+    assert before == (folder / 'messages.json').read_bytes() and len(read(folder / 'messages.json')) == 2
+    assert Path(page.project, 'later.txt').read_text() == 'later'
+
+
+def test_force_rewind_requires_the_same_conflict_contents(page, chat):
+    folder, _, _ = chat
+    assert resume(page, folder, 'first').returncode == 0
+    assert resume(page, folder, 'edit-file').returncode == 0
+    marker = Path(page.project, 'later.txt')
+    marker.write_text('user1')
+    open_chat(page, folder)
+    preview = page.eval('api(at("rewind-preview?n=1"))')
+    assert preview['files'][0]['conflict']
+    marker.write_text('user2')
+    status = rewind(page, 1, 'both', force=True, confirmation=preview['confirmation'])
+    assert status['status'] == 409 and marker.read_text() == 'user2'
+    assert len(read(folder / 'messages.json')) == 2
+    assert rewind(page, 1, 'both', force=True)['overwritten'] == ['later.txt']
+    assert not marker.exists()
+    assert page.eval('api(at("put-back"), {}).then(d => d.files.length)') == 1
+    assert marker.read_text() == 'user2'
+
+
+def test_combined_rewind_rejected_journal_restores_added_deleted_modified_and_put_back(page, chat):
+    if not hasattr(os, 'geteuid') or os.geteuid() == 0:
+        pytest.skip('Requires an unprivileged user for a read-only journal')
+    folder, _, _ = chat
+    project = Path(page.project)
+    (project / 'changed').write_text('before')
+    (project / 'removed').write_text('initial')
+    assert resume(page, folder, 'first').returncode == 0
+    assert resume(page, folder, 'edit-many').returncode == 0
+    open_chat(page, folder)
+    (project / 'changed').write_text('manual')
+    backup = folder / '.state/overwritten_backup.json'
+    backup.write_text('{}')
+    files = ['messages.json', 'snapshots.json', 'transcript.json', '.state/meta.json', 'log/journal.jsonl']
+    originals = [(folder / name).read_bytes() for name in files]
+    journal = folder / 'log/journal.jsonl'
+    journal.chmod(0o400)
+    try:
+        result = rewind(page, 1, 'both', force=True)
+    finally:
+        journal.chmod(0o600)
+    assert result['status'] == 409 and 'execution checkpoint' in result['error']
+    assert originals == [(folder / name).read_bytes() for name in files]
+    assert backup.read_text() == '{}'
+    for restarted in [False, True]:
+        if restarted:
+            page.restart()
+            open_chat(page, folder)
+        assert (project / 'added').read_text() == 'added'
+        assert (project / 'changed').read_text() == 'manual'
+        assert not (project / 'removed').exists()
+        assert not (folder / '.state/pending-input').exists()
+    assert rewind(page, 1, 'both', force=True)['files'] == 3
+    assert (project / 'removed').read_text() == 'initial' and (project / 'changed').read_text() == 'before'
+    assert not (project / 'added').exists()
+
+
+def test_missing_legacy_uploads_are_reserved_even_in_a_fork(page, chat):
+    folder, _, _ = chat
+    open_chat(page, folder)
+    page.eval('''window.pixels = ['red', 'blue'].map(color => {
+      const c = document.createElement('canvas'); c.width = c.height = 2;
+      const ctx = c.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0,0,2,2);
+      return c.toDataURL();
+    }); window.upload = (index, count) => api(at('message'), {text:'picture',
+       images:Array(count).fill({data:pixels[index].split(',')[1]})}); true''')
+    page.eval('upload(0, 2)')
+    wait_turn(page, folder, 1)
+    journal = folder / 'log/journal.jsonl'
+    events = [json.loads(line) for line in journal.read_text().splitlines()]
+    for event in events:
+        event.pop('attachments', None)
+    journal.write_text(''.join(json.dumps(ev) + '\n' for ev in events))
+    for name in ['0001.png', '0002.png']:
+        (folder / 'images' / name).unlink()
+    page.eval('upload(1, 1)')
+    wait_turn(page, folder, 2)
+    assert (folder / 'images/0003.png').is_file()
+    blue = page.eval('pixels[1]')
+    export = '(async () => (await fetchBlob(at("export"))).text())()'
+    assert page.eval(export).count(blue) == 1
+    sid = page.eval('api(at("branch"), {n:0}).then(d=>d.id)')
+    open_chat(page, folder.parent / sid)
+    assert blue not in page.eval(export)
+
+
+def test_replaced_attachment_cannot_be_fetched_reused_or_restored(page, chat):
+    folder, calls, _ = chat
+    open_chat(page, folder)
+    page.eval('''api(at('message'), {text:'picture', images:[{
+        data:document.createElement('canvas').toDataURL().split(',')[1]}]})''')
+    wait_turn(page, folder, 1)
+    original = folder / 'images/0001.png'
+    preview = page.eval('api(at("rewind-preview?n=0"))')
+    assert page.eval('fetchBlob(at("images/0001.png")).then(r=>r.size)') == original.stat().st_size
+    original.write_bytes(original.read_bytes() + b'changed')
+    assert page.eval('fetchBlob(at("images/0001.png")).then(()=>200, e=>e.httpStatus)') == 404
+    status = page.eval('api(at("message"), {pictures:["0001.png"]}).then(()=>200, e=>e.httpStatus)')
+    assert status == 404 and len(calls) == 1
+    assert rewind(page, 0, confirmation=preview['confirmation'])['status'] == 409
+    page.eval('void rewind(0,"picture")')
+    page.tab.locator('.rewind-confirm').click(timeout=4000)
+    page.wait_for('input.value === "picture" && !attachmentReads.length')
+    assert not page.eval('view.images.length')
+    assert not read(folder / 'messages.json')
+
+
+@pytest.mark.parametrize('key', ['progress_updates', 'next_question', 'compaction'])
+def test_session_preferences_cannot_overwrite_external_model_or_budget(page, chat, key):
+    folder, calls, _ = chat
+    configure(folder, reasoning_effort='high', progress_updates=False)
+    open_chat(page, folder)
+    assert resume(page, folder, 'from-cli', '--effort', 'low', '--model', 'test-model').returncode == 0
+    configure(folder, max_cost_usd=0.0)
+    config = folder / 'config.json'
+    before = config.read_bytes()
+    update = f'api(at("config"), {{key:"{key}",value:true}}).then(() => 200, e=>e.httpStatus)'
+    assert page.eval(update) == 409 and before == config.read_bytes()
+    page.eval(f'api("/api/sessions/{folder.name}?history=window")')
+    assert page.eval(update) == 200
+    cfg = read(config)
+    assert cfg[key] is True and cfg['model'] == 'test-model' and cfg['reasoning_effort'] == 'low'
+    assert cfg['max_cost_usd'] == 0
+    page.eval('setInput("not-billable"); send()')
+    page.wait_for('!view.state.busy && !view.sending')
+    assert len(calls) == 1
+
+
+def test_busy_preference_is_applied_only_after_failed_turn(page, chat):
+    folder, calls, release = chat
+    configure(folder, progress_updates=False)
+    open_chat(page, folder)
+    page.eval('setInput("fail-after-switch"); void send()')
+    wait_for(lambda: len(calls) == 1)
+    state = page.eval('api(at("config"), {key:"progress_updates", value:true}).then(d => d.state)')
+    assert state['pending']['progress_updates'] and not state['progress_updates']
+    assert not read(folder / 'config.json')['progress_updates']
+    release.set()
+    page.wait_for('!view.state.busy && view.state.progress_updates && !view.state.pending.progress_updates')
+    assert read(folder / 'config.json')['progress_updates']
+
+
+def test_valid_image_survives_rewind_and_same_text_click_from_replaced_turn_is_refused(page, chat):
+    folder, calls, _ = chat
+    open_chat(page, folder)
+    page.eval('''window.orig = document.createElement('canvas').toDataURL();
+        api(at('message'), {text:'picture', images:[{data:orig.split(',')[1]}]})''')
+    wait_turn(page, folder, 1)
+    event = next(json.loads(line) for line in (folder / 'log/journal.jsonl').read_text().splitlines()
+                 if json.loads(line).get('kind') == 'user')
+    assert event['operation']
+    page.eval('void rewind(0,"picture")')
+    page.tab.locator('.rewind-confirm').click(timeout=4000)
+    page.wait_for('input.value === "picture" && !attachmentReads.length && !!view.images.length')
+    assert page.eval('view.images[0].data === orig.split(",")[1]')
+    page.eval('send()')
+    wait_turn(page, folder, 2)
+    assert len(calls) == 2 and page.eval('orig') in str(calls[1]['messages'])
+    page.eval(f'void rewind(0,"picture",{json.dumps(event["operation"])})')
+    page.wait_for('!!document.querySelector(".rewind-error-detail")')
+    assert page.eval('document.querySelector(".rewind-confirm").disabled')
+    assert len(read(folder / 'messages.json')) == 1
+
+
+def test_bad_defaults_are_not_overwritten_or_acknowledged_on_a_session_toggle(page, chat):
+    folder, _, _ = chat
+    open_chat(page, folder)
+    path = page.home / 'config.json'
+    user_config = path.read_bytes()
+    before = (folder / 'config.json').read_bytes()
+    path.write_text('[')
+    try:
+        result = page.eval('api(at("config"), {key:"next_question",value:true}).then(() => 200, e=>e.httpStatus)')
+        assert result == 409 and path.read_text() == '['
+        assert (folder / 'config.json').read_bytes() == before
+    finally:
+        path.write_bytes(user_config)

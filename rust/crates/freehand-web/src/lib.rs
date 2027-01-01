@@ -702,7 +702,7 @@ mod tests {
         post_json(
             &srv,
             &format!("sessions/{sid}/rewind"),
-            json!({"n":0,"what":"both"}),
+            json!({"n":0,"what":"both", "confirmation": unavailable["confirmation"]}),
             409,
         )
         .await;
@@ -765,10 +765,19 @@ mod tests {
         assert!(md_body.contains("Second prompt"));
 
         // 2. Selective file revert (`POST /api/sessions/{sid}/revert-files`)
+        let undo_plan: Value = client
+            .get(format!("{base}/api/sessions/{sid}/changes?undo=1"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let rev_res: Value = client
             .post(format!("{base}/api/sessions/{sid}/revert-files"))
             .bearer_auth(&srv.token)
-            .json(&json!({ "paths": ["extra.txt"] }))
+            .json(&json!({ "paths": ["extra.txt"], "revision":undo_plan["revision"] }))
             .send()
             .await
             .unwrap()
@@ -806,7 +815,7 @@ mod tests {
         let refused = client
             .post(format!("{base}/api/sessions/{sid}/rewind"))
             .bearer_auth(&srv.token)
-            .json(&json!({ "n": 0, "what": "both", "force": false }))
+            .json(&json!({ "n": 0, "what": "both", "force": false, "confirmation":preview["confirmation"] }))
             .send()
             .await
             .unwrap();
@@ -820,7 +829,7 @@ mod tests {
         let rewound: Value = client
             .post(format!("{base}/api/sessions/{sid}/rewind"))
             .bearer_auth(&srv.token)
-            .json(&json!({ "n": 0, "what": "both", "force": true }))
+            .json(&json!({ "n": 0, "what": "both", "force": true, "confirmation":preview["confirmation"] }))
             .send()
             .await
             .unwrap()

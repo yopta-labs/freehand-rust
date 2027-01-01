@@ -27,6 +27,8 @@ struct Batch {
     client: String,
     seq: i64,
     revision: u64,
+    #[serde(default)]
+    base: i64,
     changes: Map<String, Value>,
 }
 
@@ -110,6 +112,7 @@ impl Recovery {
                     client: client.to_owned(),
                     seq,
                     revision,
+                    base: payload["base"].as_i64().unwrap_or(0),
                     changes: changes.clone(),
                 });
             }
@@ -161,12 +164,17 @@ impl Recovery {
         }
         if !self.legacy.is_empty() {
             store
-                .try_apply_changes(&self.legacy, None, None)
+                .replay_changes(&self.legacy, None, None, 0)
                 .map_err(|e| e.to_string())?;
         }
         for batch in &self.batches {
             store
-                .try_apply_changes(&batch.changes, Some(&batch.client), Some(batch.seq))
+                .replay_changes(
+                    &batch.changes,
+                    Some(&batch.client),
+                    Some(batch.seq),
+                    batch.base,
+                )
                 .map_err(|e| e.to_string())?;
         }
         let empty = Recovery::default();
@@ -239,5 +247,57 @@ mod tests {
             .update(tmp.path(), &patch(4, 5, "retry"), true)
             .is_err());
         assert_eq!(recovery.batches.len(), 1);
+    }
+
+    #[test]
+    fn orphaned_window_cannot_replace_newer_text_or_resurrect_a_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("recovery.json");
+        let db = tmp.path().join("test.sqlite3");
+        let store = WorkbenchStateStore::open_at(db.clone()).unwrap();
+        let mut recovery = Recovery::default();
+        let old = json!({"client":"before-reload", "seq":1, "revision":1, "changes":{
+            "freehand.drafts":{"chat":"old", "other":"unrelated", "cleared":"old"},
+            "freehand.draftImages":{"chat":[{"name":"old.png"}]},
+            "freehand.commitDrafts":{"repo":"uncommitted"}
+        }});
+        recovery.update(&path, &old, false).unwrap();
+        let new = json!({"client":"after-reload", "seq":1, "revision":1, "changes":{
+            "freehand.drafts":{"chat":"new", "cleared":null}
+        }});
+        recovery.update(&path, &new, false).unwrap();
+        store
+            .try_apply_changes(
+                new["changes"].as_object().unwrap(),
+                Some("after-reload"),
+                Some(1),
+            )
+            .unwrap();
+        recovery.update(&path, &new, true).unwrap();
+        drop(store);
+        let reopened = WorkbenchStateStore::open_at(db).unwrap();
+        let backup = fs::read(&path).unwrap();
+        for _ in 0..2 {
+            // Replaying the same copy after an interrupted cleanup must not duplicate it.
+            fs::write(&path, &backup).unwrap();
+            Recovery::load(&path).replay(&path, &reopened).unwrap();
+            let snap = reopened.snapshot_json();
+            let dict =
+                |key: &str| serde_json::from_str::<Value>(snap[key].as_str().unwrap()).unwrap();
+            assert_eq!(
+                dict("freehand.drafts"),
+                json!({"chat":"new","other":"unrelated"})
+            );
+            assert_eq!(dict("freehand.commitDrafts"), json!({"repo":"uncommitted"}));
+            assert_eq!(dict("freehand.draftImages"), json!({}));
+            let conflicts = dict("freehand.recoveredDrafts");
+            let copies = conflicts.as_object().unwrap();
+            assert_eq!(copies.len(), 3);
+            assert!(copies
+                .values()
+                .any(|v| v["draft"] == "chat" && v["value"] == "old"));
+            assert!(copies.values().any(|v| v["value"][0]["name"] == "old.png"));
+            assert!(!path.exists());
+        }
     }
 }

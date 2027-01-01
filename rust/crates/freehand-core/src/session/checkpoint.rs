@@ -13,6 +13,7 @@ const FILES: &[&str] = &[
     ".state/meta.json",
     "config.json",
     "snapshots.json",
+    ".state/overwritten_backup.json",
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -26,6 +27,7 @@ pub(crate) struct Checkpoint {
     dir: PathBuf,
     operation: String,
     pending: bool,
+    pub(crate) store: Option<fs::File>,
 }
 
 fn backup(source: &Path, target: &Path) -> Result<()> {
@@ -96,7 +98,42 @@ impl Checkpoint {
             dir: dir.into(),
             operation,
             pending: true,
+            store: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interrupt(mut self) {
+        self.pending = false;
+    }
+
+    pub(crate) fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    pub(crate) fn pending_dir(&self) -> PathBuf {
+        self.dir.join(PENDING)
+    }
+
+    pub(crate) fn abort(mut self, cause: anyhow::Error) -> anyhow::Error {
+        self.pending = false;
+        match resolve(&self.dir, false, self.store.is_some()) {
+            Ok(()) => cause,
+            Err(e) => anyhow!(
+                "Partial restore: {cause}. Recovery failed: {e:#}. Backups: {}",
+                self.pending_dir().display()
+            ),
+        }
+    }
+
+    // Standalone file restores do not append a conversation event. The atomic rename
+    // itself commits them, so an interrupted apply will always roll back on first open.
+    pub(crate) fn commit_files(mut self) -> Result<()> {
+        if let Err(e) = finish(&self.dir) {
+            return Err(self.abort(e));
+        }
+        self.pending = false;
+        Ok(())
     }
 
     pub(crate) fn commit(
@@ -106,7 +143,9 @@ impl Checkpoint {
         mut event: Value,
     ) -> Result<()> {
         event["operation"] = json!(self.operation);
-        session.checkpoint_event(kind, event)?;
+        if let Err(e) = session.checkpoint_event(kind, event) {
+            return Err(self.abort(e));
+        }
         self.pending = false;
         // A crash or cleanup failure here leaves a receipt: future recovery keeps the new files.
         let _ = finish(&self.dir);
@@ -119,7 +158,7 @@ impl Drop for Checkpoint {
         if self.pending {
             // The caller knows the write failed. The journal itself may be unavailable, so
             // consult it only when recovering an operation whose outcome is unknown after a crash.
-            let _ = resolve(&self.dir, false);
+            let _ = resolve(&self.dir, false, self.store.is_some());
         }
     }
 }
@@ -129,10 +168,10 @@ pub(super) fn pending(dir: &Path) -> Result<bool> {
 }
 
 pub(super) fn recover(dir: &Path) -> Result<()> {
-    resolve(dir, true)
+    resolve(dir, true, false)
 }
 
-fn resolve(dir: &Path, check_receipt: bool) -> Result<()> {
+fn resolve(dir: &Path, check_receipt: bool, store_locked: bool) -> Result<()> {
     let pending = dir.join(PENDING);
     if !pending.try_exists()? {
         return Ok(());
@@ -143,7 +182,7 @@ fn resolve(dir: &Path, check_receipt: bool) -> Result<()> {
     );
     let manifest: Manifest = serde_json::from_slice(&fs::read(pending.join("manifest"))?)?;
     anyhow::ensure!(
-        manifest.files.len() == FILES.len(),
+        manifest.files.len() == FILES.len() || manifest.files.len() == FILES.len() - 1,
         "Unknown checkpoint format"
     );
     let journal = dir.join("log/journal.jsonl");
@@ -162,8 +201,10 @@ fn resolve(dir: &Path, check_receipt: bool) -> Result<()> {
             }
         }
     }
+    crate::snapshots::worktree::recover(dir, &pending, store_locked)
+        .with_context(|| format!("Incomplete file restore. Backups: {}", pending.display()))?;
     // Keep originals until *every* replacement succeeds, even if interrupted during recovery.
-    for (i, path) in FILES.iter().enumerate() {
+    for (i, path) in FILES.iter().take(manifest.files.len()).enumerate() {
         let target = dir.join(path);
         if manifest.files[i] {
             let temp = pending.join("restore");

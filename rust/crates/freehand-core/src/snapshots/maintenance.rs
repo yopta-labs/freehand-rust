@@ -50,7 +50,10 @@ fn live_roots(home: &Path, workdir: &Path, now: f64) -> Result<BTreeSet<String>>
         let backup = state.join("overwritten_backup.json");
         let has_backup = exists(&state)? && exists(&backup)?;
         let has_index = exists(&index)?;
-        if !has_index && !has_backup {
+        let restore_pending = exists(&state)?
+            && exists(&state.join("pending-input"))?
+            && exists(&state.join("pending-input/worktree.json"))?;
+        if !has_index && !has_backup && !restore_pending {
             continue;
         }
         if exists(&session.join("snapshots.git"))? && exists(&session.join("snapshots.git/HEAD"))? {
@@ -72,6 +75,8 @@ fn live_roots(home: &Path, workdir: &Path, now: f64) -> Result<BTreeSet<String>>
         if folder != workdir {
             continue;
         }
+        // An interrupted rewind may still need the old snapshot index and Put Back roots.
+        anyhow::ensure!(!restore_pending, "File restore pending");
         if has_index {
             let mut entries: Vec<SnapshotEntry> = serde_json::from_slice(&fs::read(index)?)?;
             if !trash {
